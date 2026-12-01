@@ -40,10 +40,12 @@ public final class BaseItemResolver {
      * {@code Material.LEATHER_HORSE_ARMOR}).
      * Every items definition in the {@code freeminecraftmodels} namespace must have a
      * Geyser mapping under this base item too, otherwise Bedrock clients see plain
-     * leather-horse-armor-wearing armor stands instead of the custom model. The
-     * filename-heuristic-chosen base item ({@code bow}, {@code compass}, etc.) also
-     * stays in the list so the same model still renders if a plugin equips it on a
-     * player-held base item (e.g. FMM's {@code /craftify} command emits paper).
+     * leather-horse-armor-wearing armor stands instead of the custom model. For a display
+     * model, a particle sprite or a root item the filename-heuristic-chosen base item
+     * ({@code bow}, {@code compass}, etc.) also stays in the list so the same model still
+     * renders if a plugin equips it on a player-held base item (e.g. FMM's {@code /craftify}
+     * command emits paper). A bone maps under this carrier alone, see
+     * {@link #isFreeMinecraftModelsBone}.
      */
     private static final String FMM_BONE_CARRIER = "minecraft:leather_horse_armor";
 
@@ -112,7 +114,8 @@ public final class BaseItemResolver {
             if (packCarried) {
                 merged.addAll(packCarriers);
             } else if (!replacesGuesses(declared)) {
-                merged.addAll(resolveHeuristic(def, resolver));
+                // A bone nothing declares gets no guesses: the bone carrier is added below.
+                if (!isFreeMinecraftModelsBone(def)) merged.addAll(resolveHeuristic(def, resolver));
             } else if (freeMinecraftModels) {
                 merged.add(FMM_CRAFTIFY_CARRIER);
             }
@@ -142,6 +145,27 @@ public final class BaseItemResolver {
                     + "these item/block identifier mismatches safely.");
         }
         return supported;
+    }
+
+    /**
+     * Whether this is the items definition FreeMinecraftModels writes for one bone of a model,
+     * {@code assets/freeminecraftmodels/items/<model>/<bone>.json}. Its other definitions are
+     * display models ({@code display/<id>}), particle sprites ({@code particle/<key>/<index>})
+     * and items at the namespace root such as {@code christmas_hat}; those can sit on other
+     * base items and keep their guesses.
+     *
+     * <p>A bone only ever shows on {@link #FMM_BONE_CARRIER}: MagmaCore's packet armor stand and
+     * packet item display both carry it there, and Bedrock viewers get the armor stand. The
+     * guessed bases gave every bone eleven Geyser custom items. One server's 3,078 models made
+     * 32,005 of them. Geyser numbers custom items upwards from the last vanilla id and writes
+     * each id as 16 bits, so that count runs past 32,767. Every Bedrock client on that server
+     * crashed while loading resources (#patron-support, 2026-11-29); the item count is the likely
+     * cause, not one confirmed on a client.
+     */
+    static boolean isFreeMinecraftModelsBone(ItemsDefinition def) {
+        if (!"freeminecraftmodels".equals(def.namespace())) return false;
+        String relPath = def.itemsRelPath().replace('\\', '/');
+        return relPath.contains("/") && !relPath.startsWith("display/") && !relPath.startsWith("particle/");
     }
 
     /**
