@@ -14,22 +14,50 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.ServerSocket;
+import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Addresses claimed by clients, checked against a real same-port listener on loopback. */
+/**
+ * Addresses claimed by clients. The one real socket is a same-port listener on loopback that
+ * the test itself owns; every other destination exists only as an entry in a recording
+ * transport, so a claim that must not be contacted is shown never to have been.
+ */
 class PlayerHostRoutesTest {
 
     private final RouteVerifier verifier = new RouteVerifier();
+    /** Every destination anything tried to connect to. */
+    private final List<InetSocketAddress> connections = new CopyOnWriteArrayList<>();
+    /** Every name anything tried to look up. */
+    private final List<String> lookups = new CopyOnWriteArrayList<>();
+    /** Every URL handed to the outside checker. */
+    private final List<String> outsideUrls = new CopyOnWriteArrayList<>();
     private EventLoopGroup group;
     private Channel listener;
     private GamePortPackService service;
     private int port;
+
+    /** Records the attempt, then really connects only when the destination is the test's own listener. */
+    private final PinnedTransport recording = (destination, path, timeout) -> {
+        connections.add(destination);
+        if (destination.getAddress().isLoopbackAddress() && destination.getPort() == port) {
+            PinnedTransport.SOCKET.get(destination, path, timeout);
+        } else {
+            throw new IOException("fake transport: not the test listener");
+        }
+    };
 
     @BeforeEach
     void start() throws Exception {
@@ -53,61 +81,250 @@ class PlayerHostRoutesTest {
         group.shutdownGracefully(0, 1, java.util.concurrent.TimeUnit.SECONDS).sync();
     }
 
+    private static InetAddress ip(String literal) {
+        return NetAddresses.literal(literal);
+    }
+
+    /** Listeners as the platform would report them, on a machine with the given interface addresses. */
+    private LocalListeners listeners(String boundHost, Set<InetAddress> machine) {
+        InetSocketAddress bound = new InetSocketAddress(ip(boundHost), port);
+        return new LocalListeners(() -> List.of(bound), () -> machine);
+    }
+
+    private PlayerHostRoutes routes(LocalListeners listeners, Collection<String> trusted,
+                                    RouteVerifier.OutsideProbe outside, PlayerHostRoutes.LocalNameResolver resolver) {
+        RouteVerifier.OutsideProbe recordingOutside = outside == null ? null : url -> {
+            outsideUrls.add(url);
+            return outside.probe(url);
+        };
+        return new PlayerHostRoutes(verifier, Runnable::run, recordingOutside, listeners, () -> trusted, recording,
+                name -> {
+                    lookups.add(name);
+                    if (resolver == null) throw new UnknownHostException(name);
+                    return resolver.resolve(name);
+                });
+    }
+
+    private PlayerHostRoutes loopbackRoutes() {
+        return routes(listeners("127.0.0.1", Set.of()), List.of(), null, null);
+    }
+
+    private static final RouteVerifier.OutsideProbe NEVER_ARRIVES = url -> new ProbeResult(false, 0, 0, "CONNECT_TIMEOUT");
+
     @Test
-    void anAddressIsUsedOnlyOnceARequestToItArrivedHere() {
-        PlayerHostRoutes routes = new PlayerHostRoutes(verifier, Runnable::run, null);
+    void ourOwnListenerAddressIsUsedOnceARequestToItArrivedHere() {
+        PlayerHostRoutes routes = loopbackRoutes();
         HostPort ours = HostPort.parse("127.0.0.1", port);
         assertNull(routes.trustedBase(ours), "a claim alone is never put in a URL");
         routes.prepare(ours);
         assertEquals("http://127.0.0.1:" + port, routes.trustedBase(ours));
-        assertEquals(PlayerHostRoutes.Trust.TRUSTED, routes.snapshot().get(0).trust());
+        assertEquals(List.of(new InetSocketAddress(ip("127.0.0.1"), port)), connections,
+                "the one request went to the bound listener address itself");
+        assertTrue(lookups.isEmpty());
     }
 
     @Test
-    void anAddressThatLeadsElsewhereIsNeverUsed() throws Exception {
-        // Another service entirely: it accepts the connection but is not this server.
-        try (ServerSocket other = new ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1"))) {
-            PlayerHostRoutes routes = new PlayerHostRoutes(verifier, Runnable::run, null);
-            HostPort elsewhere = HostPort.parse("127.0.0.1", other.getLocalPort());
-            Thread closer = new Thread(() -> {
-                try {
-                    other.accept().close();
-                } catch (Exception ignored) {
-                }
-            });
-            closer.start();
-            routes.prepare(elsewhere);
-            closer.join(3000);
-            assertNull(routes.trustedBase(elsewhere));
-            assertEquals(PlayerHostRoutes.Trust.UNTRUSTED, routes.snapshot().get(0).trust());
+    void aWildcardListenerOwnsTheMachinesAddressesAndNoOthers() {
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of(ip("127.0.0.1"), ip("192.168.1.20"))),
+                List.of(), NEVER_ARRIVES, null);
+        // A LAN player who typed the server's LAN address: checked against that literal only.
+        HostPort lan = HostPort.parse("192.168.1.20", port);
+        assertEquals(PlayerHostRoutes.Step.LOCAL, routes.plan(lan).step());
+        assertEquals(new InetSocketAddress(ip("192.168.1.20"), port), routes.plan(lan).ownListener());
+        // The router, a neighbour and the cloud metadata address are not this machine.
+        for (String other : new String[]{"192.168.1.1", "192.168.1.21", "10.0.0.5", "169.254.169.254", "172.17.0.1",
+                "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1"}) {
+            HostPort claim = HostPort.parse(other, port);
+            assertEquals(PlayerHostRoutes.Step.REFUSE, routes.plan(claim).step(), other);
+            routes.prepare(claim);
+            assertNull(routes.trustedBase(claim), other);
         }
+        assertTrue(connections.isEmpty(), "no private destination was contacted: " + connections);
+        assertTrue(outsideUrls.isEmpty(), "no private address was handed to the outside checker: " + outsideUrls);
+        assertTrue(lookups.isEmpty());
     }
 
     @Test
-    void anAddressThisServerCannotReachIsConfirmedByTheOutsideProbe() {
-        // No hairpin: this server's own request goes nowhere, but the outside request arrives.
-        HostPort unreachableFromHere = HostPort.parse("192.0.2.1", 9);
-        PlayerHostRoutes routes = new PlayerHostRoutes(verifier, Runnable::run, url -> {
-            String nonce = url.substring(url.lastIndexOf('-') + 1);
-            assertTrue(verifier.observe(nonce));
+    void ourOwnAddressOnAnotherPortIsNotContacted() {
+        // Something else on this machine (an admin panel, a database) at a port we do not serve.
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of(ip("127.0.0.1"), ip("192.168.1.20"))),
+                List.of(), NEVER_ARRIVES, null);
+        for (String host : new String[]{"127.0.0.1", "192.168.1.20", "localhost"}) {
+            for (int other : new int[]{22, 80, 6379, 8080, port == 65535 ? port - 1 : port + 1}) {
+                HostPort claim = HostPort.parse(host, other);
+                routes.prepare(claim);
+                assertNull(routes.trustedBase(claim), host + ":" + other);
+            }
+        }
+        assertTrue(connections.isEmpty(), "nothing on this machine but the game port was contacted: " + connections);
+        assertTrue(outsideUrls.isEmpty());
+    }
+
+    @Test
+    void aListenerBoundToOneAddressDoesNotOwnTheOthers() {
+        PlayerHostRoutes routes = routes(listeners("127.0.0.1", Set.of(ip("127.0.0.1"), ip("192.168.1.20"))),
+                List.of(), NEVER_ARRIVES, null);
+        HostPort lan = HostPort.parse("192.168.1.20", port);
+        routes.prepare(lan);
+        assertNull(routes.trustedBase(lan));
+        assertTrue(connections.isEmpty());
+    }
+
+    @Test
+    void aPublicNameIsNeverLookedUpOrContactedFromHere() {
+        // The name could point anywhere, including inside this network; only the outside checker asks.
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of(ip("127.0.0.1"))), List.of(), NEVER_ARRIVES, null);
+        HostPort claim = HostPort.parse("rebind.attacker.example.com", port);
+        routes.prepare(claim);
+        assertNull(routes.trustedBase(claim));
+        assertTrue(connections.isEmpty(), "this server opened no connection: " + connections);
+        assertTrue(lookups.isEmpty(), "this server looked nothing up: " + lookups);
+        assertEquals(1, outsideUrls.size());
+        assertTrue(outsideUrls.get(0).startsWith("http://rebind.attacker.example.com:" + port
+                + GamePortPackService.VERIFY_PREFIX), outsideUrls.get(0));
+    }
+
+    @Test
+    void aPublicNameIsUsedWhenTheOutsideRequestArrivesHere() {
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of(ip("127.0.0.1"))), List.of(), url -> {
+            assertTrue(verifier.observe(url.substring(url.lastIndexOf('-') + 1)));
             return new ProbeResult(true, 200, 20, null);
-        });
-        routes.prepare(unreachableFromHere);
-        assertEquals("http://192.0.2.1:9", routes.trustedBase(unreachableFromHere));
+        }, null);
+        HostPort claim = HostPort.parse("play.example.com", 25565);
+        routes.prepare(claim);
+        assertEquals("http://play.example.com:25565", routes.trustedBase(claim));
+        assertTrue(connections.isEmpty());
+        assertTrue(lookups.isEmpty());
+    }
+
+    @Test
+    void aPublicNameAnsweredBySomeoneElseIsNotUsed() {
+        // The outside request got HTTP 200 from somebody, but never arrived at this server.
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of()), List.of(),
+                url -> new ProbeResult(true, 200, 20, null), null);
+        HostPort claim = HostPort.parse("someone-else.example.com", 25565);
+        routes.prepare(claim);
+        assertNull(routes.trustedBase(claim));
+        assertTrue(connections.isEmpty());
+    }
+
+    @Test
+    void withoutAnOutsideCheckerAPublicClaimIsRefusedWithoutContact() {
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of(ip("127.0.0.1"))), List.of(), null, null);
+        for (String host : new String[]{"play.example.com", "8.8.8.8", "2606:4700::1111"}) {
+            HostPort claim = HostPort.parse(host, port);
+            routes.prepare(claim);
+            assertNull(routes.trustedBase(claim), host);
+        }
+        assertTrue(connections.isEmpty());
+        assertTrue(lookups.isEmpty());
+    }
+
+    @Test
+    void numericLookalikesOfLoopbackAreRefused() {
+        // Forms some resolvers read as 127.0.0.1. None is a plain dotted quad, so none is an address here.
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of(ip("127.0.0.1"))), List.of(), NEVER_ARRIVES,
+                name -> new InetAddress[]{ip("127.0.0.1")});
+        for (String host : new String[]{"2130706433", "127.1", "0x7f.0.0.1", "0177.0.0.1", "127.0.0.01", "017700000001"}) {
+            HostPort claim = HostPort.parse(host, port);
+            if (claim == null) continue;
+            assertEquals(PlayerHostRoutes.Step.REFUSE, routes.plan(claim).step(), host);
+            routes.prepare(claim);
+            assertNull(routes.trustedBase(claim), host);
+        }
+        assertTrue(connections.isEmpty());
+        assertTrue(lookups.isEmpty());
+        assertTrue(outsideUrls.isEmpty());
+    }
+
+    @Test
+    void aLocalNameIsUsedOnlyWhenEveryAddressItHasIsOurs() {
+        LocalListeners listeners = listeners("0.0.0.0", Set.of(ip("127.0.0.1"), ip("192.168.1.20")));
+        // Leads here: the request is sent to the address, not to the name.
+        PlayerHostRoutes ours = routes(listeners, List.of(), NEVER_ARRIVES, name -> new InetAddress[]{ip("127.0.0.1")});
+        HostPort claim = HostPort.parse("gameserver.lan", port);
+        ours.prepare(claim);
+        assertEquals("http://gameserver.lan:" + port, ours.trustedBase(claim));
+        assertEquals(List.of(new InetSocketAddress(ip("127.0.0.1"), port)), connections);
+        assertFalse(connections.get(0).isUnresolved());
+        assertTrue(outsideUrls.isEmpty(), "a local name is never told to the outside checker");
+
+        // Leads elsewhere, or here and elsewhere: nothing is contacted.
+        connections.clear();
+        for (InetAddress[] answer : new InetAddress[][]{{ip("192.168.1.1")}, {ip("127.0.0.1"), ip("192.168.1.1")},
+                {ip("169.254.169.254")}, {}}) {
+            PlayerHostRoutes elsewhere = routes(listeners, List.of(), NEVER_ARRIVES, name -> answer);
+            HostPort other = HostPort.parse("nas.lan", port);
+            elsewhere.prepare(other);
+            assertNull(elsewhere.trustedBase(other));
+        }
+        assertTrue(connections.isEmpty(), "no local destination but our own was contacted: " + connections);
+        assertTrue(outsideUrls.isEmpty());
+    }
+
+    @Test
+    void localhostIsOurLoopbackListenerAndIsNotLookedUp() {
+        PlayerHostRoutes routes = loopbackRoutes();
+        HostPort claim = HostPort.parse("localhost", port);
+        routes.prepare(claim);
+        assertEquals("http://localhost:" + port, routes.trustedBase(claim));
+        assertTrue(lookups.isEmpty());
+        assertEquals(List.of(new InetSocketAddress(ip("127.0.0.1"), port)), connections);
+    }
+
+    @Test
+    void anAlreadyConfirmedRouteNeedsNoRequestAtAll() {
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of()), List.of("play.example.com:25565"), null, null);
+        HostPort known = HostPort.parse("play.example.com", 25565);
+        routes.prepare(known);
+        assertEquals("http://play.example.com:25565", routes.trustedBase(known));
+        // The same host on another port is a different claim.
+        HostPort otherPort = HostPort.parse("play.example.com", 8080);
+        routes.prepare(otherPort);
+        assertNull(routes.trustedBase(otherPort));
+        assertTrue(connections.isEmpty());
+        assertTrue(lookups.isEmpty());
+    }
+
+    @Test
+    void anOwnListenerThatDoesNotAnswerAsAPackRouteIsNotUsed() {
+        // The machine owns the address and the port is "bound", but our handler is not on it.
+        LocalListeners elsewhere = new LocalListeners(
+                () -> List.of(new InetSocketAddress(ip("127.0.0.1"), 9)), Set::of);
+        PlayerHostRoutes routes = new PlayerHostRoutes(verifier, Runnable::run, null, elsewhere, List::of,
+                (destination, path, timeout) -> connections.add(destination), InetAddress::getAllByName);
+        HostPort claim = HostPort.parse("127.0.0.1", 9);
+        routes.prepare(claim);
+        assertNull(routes.trustedBase(claim), "the request was sent but never seen arriving");
+        assertEquals(PlayerHostRoutes.Trust.UNTRUSTED, routes.snapshot().get(0).trust());
+    }
+
+    @Test
+    void theProductionTransportRefusesAnUnresolvedDestination() {
+        IOException refused = org.junit.jupiter.api.Assertions.assertThrows(IOException.class, () ->
+                PinnedTransport.SOCKET.get(InetSocketAddress.createUnresolved("example.invalid", 80), "/x", 200));
+        assertTrue(refused.getMessage().contains("resolved"));
+        assertFalse(verifier.reachesThisServer(InetSocketAddress.createUnresolved("example.invalid", 80),
+                GamePortPackService.VERIFY_PREFIX, recording, 200));
+        assertTrue(connections.isEmpty());
     }
 
     @Test
     void checksAreBoundedAndNotRepeatedPerAddress() {
         AtomicInteger outside = new AtomicInteger();
-        PlayerHostRoutes routes = new PlayerHostRoutes(verifier, task -> { }, url -> {
+        List<Runnable> queued = new ArrayList<>();
+        PlayerHostRoutes routes = new PlayerHostRoutes(verifier, queued::add, url -> {
             outside.incrementAndGet();
             return new ProbeResult(false, 0, 0, "CONNECT_TIMEOUT");
-        });
+        }, listeners("0.0.0.0", Set.of()), List::of, recording, InetAddress::getAllByName);
         for (int index = 0; index < 200; index++) routes.prepare(HostPort.parse("h" + index + ".example.com", 25565));
         assertEquals(PlayerHostRoutes.MAX_CHECKS_PER_WINDOW, routes.snapshot().size(),
                 "a flood of invented host names starts a fixed number of checks");
         routes.prepare(HostPort.parse("h0.example.com", 25565));
-        assertEquals(PlayerHostRoutes.MAX_CHECKS_PER_WINDOW, routes.snapshot().size());
-        assertEquals(0, outside.get());
+        assertEquals(PlayerHostRoutes.MAX_CHECKS_PER_WINDOW, queued.size());
+        queued.forEach(Runnable::run);
+        assertEquals(PlayerHostRoutes.MAX_OUTSIDE_CHECKS_PER_WINDOW, outside.get(),
+                "and a smaller fixed number of outside checks");
+        assertTrue(connections.isEmpty());
     }
 }

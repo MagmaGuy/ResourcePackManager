@@ -2,26 +2,43 @@ package com.magmaguy.resourcepackmanager.http.delivery;
 
 import com.magmaguy.resourcepackmanager.http.gameport.GamePortPackService;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Supplier;
 
 /**
- * Remembers which client-claimed addresses were shown to lead to this server's
- * game port, so a player can be sent a pack URL on the address they already
- * reached.
+ * Decides which client-claimed addresses may be put in a pack URL, so a player
+ * can be sent the pack on the address they already reached.
  *
  * <p>A player who connected to {@code play.example.com:25565} can reach that
- * address by construction, which sidesteps public-IP detection and NAT
- * hairpin for them. But the address is only a claim from the client's
- * handshake, so it is used only after a request this server sent to it (or,
- * failing that, one sent by the outside probe) was seen arriving on this
- * server's own game port. An address that fails that check is never put in a
- * URL.</p>
+ * address by construction, which sidesteps public-IP detection and NAT hairpin
+ * for them. But the address is only a claim from the client's handshake, and a
+ * claim never makes this server open a connection of the claimant's choosing.
+ * For each claim exactly one of these applies:</p>
+ * <ol>
+ *   <li><b>Already trusted.</b> It equals a route the server or its operator
+ *       already established. Used without any request.</li>
+ *   <li><b>Our own listener.</b> It is an IP literal (or {@code localhost}, or a
+ *       local-network name whose every address qualifies) that is one of this
+ *       machine's own addresses on a port a listener of this process is bound
+ *       to ({@link LocalListeners}). A request is sent to exactly that address
+ *       and must be seen arriving.</li>
+ *   <li><b>Public.</b> A public IP literal or a name shaped like a public DNS
+ *       name is never contacted from here. The outside checker requests it from
+ *       the Internet under its own restrictions, and the request must be seen
+ *       arriving.</li>
+ *   <li><b>Refused.</b> Anything else, such as a private address that is not
+ *       ours, is not contacted, not sent to the outside checker and not used.</li>
+ * </ol>
  *
  * <p>Work is bounded: a fixed number of remembered addresses, a fixed number
  * of new checks per window, and one check per address per window.</p>
@@ -43,21 +60,45 @@ public final class PlayerHostRoutes {
     public record Entry(HostPort address, Trust trust, String detail, long atMillis) {
     }
 
+    /** Looks a local-network name up. Only ever given names that are not public DNS names. */
+    @FunctionalInterface
+    interface LocalNameResolver {
+        InetAddress[] resolve(String name) throws UnknownHostException;
+    }
+
     private final RouteVerifier verifier;
     private final Executor io;
     private final RouteVerifier.OutsideProbe outsideProbe;
+    private final LocalListeners listeners;
+    private final Supplier<? extends Collection<String>> trustedAuthorities;
+    private final PinnedTransport transport;
+    private final LocalNameResolver resolver;
     private final Map<String, Entry> entries = new LinkedHashMap<>(16, 0.75f, true);
     private final ArrayDeque<Long> checks = new ArrayDeque<>();
     private final ArrayDeque<Long> outsideChecks = new ArrayDeque<>();
     private volatile java.util.function.Consumer<Entry> onChecked;
 
     /**
-     * @param outsideProbe used when this server cannot reach the address itself; may be null
+     * @param outsideProbe       checks public addresses from the Internet; may be null
+     * @param listeners          the sockets this process accepts players on
+     * @param trustedAuthorities {@code host:port} of routes already established as this server's
      */
-    public PlayerHostRoutes(RouteVerifier verifier, Executor io, RouteVerifier.OutsideProbe outsideProbe) {
+    public PlayerHostRoutes(RouteVerifier verifier, Executor io, RouteVerifier.OutsideProbe outsideProbe,
+                            LocalListeners listeners, Supplier<? extends Collection<String>> trustedAuthorities) {
+        this(verifier, io, outsideProbe, listeners, trustedAuthorities, PinnedTransport.SOCKET,
+                InetAddress::getAllByName);
+    }
+
+    PlayerHostRoutes(RouteVerifier verifier, Executor io, RouteVerifier.OutsideProbe outsideProbe,
+                     LocalListeners listeners, Supplier<? extends Collection<String>> trustedAuthorities,
+                     PinnedTransport transport, LocalNameResolver resolver) {
         this.verifier = verifier;
         this.io = io;
         this.outsideProbe = outsideProbe;
+        this.listeners = listeners;
+        this.trustedAuthorities = trustedAuthorities;
+        this.transport = transport;
+        this.resolver = resolver;
     }
 
     /** Sets a listener told the outcome of every finished check. Called on the I/O executor. */
@@ -110,22 +151,91 @@ public final class PlayerHostRoutes {
         return new ArrayList<>(entries.values());
     }
 
+    /** What may be done about one claim. Decided before anything is sent anywhere. */
+    enum Step {TRUST, LOCAL, OUTSIDE, REFUSE}
+
+    record Plan(Step step, InetSocketAddress ownListener, boolean outsideAllowed, String detail) {
+    }
+
+    /**
+     * Sorts a claim into what may be done about it. Sends nothing; the only lookup it can make
+     * is of a local-network name, whose result is used only if every address is this server's.
+     */
+    Plan plan(HostPort address) {
+        if (isTrustedRoute(address)) {
+            return new Plan(Step.TRUST, null, false, "it is a route this server already confirmed");
+        }
+        String host = address.host();
+        switch (NetAddresses.kind(host)) {
+            case LITERAL: {
+                InetAddress literal = NetAddresses.literal(host);
+                boolean isPublic = NetAddresses.isPublic(literal);
+                if (owns(literal, address.port())) {
+                    return new Plan(Step.LOCAL, new InetSocketAddress(literal, address.port()), isPublic, null);
+                }
+                if (isPublic) return new Plan(Step.OUTSIDE, null, true, null);
+                return new Plan(Step.REFUSE, null, false,
+                        "a private address and port this server does not itself listen on; not contacted");
+            }
+            case LOCALHOST: {
+                for (byte[] loopback : new byte[][]{{127, 0, 0, 1},
+                        {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}) {
+                    try {
+                        InetAddress candidate = InetAddress.getByAddress(loopback);
+                        if (owns(candidate, address.port())) {
+                            return new Plan(Step.LOCAL, new InetSocketAddress(candidate, address.port()), false, null);
+                        }
+                    } catch (UnknownHostException impossible) {
+                        // Fixed-length literals.
+                    }
+                }
+                return new Plan(Step.REFUSE, null, false, "this server does not listen on localhost at that port");
+            }
+            case PRIVATE_NAME: {
+                InetAddress[] resolved;
+                try {
+                    resolved = resolver.resolve(host);
+                } catch (UnknownHostException | RuntimeException unknown) {
+                    return new Plan(Step.REFUSE, null, false, "a local name this server cannot look up; not contacted");
+                }
+                if (resolved == null || resolved.length == 0) {
+                    return new Plan(Step.REFUSE, null, false, "a local name this server cannot look up; not contacted");
+                }
+                // Every address the name has must be ours; the request then goes to the address,
+                // not to the name, so a second lookup cannot send it elsewhere.
+                for (InetAddress candidate : resolved) {
+                    if (!owns(candidate, address.port())) {
+                        return new Plan(Step.REFUSE, null, false,
+                                "a local name that does not lead only to this server; not contacted");
+                    }
+                }
+                return new Plan(Step.LOCAL, new InetSocketAddress(resolved[0], address.port()), false, null);
+            }
+            case PUBLIC_NAME:
+                return new Plan(Step.OUTSIDE, null, true, null);
+            default:
+                return new Plan(Step.REFUSE, null, false, "not a usable address");
+        }
+    }
+
+    private boolean owns(InetAddress candidate, int port) {
+        return listeners != null && listeners.owns(candidate, port);
+    }
+
+    private boolean isTrustedRoute(HostPort address) {
+        if (trustedAuthorities == null) return false;
+        try {
+            Collection<String> trusted = trustedAuthorities.get();
+            return trusted != null && trusted.contains(address.authority());
+        } catch (RuntimeException unreadable) {
+            return false;
+        }
+    }
+
     private void check(HostPort address) {
-        String base = address.httpBase();
         Entry outcome;
         try {
-            if (verifier.reachesThisServer(nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce,
-                    SELF_CHECK_TIMEOUT_MILLIS)) {
-                outcome = entry(address, Trust.TRUSTED, "a request to it arrived on this server");
-            } else if (outsideProbe != null && outsideBudget()) {
-                RouteVerifier.Result result = verifier.verifyFromOutside(
-                        nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, outsideProbe);
-                outcome = entry(address,
-                        result.outcome() == RouteVerifier.Outcome.VERIFIED ? Trust.TRUSTED : Trust.UNTRUSTED,
-                        result.detail());
-            } else {
-                outcome = entry(address, Trust.UNTRUSTED, "a request to it did not arrive on this server");
-            }
+            outcome = carryOut(address, plan(address));
         } catch (RuntimeException failure) {
             outcome = entry(address, Trust.UNTRUSTED, "the check failed");
         }
@@ -140,6 +250,44 @@ public final class PlayerHostRoutes {
                 // A listener failure must not lose the result of the check.
             }
         }
+    }
+
+    private Entry carryOut(HostPort address, Plan plan) {
+        switch (plan.step()) {
+            case TRUST:
+                return entry(address, Trust.TRUSTED, plan.detail());
+            case REFUSE:
+                return entry(address, Trust.UNTRUSTED, plan.detail());
+            case LOCAL:
+                if (verifier.reachesThisServer(plan.ownListener(), GamePortPackService.VERIFY_PREFIX, transport,
+                        SELF_CHECK_TIMEOUT_MILLIS)) {
+                    return entry(address, Trust.TRUSTED, "a request to this server's own listener arrived");
+                }
+                if (!plan.outsideAllowed()) {
+                    return entry(address, Trust.UNTRUSTED,
+                            "a request to this server's own listener was not answered as a pack request");
+                }
+                return outside(address);
+            case OUTSIDE:
+                return outside(address);
+            default:
+                return entry(address, Trust.UNTRUSTED, "not a usable address");
+        }
+    }
+
+    /** Has the outside checker request a public address. This server sends nothing to it itself. */
+    private Entry outside(HostPort address) {
+        if (outsideProbe == null) {
+            return entry(address, Trust.UNTRUSTED, "a public address, and no outside check is available");
+        }
+        if (!outsideBudget()) {
+            return entry(address, Trust.UNTRUSTED, "a public address; outside checks are used up for now");
+        }
+        String base = address.httpBase();
+        RouteVerifier.Result result = verifier.verifyFromOutside(
+                nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, outsideProbe);
+        return entry(address, result.outcome() == RouteVerifier.Outcome.VERIFIED ? Trust.TRUSTED : Trust.UNTRUSTED,
+                result.detail());
     }
 
     private synchronized boolean outsideBudget() {

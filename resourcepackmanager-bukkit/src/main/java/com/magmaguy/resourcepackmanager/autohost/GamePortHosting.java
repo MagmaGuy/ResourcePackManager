@@ -87,6 +87,20 @@ final class GamePortHosting {
         if (current != null) current.close();
     }
 
+    /**
+     * The sockets same-port hosting is attached to, as the server bound them. This is what a
+     * player-supplied address is compared with before any request is sent to it.
+     */
+    static List<java.net.InetSocketAddress> boundAddresses() {
+        List<java.net.InetSocketAddress> bound = new java.util.ArrayList<>();
+        for (Channel listener : injected) {
+            if (listener.isOpen() && listener.localAddress() instanceof java.net.InetSocketAddress address) {
+                bound.add(address);
+            }
+        }
+        return bound;
+    }
+
     /** Whether connections on the Minecraft port can be answered over HTTP. */
     static boolean active() {
         return service != null && !injected.isEmpty();

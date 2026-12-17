@@ -157,6 +157,7 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         }
         SocketAddress address = ctx.channel().remoteAddress();
         remote = address instanceof InetSocketAddress inet ? inet.getAddress() : null;
+        service.httpConnection(address);
         admitted = service.admit(remote, !behindProxyProtocol);
         if (!admitted) {
             respond(ctx, 503, "Service Unavailable", "Retry-After: 5\r\n");

@@ -3,8 +3,7 @@ package com.magmaguy.resourcepackmanager.http.delivery;
 import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
 
 import java.io.IOException;
-import java.net.HttpURLConnection;
-import java.net.URI;
+import java.net.InetSocketAddress;
 import java.security.SecureRandom;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -107,26 +106,30 @@ public final class RouteVerifier {
         }
     }
 
-    /** Requests the URL from this server and reports whether the request arrived here. */
-    public boolean reachesThisServer(Function<String, String> urlForNonce, int timeoutMillis) {
+    /**
+     * Sends a request carrying a one-time value to one of this server's own listener addresses
+     * and reports whether it arrived here.
+     *
+     * <p>The destination must already be established as this server's own: the caller passes a
+     * resolved address it took from its bound listeners, not a name and not anything a client
+     * supplied unchecked. The request goes to exactly that address.</p>
+     *
+     * @param ownListener a resolved address of a listener of this process
+     * @param pathPrefix  the path the one-time value is appended to
+     */
+    public boolean reachesThisServer(InetSocketAddress ownListener, String pathPrefix, PinnedTransport transport,
+                                     int timeoutMillis) {
+        if (ownListener == null || ownListener.isUnresolved() || transport == null) return false;
         String nonce = newNonce();
         CountDownLatch latch = new CountDownLatch(1);
         pending.put(nonce, latch);
-        HttpURLConnection connection = null;
         try {
-            connection = (HttpURLConnection) new URI(urlForNonce.apply(nonce)).toURL().openConnection();
-            connection.setRequestMethod("GET");
-            connection.setInstanceFollowRedirects(false);
-            connection.setUseCaches(false);
-            connection.setConnectTimeout(timeoutMillis);
-            connection.setReadTimeout(timeoutMillis);
-            connection.getResponseCode();
+            transport.get(ownListener, pathPrefix + nonce, timeoutMillis);
             return latch.getCount() == 0 || await(latch);
-        } catch (Exception unreachable) {
+        } catch (IOException | RuntimeException unreachable) {
             return latch.getCount() == 0;
         } finally {
             pending.remove(nonce);
-            if (connection != null) connection.disconnect();
         }
     }
 

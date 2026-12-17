@@ -96,7 +96,8 @@ class JavaPackDeliveryTest {
     private JavaPackDelivery newDelivery(boolean enabled) {
         // Offset 0: each fixture's HTTP server stands in for "Minecraft port + offset".
         return new JavaPackDelivery(QUIET, (task, delay, interval) -> () -> { }, () -> List.copyOf(backends),
-                () -> 0, List::of, tempDir.resolve("work").toFile(), KEY, () -> proxyPort, enabled);
+                () -> 0, List::of, tempDir.resolve("work").toFile(), KEY, () -> proxyPort,
+                () -> List.of((InetSocketAddress) listener.localAddress()), enabled);
     }
 
     @AfterEach

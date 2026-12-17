@@ -355,7 +355,7 @@ public class StatusCommand extends AdvancedCommand {
                 .count();
         if (untrusted > 0) {
             Logger.sendMessage(sender, "&7Player-supplied addresses not used: &f" + untrusted
-                    + " &7(a request to them did not arrive on this server)");
+                    + " &7(not confirmed as leading to this server)");
         }
 
         // What only the admin or their host can fix.

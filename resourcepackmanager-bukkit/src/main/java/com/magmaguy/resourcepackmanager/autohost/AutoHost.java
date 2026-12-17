@@ -453,7 +453,8 @@ public class AutoHost {
                 // player to another route first.
                 ProxyRouteMessage offer = proxyOffers.get(id);
                 boolean offerExpected = offer == null || (offer.pending() && offer.baseUrls().isEmpty());
-                if (proxyJavaDeliverySeen && offerExpected && joinSendDeferred.add(id)) {
+                boolean offerHeld = heldOffers.containsKey(id);
+                if ((proxyJavaDeliverySeen || offerHeld) && offerExpected && joinSendDeferred.add(id)) {
                     deferred = true;
                     return;
                 }
@@ -484,6 +485,25 @@ public class AutoHost {
         hostRoutes.prepare(claimed);
     }
 
+    /**
+     * {@code host:port} of the self-hosted route in use. It passed this server's own checks or
+     * was set by the admin, so a player who names the same address needs no further check.
+     */
+    private static List<String> confirmedRouteAuthorities() {
+        String url = selfHostedUrl;
+        if (url == null) return List.of();
+        try {
+            java.net.URI uri = java.net.URI.create(url);
+            if (!"http".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null) return List.of();
+            HostPort route = HostPort.parse(uri.getHost(), uri.getPort() < 0 ? 80 : uri.getPort());
+            // Only a route on the Minecraft port serves the paths a player's address is sent with.
+            if (route == null || !SAME_PORT_LABEL.equals(primarySelfLabel)) return List.of();
+            return List.of(route.authority());
+        } catch (RuntimeException unparsable) {
+            return List.of();
+        }
+    }
+
     /** Addresses read from the login event on servers that expose them nowhere else. */
     private static final Map<UUID, HostPort> loginHosts = new ConcurrentHashMap<>();
     private static final long PROXY_OFFER_WAIT_TICKS = 40L;
@@ -509,12 +529,47 @@ public class AutoHost {
      */
     public static void acceptProxyRoute(Player player, String payload) {
         UUID id = player.getUniqueId();
-        ProxyRouteMessage offer = ProxyRouteMessage.decode(payload, NetworkMode.getNetworkKey(), id,
-                System.currentTimeMillis());
-        if (offer == null) return;
+        String key = NetworkMode.getNetworkKey();
+        if (key == null || key.isBlank()) {
+            // The first player through a proxy carries both the network key and this offer, and
+            // BungeeCord delivers the offer first. It cannot be checked yet, so it is kept as
+            // received and checked the moment the key arrives. Nothing in it is used before then.
+            if (payload != null && payload.length() <= MAX_HELD_OFFER_CHARS
+                    && (heldOffers.size() < MAX_HELD_OFFERS || heldOffers.containsKey(id))) {
+                heldOffers.put(id, payload);
+                RSPLogger.detail("The proxy's pack offer for " + player.getName()
+                        + " arrived before the network key; it is checked when the key arrives.");
+            }
+            return;
+        }
+        ProxyRouteMessage offer = ProxyRouteMessage.decode(payload, key, id, System.currentTimeMillis());
+        if (offer == null) {
+            RSPLogger.detail("Ignored a pack offer on the proxy channel for " + player.getName()
+                    + ": it is not signed with this network's key, or is not for this player.");
+            return;
+        }
+        RSPLogger.detail("The proxy offers " + player.getName() + " this pack at " + offer.baseUrls().size()
+                + " address(es)" + (offer.pending() ? ", with a check still running" : "") + ".");
         proxyJavaDeliverySeen = true;
         proxyOffers.put(id, offer);
         if (awaitingPack.contains(id) && player.isOnline()) sendResourcePack(player);
+    }
+
+    /** Offers that arrived before this backend had a key to check them with, as received. */
+    private static final Map<UUID, String> heldOffers = new ConcurrentHashMap<>();
+    private static final int MAX_HELD_OFFERS = 64;
+    private static final int MAX_HELD_OFFER_CHARS = 2048;
+
+    /**
+     * Called once this backend has just received its network key: checks the offers that arrived
+     * ahead of it. One that was not signed with the key is dropped like any other.
+     */
+    public static void networkKeyArrived() {
+        for (UUID id : Set.copyOf(heldOffers.keySet())) {
+            String payload = heldOffers.remove(id);
+            Player player = Bukkit.getPlayer(id);
+            if (payload != null && player != null && player.isOnline()) acceptProxyRoute(player, payload);
+        }
     }
 
     /** Drop a player's delivery bookkeeping when they leave. */
@@ -526,6 +581,7 @@ public class AutoHost {
         playerHosts.remove(playerId);
         loginHosts.remove(playerId);
         proxyOffers.remove(playerId);
+        heldOffers.remove(playerId);
         waitingForAlternate.remove(playerId);
         joinSendDeferred.remove(playerId);
         GamePortHosting.forget(playerId);
@@ -1384,6 +1440,7 @@ public class AutoHost {
         waitingForAlternate.clear();
         joinSendDeferred.clear();
         proxyJavaDeliverySeen = false;
+        heldOffers.clear();
         remoteAlternateNote = null;
         selfHostRouteReports = List.of();
         if (stallWatchTask != null) {
@@ -2090,7 +2147,10 @@ public class AutoHost {
                             MagmaguyRspClient c = client;
                             if (c == null) throw new IOException("no magmaguy.com client");
                             return c.probe(url);
-                        });
+                        },
+                        new com.magmaguy.resourcepackmanager.http.delivery.LocalListeners(
+                                GamePortHosting::boundAddresses),
+                        AutoHost::confirmedRouteAuthorities);
             }
         } else {
             GamePortHosting.stop();

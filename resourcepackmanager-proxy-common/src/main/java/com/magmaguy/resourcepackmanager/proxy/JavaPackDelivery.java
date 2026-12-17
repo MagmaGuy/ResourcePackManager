@@ -109,6 +109,7 @@ public final class JavaPackDelivery {
     private final Map<String, BackendState> backends = new ConcurrentHashMap<>();
     private final AtomicBoolean polling = new AtomicBoolean();
     private final Set<String> announcedDownloads = ConcurrentHashMap.newKeySet();
+    private final Set<String> reportedAddresses = ConcurrentHashMap.newKeySet();
     private volatile Consumer<String> onBackendPackChanged = backend -> { };
     private volatile Consumer<HostPort> onAddressChecked = address -> { };
     private volatile boolean listenerHooked;
@@ -128,15 +129,18 @@ public final class JavaPackDelivery {
      */
     public JavaPackDelivery(ProxyLogger logger, ProxySchedulerAdapter scheduler, BackendListProvider backendList,
                             NetworkSync sync, File workingDir, String networkKey, IntSupplier listenerPort,
+                            Supplier<? extends java.util.Collection<java.net.InetSocketAddress>> boundListeners,
                             boolean enabled) {
         this(logger, scheduler, backendList, sync::networkHttpOffset, sync::announcedEndpoints, workingDir,
-                networkKey, listenerPort, enabled);
+                networkKey, listenerPort, boundListeners, enabled);
     }
 
     JavaPackDelivery(ProxyLogger logger, ProxySchedulerAdapter scheduler, BackendListProvider backendList,
                      IntSupplier networkHttpOffset,
                      Supplier<List<MagmaguyRspClient.BedrockEndpoint>> announcedEndpoints,
-                     File workingDir, String networkKey, IntSupplier listenerPort, boolean enabled) {
+                     File workingDir, String networkKey, IntSupplier listenerPort,
+                     Supplier<? extends java.util.Collection<java.net.InetSocketAddress>> boundListeners,
+                     boolean enabled) {
         this.logger = logger;
         this.scheduler = scheduler;
         this.backendList = backendList;
@@ -154,8 +158,20 @@ public final class JavaPackDelivery {
                 });
         pool.allowCoreThreadTimeOut(true);
         this.io = pool;
-        this.hostRoutes = new PlayerHostRoutes(verifier, io, this::probeFromOutside);
-        this.hostRoutes.setOnChecked(entry -> onAddressChecked.accept(entry.address()));
+        // A player's address is checked against the sockets this proxy really listens on, and
+        // otherwise only against the one public address the proxy confirmed for itself.
+        this.hostRoutes = new PlayerHostRoutes(verifier, io, this::probeFromOutside,
+                new com.magmaguy.resourcepackmanager.http.delivery.LocalListeners(boundListeners),
+                this::confirmedAuthorities);
+        this.hostRoutes.setOnChecked(entry -> {
+            // Said once per address: why players who typed it are not served on it.
+            if (entry.trust() == PlayerHostRoutes.Trust.UNTRUSTED && reportedAddresses.size() < 64
+                    && reportedAddresses.add(entry.address().authority())) {
+                logger.info("Java packs are not offered on " + entry.address().authority()
+                        + ", an address a player connected to: " + entry.detail() + ".");
+            }
+            onAddressChecked.accept(entry.address());
+        });
         // One line per pack, the first time a player's client gets all of it from this proxy:
         // the confirmation an admin looks for, without a line per player.
         this.service.setTransferListener(transfer -> {
@@ -509,6 +525,13 @@ public final class JavaPackDelivery {
         if (result.outcome() == RouteVerifier.Outcome.VERIFIED) {
             nextPublicCheckMillis = System.currentTimeMillis() + PRIMARY_RECHECK_MILLIS;
         }
+    }
+
+    private List<String> confirmedAuthorities() {
+        RouteVerifier.Result check = publicCheck;
+        String base = publicBase;
+        if (base == null || check == null || check.outcome() != RouteVerifier.Outcome.VERIFIED) return List.of();
+        return List.of(base.substring("http://".length()));
     }
 
     private MagmaguyRspClient.ProbeResult probeFromOutside(String url) throws IOException {

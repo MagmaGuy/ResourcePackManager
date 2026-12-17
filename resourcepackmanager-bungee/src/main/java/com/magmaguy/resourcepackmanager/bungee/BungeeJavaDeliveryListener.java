@@ -10,11 +10,12 @@ import net.md_5.bungee.api.connection.ProxiedPlayer;
 import net.md_5.bungee.api.connection.Server;
 import net.md_5.bungee.api.event.PluginMessageEvent;
 import net.md_5.bungee.api.event.PostLoginEvent;
-import net.md_5.bungee.api.event.ServerSwitchEvent;
+import net.md_5.bungee.api.event.ServerConnectedEvent;
 import net.md_5.bungee.api.plugin.Listener;
 import net.md_5.bungee.api.plugin.Plugin;
 import net.md_5.bungee.api.scheduler.ScheduledTask;
 import net.md_5.bungee.event.EventHandler;
+import net.md_5.bungee.event.EventPriority;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -46,6 +47,7 @@ public final class BungeeJavaDeliveryListener implements Listener {
     private final List<Channel> attached = new ArrayList<>();
     private ScheduledTask attachTask;
     private int attachAttempts;
+    private volatile boolean throttleUnavailable;
 
     BungeeJavaDeliveryListener(Plugin plugin, JavaPackDelivery delivery) {
         this.plugin = plugin;
@@ -67,7 +69,30 @@ public final class BungeeJavaDeliveryListener implements Listener {
                 }
             }
         });
+        delivery.service().setHttpConnectionListener(this::releaseFromLoginThrottle);
         attachTask = plugin.getProxy().getScheduler().schedule(plugin, this::attach, 1, 2, TimeUnit.SECONDS);
+    }
+
+    /**
+     * BungeeCord counts every connection from an address against its login throttle
+     * ({@code connection_throttle_limit} within {@code connection_throttle}) and closes the ones
+     * over it, pack downloads included. A player who pinged, joined and then downloads a pack is
+     * at that limit already. The proxy has its own call to take a connection back out of the
+     * count, which it uses for status pings; a connection that turned out to be a web request is
+     * taken out the same way, so downloads and this proxy's own address checks do not use up a
+     * player's logins. Pack hosting keeps its own per-address limits.
+     */
+    private void releaseFromLoginThrottle(java.net.SocketAddress remote) {
+        if (throttleUnavailable) return;
+        try {
+            Object proxy = plugin.getProxy();
+            Object throttle = proxy.getClass().getMethod("getConnectionThrottle").invoke(proxy);
+            if (throttle == null) return; // throttling is off
+            throttle.getClass().getMethod("unthrottle", java.net.SocketAddress.class).invoke(throttle, remote);
+        } catch (ReflectiveOperationException | RuntimeException differentBuild) {
+            // This proxy build is laid out differently: downloads count against the throttle as before.
+            throttleUnavailable = true;
+        }
     }
 
     void unregister() {
@@ -125,6 +150,17 @@ public final class BungeeJavaDeliveryListener implements Listener {
         return channels;
     }
 
+    /** The sockets pack hosting is attached to, as the proxy bound them. */
+    List<InetSocketAddress> boundAddresses() {
+        List<InetSocketAddress> bound = new ArrayList<>();
+        synchronized (attached) {
+            for (Channel listener : attached) {
+                if (listener.isOpen() && listener.localAddress() instanceof InetSocketAddress address) bound.add(address);
+            }
+        }
+        return bound;
+    }
+
     /** The port of the proxy's first listener, which is where players connect. */
     int listenerPort() {
         for (ListenerInfo listener : plugin.getProxy().getConfig().getListeners()) {
@@ -138,11 +174,20 @@ public final class BungeeJavaDeliveryListener implements Listener {
         delivery.playerConnecting(claimedAddress(event.getPlayer()));
     }
 
-    /** Fires once the player is on the backend, for the first server and for every switch. */
-    @EventHandler
-    public void onServerSwitch(ServerSwitchEvent event) {
-        Server server = event.getPlayer().getServer();
-        if (server != null) offer(event.getPlayer(), server);
+    /**
+     * Sends the offer once the backend connection carries game traffic, for the first server and
+     * for every switch.
+     *
+     * <p>Not on {@code ServerSwitchEvent}: with current clients BungeeCord fires that while the
+     * backend connection is still in its configuration phase, which is before this proxy hands
+     * the backend its network key and at a point where Paper passes no plugin message on to
+     * plugins. An offer sent then is lost, or arrives before the key that checks it. This event
+     * fires when the backend has logged the player in, and running after the key listener keeps
+     * the key ahead of the offer.</p>
+     */
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onServerConnected(ServerConnectedEvent event) {
+        if (event.getServer() != null) offer(event.getPlayer(), event.getServer());
     }
 
     /**

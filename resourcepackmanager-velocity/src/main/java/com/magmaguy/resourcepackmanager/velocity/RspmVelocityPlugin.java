@@ -192,7 +192,12 @@ public final class RspmVelocityPlugin {
 
         // Java packs on the proxy's own port. Attached here, before Velocity binds its listener.
         this.javaDelivery = new JavaPackDelivery(logger, scheduler, backendList, sync, workingDir, effectiveKey,
-                () -> proxy.getBoundAddress().getPort(), config.javaPackDelivery());
+                () -> proxy.getBoundAddress().getPort(),
+                () -> {
+                    java.net.InetSocketAddress bound = proxy.getBoundAddress();
+                    return bound == null || bound.isUnresolved() ? java.util.List.of() : java.util.List.of(bound);
+                },
+                config.javaPackDelivery());
         if (javaDelivery.enabled()) {
             String failure = VelocityListenerHook.attach(proxy, javaDelivery.service());
             javaDelivery.listenerHooked(failure == null, failure);

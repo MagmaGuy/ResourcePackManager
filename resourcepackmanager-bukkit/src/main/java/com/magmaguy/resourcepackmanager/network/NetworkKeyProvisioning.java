@@ -124,6 +124,8 @@ public final class NetworkKeyProvisioning implements PluginMessageListener {
 
         if (NetworkMode.acceptProvisionedKey(grantedKey)) {
             Logger.info("Run '/rspm status' here and on the proxy to confirm the fingerprints match.");
+            // An offer for this very player may have arrived just ahead of the key.
+            com.magmaguy.resourcepackmanager.autohost.AutoHost.networkKeyArrived();
         }
     }
 

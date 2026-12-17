@@ -325,7 +325,7 @@ public final class ProxyStatusRenderer {
         long rejected = javaDelivery.addresses().stream().filter(entry ->
                 entry.trust() == com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes.Trust.UNTRUSTED).count();
         line.accept("&7Player addresses: &a" + confirmed + " confirmed&7, " + rejected
-                + " not used &8(a request to them did not arrive here)&7; offers sent: " + javaDelivery.offersSent());
+                + " not used &8(not confirmed as leading to this proxy)&7; offers sent: " + javaDelivery.offersSent());
         line.accept("");
     }
 

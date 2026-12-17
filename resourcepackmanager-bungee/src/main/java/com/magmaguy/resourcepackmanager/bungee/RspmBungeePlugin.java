@@ -158,6 +158,8 @@ public final class RspmBungeePlugin extends Plugin {
         this.javaDelivery = new com.magmaguy.resourcepackmanager.proxy.JavaPackDelivery(
                 logger, scheduler, backendList, sync, workingDir, effectiveKey,
                 () -> javaDeliveryListener == null ? -1 : javaDeliveryListener.listenerPort(),
+                () -> javaDeliveryListener == null ? java.util.List.<java.net.InetSocketAddress>of()
+                        : javaDeliveryListener.boundAddresses(),
                 config.javaPackDelivery());
         if (javaDelivery.enabled()) {
             this.javaDeliveryListener = new BungeeJavaDeliveryListener(this, javaDelivery);

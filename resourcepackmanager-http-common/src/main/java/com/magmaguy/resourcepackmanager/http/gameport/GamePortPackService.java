@@ -83,6 +83,7 @@ public final class GamePortPackService implements AutoCloseable {
     private final AtomicLong notFound = new AtomicLong();
     private final AtomicLong refused = new AtomicLong();
     private final AtomicLong verifications = new AtomicLong();
+    private volatile java.util.function.Consumer<java.net.SocketAddress> httpConnectionListener;
     private final ArrayDeque<Transfer> recent = new ArrayDeque<>();
     private final ExecutorService io;
     private final Predicate<String> nonceObserver;
@@ -174,6 +175,25 @@ public final class GamePortPackService implements AutoCloseable {
             return null;
         }
         return entry;
+    }
+
+    /**
+     * Sets a listener told the remote address of every connection that turned out to carry a web
+     * request. A platform that counts connections per address against a login limit uses it to
+     * take web requests back out of that count. Called on the connection's event loop.
+     */
+    public void setHttpConnectionListener(java.util.function.Consumer<java.net.SocketAddress> listener) {
+        this.httpConnectionListener = listener;
+    }
+
+    void httpConnection(java.net.SocketAddress remote) {
+        java.util.function.Consumer<java.net.SocketAddress> listener = httpConnectionListener;
+        if (listener == null || remote == null) return;
+        try {
+            listener.accept(remote);
+        } catch (RuntimeException ignored) {
+            // Bookkeeping for the platform only; the request is served either way.
+        }
     }
 
     boolean observeNonce(String nonce) {
