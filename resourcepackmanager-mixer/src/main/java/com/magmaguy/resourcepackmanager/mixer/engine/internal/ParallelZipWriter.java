@@ -1,5 +1,7 @@
 package com.magmaguy.resourcepackmanager.mixer.engine.internal;
 
+import com.magmaguy.resourcepackmanager.mixer.optimize.PngOptimizer;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
@@ -51,8 +53,17 @@ import java.util.zip.Deflater;
  *   <li>the central directory and end-of-central-directory records match field for field,
  *       including the ZIP64 promotions {@code ZipOutputStream} applies past 4 GiB / 65,535 entries.</li>
  * </ul>
- * <p>{@code ParallelZipWriterDeterminismTest} pins this down by zipping the same trees through a
- * literal {@code ZipOutputStream} and through this class and asserting identical SHA-1.</p>
+ * <p>{@code OptimizedJavaPackTest} pins this down by zipping the same tree through a literal
+ * {@code ZipOutputStream} and through this class and asserting identical bytes.</p>
+ *
+ * <h2>The optimized layout</h2>
+ * <p>{@link #writeOptimized} trades that byte-identity for size, once: the archive hash changes when
+ * a server switches it on and is stable from then on. Every entry's sizes are known before its
+ * header is written, so the header carries them and the 16-byte data descriptor and the two 9-byte
+ * timestamp extras go away (34 bytes per file). Entries are deflated at the strongest level and
+ * stored uncompressed when deflating does not shrink them, which is the usual case for PNG and
+ * OGG. PNG entries first go through {@link PngOptimizer}, which keeps every pixel. Each of these
+ * depends only on the entry's own bytes, so unchanged inputs still produce an unchanged archive.</p>
  *
  * <h2>Cancellation</h2>
  * <p>{@link CancellationException} propagates from both the splice loop and the worker tasks, so a
@@ -83,11 +94,16 @@ public final class ParallelZipWriter {
     private static final int ZIP64_MAGICCOUNT = 0xFFFF;
     private static final long SIZEOF_ZIP64_END = 56;
 
+    private static final int METHOD_STORED = 0;
     private static final int METHOD_DEFLATED = 8;
     private static final int VERSION_DEFLATED = 20;
     private static final int VERSION_ZIP64 = 45;
     /** Data descriptor (bit 3) + UTF-8 name (bit 11): exactly what ZipOutputStream sets. */
     private static final int ENTRY_FLAG = 0x08 | 0x800;
+    private static final int DATA_DESCRIPTOR_FLAG = 0x08;
+    /** UTF-8 name only: the optimized layout writes sizes into the header instead of a descriptor. */
+    private static final int COMPACT_ENTRY_FLAG = 0x800;
+    private static final byte[] NO_EXTRA = new byte[0];
     // Both constants below are the fixed encodings of the pinned entry time 0L: it predates the
     // 1980 DOS epoch, so the DOS field is always the before-1980 sentinel and ZipOutputStream
     // always emits a 9-byte Info-ZIP "UT" extra carrying the zero Unix timestamp.
@@ -122,12 +138,27 @@ public final class ParallelZipWriter {
      */
     public static void write(List<Entry> entries, OutputStream out,
                              BooleanSupplier cancellationRequested) throws IOException {
+        write(entries, out, cancellationRequested, false);
+    }
+
+    /**
+     * Writes {@code entries} in the smaller layout described in the class comment. Readers see the
+     * same file names in the same order; PNG entries decode to the same pixels and every other
+     * entry has the same content.
+     */
+    public static void writeOptimized(List<Entry> entries, OutputStream out,
+                                      BooleanSupplier cancellationRequested) throws IOException {
+        write(entries, out, cancellationRequested, true);
+    }
+
+    private static void write(List<Entry> entries, OutputStream out,
+                              BooleanSupplier cancellationRequested, boolean optimized) throws IOException {
         checkCancelled(cancellationRequested);
         CountingOutputStream counting = new CountingOutputStream(out);
         List<CentralRecord> central = new ArrayList<>(entries.size());
 
         if (!entries.isEmpty()) {
-            compressAndSplice(entries, counting, central, cancellationRequested);
+            compressAndSplice(entries, counting, central, cancellationRequested, optimized);
         }
 
         checkCancelled(cancellationRequested);
@@ -142,7 +173,8 @@ public final class ParallelZipWriter {
 
     private static void compressAndSplice(List<Entry> entries, CountingOutputStream out,
                                           List<CentralRecord> central,
-                                          BooleanSupplier cancellationRequested) throws IOException {
+                                          BooleanSupplier cancellationRequested,
+                                          boolean optimized) throws IOException {
         try (CompressionOperation operation = new CompressionOperation(
                 Math.min(MAX_WORKERS, entries.size()))) {
             ArrayDeque<PendingCompression> inFlight =
@@ -154,14 +186,15 @@ public final class ParallelZipWriter {
                 checkCancelled(cancellationRequested);
                 while (next < entries.size() && inFlight.size() < MAX_PENDING_ENTRIES) {
                     Entry entry = entries.get(next);
-                    CompressionPlan plan = compressionPlan(entry);
+                    CompressionPlan plan = compressionPlan(entry, optimized);
                     if (reservedBytes + plan.reservedBytes() > IN_FLIGHT_BYTE_BUDGET
                             && !inFlight.isEmpty()) {
                         break;
                     }
-                    Future<Compressed> future = operation.submit(
-                            compressionTask(entry, plan, operation.tempDirectory(),
-                                    cancellationRequested));
+                    Future<Compressed> future = operation.submit(optimized && !plan.directToDisk()
+                            ? optimizedTask(entry, cancellationRequested)
+                            : compressionTask(entry, plan, operation.tempDirectory(),
+                                    cancellationRequested, optimized));
                     inFlight.add(new PendingCompression(future, plan.reservedBytes()));
                     reservedBytes += plan.reservedBytes();
                     next++;
@@ -172,11 +205,12 @@ public final class ParallelZipWriter {
                     long offset = out.count();
                     writeLocalHeader(out, compressed);
                     compressed.payload().writeTo(out, cancellationRequested);
-                    writeDataDescriptor(out, compressed);
+                    if (compressed.hasDataDescriptor()) writeDataDescriptor(out, compressed);
                     central.add(new CentralRecord(
                             compressed.nameBytes(), compressed.xdostime(),
                             compressed.extendedTimestamp(), compressed.crc(),
-                            compressed.compressedSize(), compressed.rawLength(), offset));
+                            compressed.compressedSize(), compressed.rawLength(), offset,
+                            compressed.flag(), compressed.method()));
                 } finally {
                     reservedBytes -= pending.reservedBytes();
                 }
@@ -200,17 +234,65 @@ public final class ParallelZipWriter {
         }
     }
 
+    /**
+     * The optimized path for an entry small enough to hold in memory: recompress a PNG, deflate at
+     * the strongest level, and keep the raw bytes instead when deflating gains nothing.
+     */
+    private static Callable<Compressed> optimizedTask(Entry entry, BooleanSupplier cancellationRequested) {
+        return () -> {
+            checkCancelled(cancellationRequested);
+            byte[] content = Files.readAllBytes(entry.file());
+            if (entry.name().regionMatches(true, entry.name().length() - 4, ".png", 0, 4)) {
+                content = PngOptimizer.optimize(content);
+                checkCancelled(cancellationRequested);
+            }
+            CRC32 crc = new CRC32();
+            crc.update(content);
+
+            byte[] deflated = new byte[content.length];
+            int deflatedLength = 0;
+            Deflater deflater = new Deflater(Deflater.BEST_COMPRESSION, true);
+            try {
+                deflater.setInput(content);
+                deflater.finish();
+                // The output buffer is exactly as large as the input: filling it before the stream
+                // ends means deflating did not shrink this entry.
+                while (!deflater.finished() && deflatedLength < deflated.length) {
+                    checkCancelled(cancellationRequested);
+                    deflatedLength += deflater.deflate(deflated, deflatedLength,
+                            Math.min(DEFLATE_CHUNK, deflated.length - deflatedLength));
+                }
+                boolean stored = !deflater.finished();
+                byte[] payload = stored ? content : deflated;
+                int payloadLength = stored ? content.length : deflatedLength;
+                return new Compressed(
+                        entry.name().getBytes(StandardCharsets.UTF_8),
+                        DOSTIME_BEFORE_1980,
+                        NO_EXTRA,
+                        crc.getValue(),
+                        new MemoryPayload(List.of(payload), payloadLength, payloadLength),
+                        content.length,
+                        COMPACT_ENTRY_FLAG,
+                        stored ? METHOD_STORED : METHOD_DEFLATED);
+            } finally {
+                deflater.end();
+            }
+        };
+    }
+
     private static Callable<Compressed> compressionTask(Entry entry,
                                                          CompressionPlan plan,
                                                          Path operationTempDirectory,
-                                                         BooleanSupplier cancellationRequested) {
+                                                         BooleanSupplier cancellationRequested,
+                                                         boolean optimized) {
         return () -> {
             checkCancelled(cancellationRequested);
             CRC32 crc = new CRC32();
             // Same construction ZipOutputStream uses: DEFAULT_COMPRESSION, raw deflate stream.
             // zlib's output under Z_NO_FLUSH does not depend on how the input was chunked, so
             // streaming 64 KB chunks yields the same bytes as the prior serial loop.
-            Deflater deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true);
+            Deflater deflater = new Deflater(
+                    optimized ? Deflater.BEST_COMPRESSION : Deflater.DEFAULT_COMPRESSION, true);
             SpoolingOutput compressed = new SpoolingOutput(
                     operationTempDirectory, plan.memoryLimit(), plan.directToDisk());
             boolean payloadTransferred = false;
@@ -241,13 +323,19 @@ public final class ParallelZipWriter {
                 }
                 CompressedPayload payload = compressed.complete();
                 payloadTransferred = true;
+                // An entry too large for 32-bit size fields keeps the descriptor layout, whose
+                // central record already carries the ZIP64 sizes.
+                boolean compact = optimized
+                        && payload.size() < ZIP64_MAGICVAL && rawLength < ZIP64_MAGICVAL;
                 return new Compressed(
                         entry.name().getBytes(StandardCharsets.UTF_8),
                         DOSTIME_BEFORE_1980,
-                        EPOCH_EXTENDED_TIMESTAMP,
+                        compact ? NO_EXTRA : EPOCH_EXTENDED_TIMESTAMP,
                         crc.getValue(),
                         payload,
-                        rawLength);
+                        rawLength,
+                        compact ? COMPACT_ENTRY_FLAG : ENTRY_FLAG,
+                        METHOD_DEFLATED);
             } finally {
                 deflater.end();
                 if (!payloadTransferred) compressed.close();
@@ -255,13 +343,15 @@ public final class ParallelZipWriter {
         };
     }
 
-    private static CompressionPlan compressionPlan(Entry entry) throws IOException {
+    private static CompressionPlan compressionPlan(Entry entry, boolean optimized) throws IOException {
         long rawSize = Files.size(entry.file());
         if (rawSize < 0L || rawSize > MAX_IN_MEMORY_RAW_SIZE) {
             return new CompressionPlan(true, 0L, STREAMING_WORKING_SET);
         }
         long memoryLimit = estimatedDeflateBound(rawSize);
-        long reserved = Math.min(IN_FLIGHT_BYTE_BUDGET, memoryLimit + STREAMING_WORKING_SET);
+        // The optimized path holds the whole entry next to its compressed form.
+        long held = optimized ? memoryLimit + rawSize : memoryLimit;
+        long reserved = Math.min(IN_FLIGHT_BYTE_BUDGET, held + STREAMING_WORKING_SET);
         return new CompressionPlan(false, memoryLimit, reserved);
     }
 
@@ -295,13 +385,14 @@ public final class ParallelZipWriter {
         int position = 0;
         position = putInt(header, position, LOCSIG);
         position = putShort(header, position, VERSION_DEFLATED);
-        position = putShort(header, position, ENTRY_FLAG);
-        position = putShort(header, position, METHOD_DEFLATED);
+        position = putShort(header, position, entry.flag());
+        position = putShort(header, position, entry.method());
         position = putInt(header, position, (int) entry.xdostime());
-        // crc / compressed size / uncompressed size all land in the trailing data descriptor.
-        position = putInt(header, position, 0);
-        position = putInt(header, position, 0);
-        position = putInt(header, position, 0);
+        // With a data descriptor, crc / compressed size / uncompressed size all land there instead.
+        boolean descriptor = entry.hasDataDescriptor();
+        position = putInt(header, position, descriptor ? 0 : (int) entry.crc());
+        position = putInt(header, position, descriptor ? 0 : (int) entry.compressedSize());
+        position = putInt(header, position, descriptor ? 0 : (int) entry.rawLength());
         position = putShort(header, position, name.length);
         position = putShort(header, position, extra.length);
         System.arraycopy(name, 0, header, position, name.length);
@@ -359,8 +450,8 @@ public final class ParallelZipWriter {
         position = putInt(header, position, CENSIG);
         position = putShort(header, position, hasZip64 ? VERSION_ZIP64 : VERSION_DEFLATED);
         position = putShort(header, position, hasZip64 ? VERSION_ZIP64 : VERSION_DEFLATED);
-        position = putShort(header, position, ENTRY_FLAG);
-        position = putShort(header, position, METHOD_DEFLATED);
+        position = putShort(header, position, record.flag());
+        position = putShort(header, position, record.method());
         position = putInt(header, position, (int) record.xdostime());
         position = putInt(header, position, (int) record.crc());
         position = putInt(header, position, (int) compressedSize);
@@ -481,9 +572,14 @@ public final class ParallelZipWriter {
     }
 
     private record Compressed(byte[] nameBytes, long xdostime, byte[] extendedTimestamp, long crc,
-                              CompressedPayload payload, long rawLength) implements AutoCloseable {
+                              CompressedPayload payload, long rawLength, int flag, int method)
+            implements AutoCloseable {
         private long compressedSize() {
             return payload.size();
+        }
+
+        private boolean hasDataDescriptor() {
+            return (flag & DATA_DESCRIPTOR_FLAG) != 0;
         }
 
         @Override
@@ -493,7 +589,7 @@ public final class ParallelZipWriter {
     }
 
     private record CentralRecord(byte[] nameBytes, long xdostime, byte[] extendedTimestamp, long crc,
-                                 long compressedSize, long rawSize, long offset) {
+                                 long compressedSize, long rawSize, long offset, int flag, int method) {
     }
 
     private interface CompressedPayload extends AutoCloseable {

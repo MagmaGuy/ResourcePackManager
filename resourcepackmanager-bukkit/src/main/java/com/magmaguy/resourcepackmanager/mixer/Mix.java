@@ -246,7 +246,8 @@ public class Mix {
                 reusableJavaSha1,
                 bedrockExcludedFiles,
                 conversionContext.isBedrockSoundConversionEnabled(),
-                bedrockSoundExcludedFiles
+                bedrockSoundExcludedFiles,
+                DefaultConfig.isOptimizeResourcePack()
         );
         if (!bedrockExcludedFiles.isEmpty())
             Logger.info("Bedrock conversion leaves out " + bedrockExcludedFiles.stream().map(File::getName)
@@ -388,7 +389,7 @@ public class Mix {
     /**
      * Fingerprints everything that can change the merged Java pack: the ordered list of source
      * packs (name + size + content hash), the mixer output revision, and the settings that alter its
-     * bytes. Bedrock conversion is deliberately not part of this key: it is a separate output
+     * bytes (see {@link #outputRevision(boolean)}). Bedrock conversion is deliberately not part of this key: it is a separate output
      * derived after the Java mix.
      * {@link #reuseExistingMix(String, File, boolean)} independently requires that output when conversion
      * is enabled, so changing false to true still fails closed when the Bedrock pack is absent.
@@ -400,7 +401,18 @@ public class Mix {
      */
     static String calculateInputFingerprint(List<File> inputs,
                                             BooleanSupplier cancellationRequested) {
-        return calculateInputFingerprint(inputs, MIXER_OUTPUT_REVISION, cancellationRequested);
+        return calculateInputFingerprint(inputs, outputRevision(DefaultConfig.isOptimizeResourcePack()),
+                cancellationRequested);
+    }
+
+    /**
+     * The revision that goes into the fingerprint. The optimized archive has different bytes from
+     * the plain one, so the setting is part of it; with the setting off the revision is the plain
+     * one, and such a server keeps the fingerprint it already has. Bump the suffix whenever the
+     * optimizer can produce different bytes from the same pack.
+     */
+    static String outputRevision(boolean optimizedJavaPack) {
+        return optimizedJavaPack ? MIXER_OUTPUT_REVISION + "+optimized-v1" : MIXER_OUTPUT_REVISION;
     }
 
     static String calculateInputFingerprint(List<File> inputs,

@@ -83,6 +83,16 @@ public final class ZipUtil {
 
     public static ZipResult zipJavaResourcePackWithSha1(File directory, String targetZipPath,
                                                         BooleanSupplier cancellationRequested) {
+        return zipJavaResourcePackWithSha1(directory, targetZipPath, cancellationRequested, false);
+    }
+
+    /**
+     * @param optimized write the smaller archive layout of {@link ParallelZipWriter#writeOptimized};
+     *                  the folder on disk is read, never changed
+     */
+    public static ZipResult zipJavaResourcePackWithSha1(File directory, String targetZipPath,
+                                                        BooleanSupplier cancellationRequested,
+                                                        boolean optimized) {
         if (!directory.exists()) {
             return new ZipResult(false, null);
         }
@@ -91,7 +101,7 @@ public final class ZipUtil {
         try {
             Files.deleteIfExists(temporary);
             MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
-            zipInternal(directory, temporary.toString(), sha1, cancellationRequested);
+            zipInternal(directory, temporary.toString(), sha1, cancellationRequested, optimized);
             checkCancelled(cancellationRequested);
             publishAtomically(temporary, target);
             return new ZipResult(true, sha1.digest());
@@ -115,14 +125,16 @@ public final class ZipUtil {
 
     private static void zipInternal(File file, String destZipFile,
                                     MessageDigest outputDigest,
-                                    BooleanSupplier cancellationRequested) throws IOException {
+                                    BooleanSupplier cancellationRequested,
+                                    boolean optimized) throws IOException {
         checkCancelled(cancellationRequested);
         List<ParallelZipWriter.Entry> entries =
                 collectZipContents(file, cancellationRequested);
         checkCancelled(cancellationRequested);
         // The archive is deflated on a bounded pool and spliced back together in this exact
         // (already-sorted) order, so the bytes — and therefore the SHA-1 clients cache against —
-        // are identical to the old single-threaded ZipOutputStream write. See ParallelZipWriter.
+        // are identical to the old single-threaded ZipOutputStream write. The optimized layout
+        // has different bytes, equally stable for unchanged inputs. See ParallelZipWriter.
         //
         // BufferedOutputStream matters more than it looks: ZipOutputStream used to hand the
         // FileOutputStream 512-byte deflate chunks, so a 20 MB pack meant ~40k unbuffered
@@ -132,7 +144,8 @@ public final class ZipUtil {
             OutputStream target = outputDigest == null
                     ? buffered
                     : new DigestOutputStream(buffered, outputDigest);
-            ParallelZipWriter.write(entries, target, cancellationRequested);
+            if (optimized) ParallelZipWriter.writeOptimized(entries, target, cancellationRequested);
+            else ParallelZipWriter.write(entries, target, cancellationRequested);
             target.flush();
         }
     }

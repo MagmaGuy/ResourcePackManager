@@ -39,6 +39,8 @@ public class DefaultConfig extends ConfigurationFile {
     @Getter
     private static String resourcePackRerouting;
     @Getter
+    private static boolean optimizeResourcePack = true;
+    @Getter
     private static boolean bedrockConversionEnabled = true;
     @Getter
     private static boolean geyserExtensionAutoInstall = true;
@@ -155,6 +157,14 @@ public class DefaultConfig extends ConfigurationFile {
                         "ResourcePackManage/output",
                         "If you don't know what any of what is written here means, just don't touch this setting!"),
                 fileConfiguration, "resourcePackRerouting", "");
+
+        optimizeResourcePack = ConfigurationEngine.setBoolean(
+                List.of(
+                        "Makes the Java resource pack smaller to download without changing how anything looks or",
+                        "sounds. Textures are recompressed with every pixel kept, and the zip carries less",
+                        "bookkeeping per file. The Bedrock pack is not affected.",
+                        "Changing this setting changes the pack once, so players download it one more time."),
+                fileConfiguration, "optimizeResourcePack", true);
 
         bedrockConversionEnabled = ConfigurationEngine.setBoolean(
                 List.of("Enables automatic conversion of the merged Java resource pack to a Bedrock resource pack for GeyserMC."),

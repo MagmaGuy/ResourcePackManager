@@ -148,7 +148,8 @@ public final class MixEngine {
                 sha1Bytes = java.util.HexFormat.of().parseHex(sha1Hex);
             } else {
                 ZipUtil.ZipResult zipResult = ZipUtil.zipJavaResourcePackWithSha1(
-                        mergedDir, mergedZip.getAbsolutePath(), cancellationRequested);
+                        mergedDir, mergedZip.getAbsolutePath(), cancellationRequested,
+                        input.optimizeJavaPack());
                 checkCancelled();
                 if (!zipResult.success())
                     throw new IOException("Failed to zip merged resource pack into " + mergedZip.getAbsolutePath());

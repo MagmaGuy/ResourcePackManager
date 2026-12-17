@@ -22,7 +22,8 @@ public record MixInput(
     String reusableArchiveSha1, // optional verified prior Java output; rebuild expanded converter input only
     Set<File> bedrockExcludedPacks, // members of orderedPacks left out of the Bedrock converter's input
     boolean bedrockSounds,          // the Bedrock converter carries custom sounds over
-    Set<File> bedrockSoundExcludedPacks // members of orderedPacks whose sounds the Bedrock converter leaves out
+    Set<File> bedrockSoundExcludedPacks, // members of orderedPacks whose sounds the Bedrock converter leaves out
+    boolean optimizeJavaPack        // shrink the published Java zip without changing what the client decodes
 ) {
     public MixInput {
         bedrockExcludedPacks = bedrockExcludedPacks == null ? Set.of() : Set.copyOf(bedrockExcludedPacks);
@@ -32,9 +33,16 @@ public record MixInput(
 
     public MixInput(List<File> orderedPacks, File outputDir, File collisionLogDir,
                     String outputName, boolean writeCollisionLog, String reusableArchiveSha1,
+                    Set<File> bedrockExcludedPacks, boolean bedrockSounds, Set<File> bedrockSoundExcludedPacks) {
+        this(orderedPacks, outputDir, collisionLogDir, outputName, writeCollisionLog,
+                reusableArchiveSha1, bedrockExcludedPacks, bedrockSounds, bedrockSoundExcludedPacks, false);
+    }
+
+    public MixInput(List<File> orderedPacks, File outputDir, File collisionLogDir,
+                    String outputName, boolean writeCollisionLog, String reusableArchiveSha1,
                     Set<File> bedrockExcludedPacks) {
         this(orderedPacks, outputDir, collisionLogDir, outputName, writeCollisionLog,
-                reusableArchiveSha1, bedrockExcludedPacks, false, Set.of());
+                reusableArchiveSha1, bedrockExcludedPacks, false, Set.of(), false);
     }
 
     public MixInput(List<File> orderedPacks, File outputDir,
