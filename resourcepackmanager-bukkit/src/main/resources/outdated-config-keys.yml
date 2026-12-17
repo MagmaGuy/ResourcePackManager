@@ -1,0 +1,26 @@
+# Complete unedited backend configs only. Bukkit's initial save and subsequent
+# saves differ in which comments are present. CRLF is normalized to LF.
+config.yml:
+  - files: [config.yml]
+    sha256:
+      # 2.4.0–2.4.2
+      - 636a65bd30001141f549f2337e934f8c64e2152906696385fe7f32087f0a041e
+      - 844a0c56ced49c1cd6772d1bc0a930b897f121ee12481c935e780424506de54e
+      # 2.4.3–2.4.8 (the first save before 2.4.6 is also covered above)
+      - 0d5311dbddf0c3a9d043fc8f9d1dbf547f9735d9261db8e46e8b0718e734fc0e
+      - 3fac4ac1442bc49d27410901951530b309b85408c40cc5320ace0800035407c1
+      # 2.4.9
+      - 112fbba0aee7970ad41afabcf49b2e400c74ffa6829fe0c86716654e2a76a743
+      - 54eb05a3729031c4305a3f8b5676f13cb758baacb8f2b06cd8c4a117db41a5b4
+      # 2.4.10–2.4.11
+      - 1186081131a05f04515f2c7bbc1e2c66c4fb54bdee5efc9be70bf6274ebeaa0b
+      - ffe0dda636b3925df61db805e5f95d82510e21c19759a4e6e21120d4fe75c1a0
+      # 2.4.12–2.4.13
+      - ba3961781732be6fe0514cf69c2244d28232f282abece445c5be2d1540cbc944
+      - 5d5b5fca9f3997f6ab1b962abcc6df8cdd3188add9ee9d0e61a7c3728dc6f12c
+      # 2.4.14–2.4.15
+      - f358f871e04be8bf4716092ada0c71af3840705ba70acd0f1f150032fb3db912
+      - 447018cc8d69e818e7aef3f5a6890f505860a79bd4146ffe89cd39f68bb1b6ff
+      # 2.4.16
+      - 448231e4007ec3e6bd7ad7b7579f857af74901bd59956750336d0cc6aa09e0ad
+      - 138a6ffd5a8633505d02afe52535a3f886074db3753913318052b014cf22dedc

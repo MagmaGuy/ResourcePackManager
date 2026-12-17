@@ -2,6 +2,7 @@ package com.magmaguy.resourcepackmanager;
 
 import com.magmaguy.magmacore.MagmaCore;
 import com.magmaguy.magmacore.command.CommandManager;
+import com.magmaguy.magmacore.config.OutdatedConfigurationArchive;
 import com.magmaguy.magmacore.initialization.PluginInitializationConfig;
 import com.magmaguy.magmacore.initialization.PluginInitializationContext;
 import com.magmaguy.magmacore.initialization.PluginInitializationState;
@@ -98,6 +99,10 @@ public class ResourcePackManager extends JavaPlugin {
         // copied saved mix before MagmaCore waits for every soft dependency.
         // Plugin source discovery and staging still happen in the normal
         // dependency-aware initialization below.
+        // /rspm reload calls onEnable directly after shutdown unregisters the owner.
+        // Check the original bytes before DefaultConfig writes new keys and comments.
+        OutdatedConfigurationArchive.register(this);
+        OutdatedConfigurationArchive.archiveFor(this);
         new DataConfig();
         new DefaultConfig();
         new CompatiblePluginConfig();

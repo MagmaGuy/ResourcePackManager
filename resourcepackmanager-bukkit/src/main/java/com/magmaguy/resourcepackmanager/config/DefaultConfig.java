@@ -79,6 +79,22 @@ public class DefaultConfig extends ConfigurationFile {
         instance = this;
     }
 
+    @Override
+    public void saveDefaults() {
+        // Bukkit ignores comments on keys that only exist in the defaults. Materialize
+        // missing keys and attach their comments before the very first write.
+        boolean added = false;
+        var defaults = fileConfiguration.getDefaults();
+        for (String key : defaults.getKeys(false)) {
+            if (!fileConfiguration.isSet(key) && !defaults.isConfigurationSection(key)) {
+                fileConfiguration.set(key, defaults.get(key));
+                added = true;
+            }
+        }
+        if (added) initializeValues();
+        super.saveDefaults();
+    }
+
     /**
      * Applies verbose logging immediately and persists the choice across
      * restarts. The in-memory flag is changed only after the config save

@@ -6,9 +6,16 @@ import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 import java.io.IOException;
 import java.io.Reader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 public final class RspmProxyConfig {
@@ -38,8 +45,11 @@ public final class RspmProxyConfig {
 
     public static RspmProxyConfig loadOrCreate(Path dataDir) throws IOException {
         Files.createDirectories(dataDir);
-        Path configFile = dataDir.resolve("config.yml");
-        if (!Files.exists(configFile)) {
+        Path configFile = dataDir.resolve("config.yml").toAbsolutePath().normalize();
+        if (Files.isRegularFile(configFile, LinkOption.NOFOLLOW_LINKS)) {
+            archiveShippedConfig(configFile);
+        }
+        if (!Files.exists(configFile, LinkOption.NOFOLLOW_LINKS)) {
             writeDefaults(configFile);
         }
         try (Reader r = Files.newBufferedReader(configFile)) {
@@ -73,6 +83,41 @@ public final class RspmProxyConfig {
                     String.valueOf(data.getOrDefault("java-pack-delivery", true)).trim());
             return new RspmProxyConfig(offset, extensionAutoInstall, javaDelivery);
         }
+    }
+
+    // The proxy has no Bukkit or MagmaCore lifecycle. Read only the proxy's exact
+    // source rules, never the backend policy in the root of the universal jar.
+    private static void archiveShippedConfig(Path file) throws IOException {
+        if (Files.size(file) > 65536 || !file.toRealPath().equals(file)) return;
+        String original = Files.readString(file);
+        String digest;
+        try {
+            digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(original.replace("\r\n", "\n").getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+        try (var input = RspmProxyConfig.class.getResourceAsStream("outdated-config-keys.yml")) {
+            if (input == null) throw new IOException("Missing proxy configuration archive rules");
+            Map<String, List<Map<String, List<String>>>> rules =
+                    new Yaml(new SafeConstructor(new LoaderOptions())).load(input);
+            if (rules.get("config.yml").stream().noneMatch(rule ->
+                    List.of("config.yml").equals(rule.get("files")) && rule.get("sha256").contains(digest))) return;
+        }
+
+        Path data = file.getParent();
+        Path archive = data.getParent();
+        for (String part : List.of("MagmaCore", "outdated files", data.getFileName().toString())) {
+            archive = archive.resolve(part);
+            if (!Files.exists(archive, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(archive);
+            if (!archive.toRealPath().equals(archive)) return;
+        }
+        if (!file.toRealPath().equals(file) || !original.equals(Files.readString(file)))
+            throw new IOException("Proxy configuration changed during archival");
+        Path destination = Files.createTempDirectory(archive, "proxy-").resolve("config.yml");
+        Files.move(file, destination);
+        System.getLogger(RspmProxyConfig.class.getName()).log(System.Logger.Level.INFO,
+                "Archived the previous default proxy configuration at " + destination);
     }
 
     private static void writeDefaults(Path configFile) throws IOException {
@@ -130,6 +175,6 @@ public final class RspmProxyConfig {
                 # Set false to never answer web requests on the proxy's port. Needs a restart.
                 java-pack-delivery: true
                 """;
-        Files.writeString(configFile, yaml);
+        Files.writeString(configFile, yaml, StandardOpenOption.CREATE_NEW);
     }
 }

@@ -1,0 +1,5 @@
+# Velocity and BungeeCord generated the same config throughout 2.4.0–2.4.16.
+config.yml:
+  - files: [config.yml]
+    sha256:
+      - fdf5fb1c20bac61ee9dbb1bd3422b8c8d4be8e7527a030f8833ed56013d1ae71
