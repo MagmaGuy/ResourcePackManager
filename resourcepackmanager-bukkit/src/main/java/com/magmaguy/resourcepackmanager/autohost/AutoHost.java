@@ -16,6 +16,12 @@ import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
 import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.UploadResult;
 import com.magmaguy.resourcepackmanager.http.PackHttpServer;
 import com.magmaguy.resourcepackmanager.http.RspError;
+import com.magmaguy.resourcepackmanager.http.delivery.ClientDeliveries;
+import com.magmaguy.resourcepackmanager.http.delivery.HostPort;
+import com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes;
+import com.magmaguy.resourcepackmanager.http.delivery.ProxyRouteMessage;
+import com.magmaguy.resourcepackmanager.http.delivery.RouteVerifier;
+import com.magmaguy.resourcepackmanager.http.gameport.GamePortPackService;
 import com.magmaguy.resourcepackmanager.update.BackendPluginUpdateArtifactProvider;
 import lombok.Getter;
 import org.bukkit.Bukkit;
@@ -29,7 +35,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -74,16 +82,6 @@ public class AutoHost {
     private static final long JOIN_SEND_DELAY_TICKS = 20L;
     /** Delay between self-heal resends triggered by a failed status report. */
     private static final long RESEND_DELAY_TICKS = 40L;
-    /** Cap on automatic resends per player session before we stop and tell the operator. */
-    private static final int MAX_RESEND_ATTEMPTS = 3;
-    /**
-     * Per-player resend counter, keyed by player UUID. Reset on (re)join and
-     * cleared on success, decline, quit, or give-up. Concurrent map purely for
-     * safety; all access is on the main thread.
-     */
-    private static final Map<UUID, Integer> resendAttempts = new ConcurrentHashMap<>();
-    /** Prevent duplicate status events from queueing overlapping retries. */
-    private static final Set<UUID> resendPending = ConcurrentHashMap.newKeySet();
     private static final Map<UUID, BukkitTask> joinSendTasks = new ConcurrentHashMap<>();
     private static final Map<UUID, BukkitTask> resendTasks = new ConcurrentHashMap<>();
     private static final Map<UUID, Long> playerSessionGenerations = new ConcurrentHashMap<>();
@@ -94,6 +92,36 @@ public class AutoHost {
      * lifecycle sends to these players instead of leaving them without a pack.
      */
     private static final Set<UUID> awaitingPack = ConcurrentHashMap.newKeySet();
+
+    static final String SAME_PORT_LABEL = "same port";
+    static final String REMOTE_LABEL = "magmaguy.com";
+    static final String PROXY_LABEL = "proxy";
+    static final String PLAYER_ADDRESS_LABEL = "same port, player's address";
+    private static final long STALL_CHECK_PERIOD_TICKS = 100L;
+    /** Sees the one-time values of reachability checks arrive on either HTTP server. */
+    private static final RouteVerifier ROUTE_VERIFIER = new RouteVerifier();
+    /** Per-player delivery state: which route each client is on and what it reported. */
+    private static final ClientDeliveries DELIVERIES = new ClientDeliveries();
+    /** Address each standalone player's client says it connected to. A claim until verified. */
+    private static final Map<UUID, HostPort> playerHosts = new ConcurrentHashMap<>();
+    /** The proxy's latest offer to serve each player's pack. */
+    private static final Map<UUID, ProxyRouteMessage> proxyOffers = new ConcurrentHashMap<>();
+    /** Players whose routes all failed while another route is being prepared. */
+    private static final Set<UUID> waitingForAlternate = ConcurrentHashMap.newKeySet();
+    private static final Set<UUID> joinSendDeferred = ConcurrentHashMap.newKeySet();
+    private static final AtomicBoolean remoteAlternateRunning = new AtomicBoolean();
+    private static final Object REMOTE_LOCK = new Object();
+    private static final AtomicLong selfPortCompleted = new AtomicLong();
+    private static final AtomicLong selfPortAborted = new AtomicLong();
+    private static volatile PlayerHostRoutes playerHostRoutes;
+    private static volatile boolean proxyJavaDeliverySeen;
+    private static volatile String remoteAlternateNote;
+    private static volatile String primarySelfLabel = "self-hosting";
+    /** URL of the separate-port or admin-supplied route, whether or not it is the one in use. */
+    private static volatile String selfPortUrl;
+    @Getter
+    private static volatile List<SelfHostRouteReport> selfHostRouteReports = List.of();
+    private static BukkitTask stallWatchTask;
 
     // Timeout settings for HTTP requests (in seconds)
     private static final int DEFAULT_SOCKET_TIMEOUT = 60;
@@ -243,53 +271,156 @@ public class AutoHost {
     }
 
     public static void sendResourcePack(Player player) {
+        offerPack(player, true);
+    }
+
+    /**
+     * Offers the current pack to one player on the best route available to them.
+     *
+     * @param automatic false only when continuing a delivery that already failed on another route
+     */
+    private static void offerPack(Player player, boolean automatic) {
         if (BedrockChecker.isBedrock(player)) {
             RSPLogger.detail("Skipping Java resource pack send for Bedrock/Floodgate player " + player.getName()
                     + "; proxy Geyser handles Bedrock pack delivery.");
             return;
         }
+        UUID id = player.getUniqueId();
+        File pack = Mix.getFinalResourcePack();
+        String sha1 = Mix.getFinalSHA1();
+        List<ClientDeliveries.Route> routes = pack == null || sha1 == null ? List.of() : routesFor(id, sha1);
 
-        String url;
-        byte[] hash;
-        UUID packUuid = RESOURCE_PACK_UUID;
-
-        // Standalone and network mode both push the backend's OWN pack URL to Java
-        // clients. Cross-backend merging is a Bedrock-only feature in this design
-        // (proxy mixes + serves merged pack via Geyser); Java clients on multi-
-        // backend networks see per-backend packs. See docs/network-mode.md.
-        //
-        // Not-ready path: pack is still being mixed / uploaded. The player will
-        // get the pack automatically once AutoHost finishes (broadcastResourcePackSync
-        // re-pushes to every online player on first-success), so they don't need
-        // to rejoin — but they need to KNOW that's the situation rather than
-        // silently see no pack prompt and assume the server is broken. This
-        // warning supersedes the Bedrock-side "pack not ready" modal Geyser-side
-        // fires on the proxy: if the BACKEND'S pack isn't built, neither Java nor
-        // Bedrock can ever work, so the Java/backend warning is the root-cause
-        // signal admins should see first.
-        if (!done) {
-            awaitingPack.add(player.getUniqueId());
-            warnPackNotReady(player);
+        // Not-ready path: the pack is still being mixed, checked or uploaded. The player gets it
+        // automatically once a route exists (sendToOnlinePlayersIfFirstUpload), so they don't need
+        // to rejoin, but they need to KNOW that rather than see no prompt and assume the server is
+        // broken. If the backend's pack isn't built, neither Java nor Bedrock can work, so this is
+        // the root-cause signal admins should see first.
+        if (routes.isEmpty()) {
+            awaitingPack.add(id);
+            if (!done) warnPackNotReady(player);
             return;
         }
-        if (selfHostedUrl != null) {
-            url = selfHostedUrl;
-        } else if (rspUUID != null) {
-            url = MagmaguyRspClient.BASE_URL + rspUUID;
-        } else {
-            awaitingPack.add(player.getUniqueId());
+        awaitingPack.remove(id);
+        applyDecision(player, DELIVERIES.offer(id, sha1, pack.length(), routes, automatic,
+                System.currentTimeMillis()), sha1);
+    }
+
+    /**
+     * Every route this player can be sent right now, best first. All of them serve the same
+     * bytes, so the SHA-1 sent with the pack is the same whichever one is used.
+     */
+    private static List<ClientDeliveries.Route> routesFor(UUID id, String sha1) {
+        List<ClientDeliveries.Route> routes = new ArrayList<>();
+        String packPath = GamePortPackService.packPath(sha1);
+        String selfUrl = selfHostedUrl;
+        // selfHostForce means this one address and nothing else, as the admin asked.
+        if (DefaultConfig.isSelfHostForce()) {
+            if (selfUrl != null) {
+                routes.add(new ClientDeliveries.Route("self:" + selfUrl, primarySelfLabel, selfUrl, false));
+            }
+            return routes;
+        }
+        // An address the admin configured goes first; the automatic routes back it up.
+        boolean adminUrl = selfUrl != null && "selfHostExternalUrl".equals(primarySelfLabel);
+        if (adminUrl) routes.add(new ClientDeliveries.Route("self:" + selfUrl, primarySelfLabel, selfUrl, false));
+        // The proxy's copy, when it is the pack this backend currently has.
+        ProxyRouteMessage offer = proxyOffers.get(id);
+        if (offer != null && sha1.equalsIgnoreCase(offer.sha1())) {
+            for (String base : offer.baseUrls()) {
+                routes.add(new ClientDeliveries.Route("proxy:" + base, PROXY_LABEL, base + packPath, false));
+            }
+        }
+        // The address the player themselves connected to, once shown to lead here.
+        PlayerHostRoutes hostRoutes = playerHostRoutes;
+        HostPort claimed = playerHosts.get(id);
+        if (hostRoutes != null && claimed != null && GamePortHosting.active()) {
+            hostRoutes.prepare(claimed); // no-op while the last check is recent
+            String base = hostRoutes.trustedBase(claimed);
+            if (base != null && !(base + packPath).equals(selfUrl)) {
+                routes.add(new ClientDeliveries.Route("address:" + base, PLAYER_ADDRESS_LABEL, base + packPath, true));
+            }
+        }
+        if (selfUrl != null && !adminUrl) {
+            routes.add(new ClientDeliveries.Route("self:" + selfUrl, primarySelfLabel, selfUrl,
+                    SAME_PORT_LABEL.equals(primarySelfLabel)));
+        }
+        String remoteId = rspUUID;
+        if (remoteId != null && sha1.equals(publishedSHA1)) {
+            routes.add(new ClientDeliveries.Route("remote", REMOTE_LABEL, MagmaguyRspClient.BASE_URL + remoteId, false));
+        }
+        return routes;
+    }
+
+    /** Carries out a delivery decision for one player. Main thread only. */
+    private static void applyDecision(Player player, ClientDeliveries.Decision decision, String sha1) {
+        UUID id = player.getUniqueId();
+        if (decision instanceof ClientDeliveries.Send send) {
+            RSPLogger.detail("Sending resource pack to " + player.getName() + " via " + send.route().label()
+                    + (send.sendNumber() > 1 ? " (send " + send.sendNumber() + ", after " + send.reason() + ")" : ""));
+            // addResourcePack lets our pack coexist with other plugins' packs.
+            player.addResourcePack(RESOURCE_PACK_UUID, send.route().url(), Mix.getFinalSHA1Bytes(),
+                    DefaultConfig.getResourcePackPrompt(), DefaultConfig.isForceResourcePack());
+        } else if (decision instanceof ClientDeliveries.Stop stop) {
+            if (stop.warn()) {
+                Logger.warn("Resource pack delivery to " + player.getName() + " stopped: " + stop.reason()
+                        + ". /rspm status lists the routes and results; the player can retry with /rspm reload.");
+            }
+        } else if (decision instanceof ClientDeliveries.Exhausted exhausted) {
+            prepareAlternateFor(player, exhausted.lastFailure(), sha1);
+        }
+    }
+
+    /**
+     * A client failed on every route it was offered. If magmaguy.com hosting can still be added
+     * as a route, register the pack there and continue; otherwise retry the last route.
+     */
+    private static void prepareAlternateFor(Player player, String lastFailure, String sha1) {
+        UUID id = player.getUniqueId();
+        LifecycleRun run = lifecycleRun;
+        if (run != null && canPrepareRemoteAlternate(run, sha1)) {
+            waitingForAlternate.add(id);
+            if (!remoteAlternateRunning.compareAndSet(false, true)) return;
+            remoteAlternateNote = "registering with magmaguy.com after a client failed on self-hosting (" + lastFailure + ")";
+            Bukkit.getScheduler().runTaskAsynchronously(ResourcePackManager.plugin, () -> {
+                boolean registered = false;
+                try {
+                    registered = registerRemote(run);
+                } finally {
+                    remoteAlternateRunning.set(false);
+                    boolean ready = registered;
+                    if (run.active()) {
+                        remoteAlternateNote = ready ? "registered with magmaguy.com as a second route"
+                                : "magmaguy.com could not take the pack as a second route";
+                        Bukkit.getScheduler().runTask(ResourcePackManager.plugin, () -> resumeWaiting(run, ready, sha1));
+                    }
+                }
+            });
             return;
         }
-        hash = Mix.getFinalSHA1Bytes();
+        scheduleDecision(player, () -> DELIVERIES.retryLast(id, System.currentTimeMillis()), sha1);
+    }
 
-        RSPLogger.detail("Sending resource pack to " + player.getName());
+    private static boolean canPrepareRemoteAlternate(LifecycleRun run, String sha1) {
+        File pack = Mix.getFinalResourcePack();
+        return run.active()
+                && DefaultConfig.isAutoHost()
+                && !DefaultConfig.isSelfHostForce()
+                && client != null
+                && !run.remoteUploadRejected().get()
+                && pack != null && pack.length() <= MagmaguyRspClient.MAX_JAVA_UPLOAD_BYTES
+                && sha1 != null && sha1.equals(Mix.getFinalSHA1())
+                && !(rspUUID != null && sha1.equals(publishedSHA1));
+    }
 
-        String prompt = DefaultConfig.getResourcePackPrompt();
-        boolean force = DefaultConfig.isForceResourcePack();
-
-        awaitingPack.remove(player.getUniqueId());
-        // addResourcePack lets our pack coexist with other plugins' packs.
-        player.addResourcePack(packUuid, url, hash, prompt, force);
+    private static void resumeWaiting(LifecycleRun run, boolean remoteReady, String sha1) {
+        if (!run.active()) return;
+        for (UUID id : Set.copyOf(waitingForAlternate)) {
+            waitingForAlternate.remove(id);
+            Player player = Bukkit.getPlayer(id);
+            if (player == null || !player.isOnline()) continue;
+            if (remoteReady && sha1.equals(Mix.getFinalSHA1())) offerPack(player, false);
+            else applyDecision(player, DELIVERIES.retryLast(id, System.currentTimeMillis()), sha1);
+        }
     }
 
     /**
@@ -302,31 +433,102 @@ public class AutoHost {
     public static void scheduleJoinSend(Player player) {
         UUID id = player.getUniqueId();
         cancelPlayerTasks(id);
-        resendAttempts.remove(id); // fresh session
-        resendPending.remove(id);
+        DELIVERIES.forget(id); // fresh session
+        joinSendDeferred.remove(id);
+        rememberPlayerAddress(player);
         long session = playerSessionSequence.incrementAndGet();
         playerSessionGenerations.put(id, session);
+        scheduleJoinSendTask(player, session, JOIN_SEND_DELAY_TICKS);
+    }
+
+    private static void scheduleJoinSendTask(Player player, long session, long delayTicks) {
+        UUID id = player.getUniqueId();
         AtomicReference<BukkitTask> ownTask = new AtomicReference<>();
         BukkitTask task = Bukkit.getScheduler().runTaskLater(ResourcePackManager.plugin, () -> {
+            boolean deferred = false;
             try {
-                if (player.isOnline() && playerSessionGenerations.getOrDefault(id, -1L) == session) {
-                    sendResourcePack(player);
+                if (!player.isOnline() || playerSessionGenerations.getOrDefault(id, -1L) != session) return;
+                // Behind a proxy that serves Java packs, its offer for this player arrives over the
+                // same connection moments after the join. Wait for it once instead of sending the
+                // player to another route first.
+                ProxyRouteMessage offer = proxyOffers.get(id);
+                boolean offerExpected = offer == null || (offer.pending() && offer.baseUrls().isEmpty());
+                if (proxyJavaDeliverySeen && offerExpected && joinSendDeferred.add(id)) {
+                    deferred = true;
+                    return;
                 }
+                sendResourcePack(player);
             } finally {
                 joinSendTasks.remove(id, ownTask.get());
+                if (deferred) scheduleJoinSendTask(player, session, PROXY_OFFER_WAIT_TICKS);
             }
-        }, JOIN_SEND_DELAY_TICKS);
+        }, delayTicks);
         ownTask.set(task);
         joinSendTasks.put(id, task);
     }
 
-    /** Drop a player's resend bookkeeping when they leave. */
+    /**
+     * Notes the address a standalone player's client says it connected to and starts checking
+     * that it leads to this server's Minecraft port. Behind a proxy the address a backend sees
+     * is the proxy's internal one, so the proxy does this instead.
+     */
+    private static void rememberPlayerAddress(Player player) {
+        PlayerHostRoutes hostRoutes = playerHostRoutes;
+        if (hostRoutes == null || NetworkMode.isActive() || !GamePortHosting.active()) return;
+        java.net.InetSocketAddress address =
+                com.magmaguy.easyminecraftgoals.network.ServerNetworkAccess.virtualHost(player);
+        HostPort claimed = address == null ? loginHosts.remove(player.getUniqueId())
+                : HostPort.parse(address.getHostString(), address.getPort());
+        if (claimed == null) return;
+        playerHosts.put(player.getUniqueId(), claimed);
+        hostRoutes.prepare(claimed);
+    }
+
+    /** Addresses read from the login event on servers that expose them nowhere else. */
+    private static final Map<UUID, HostPort> loginHosts = new ConcurrentHashMap<>();
+    private static final long PROXY_OFFER_WAIT_TICKS = 40L;
+
+    /** Records the address from a login event's {@code host:port} string. */
+    public static void rememberLoginHost(UUID playerId, String hostname) {
+        if (playerId == null || hostname == null) return;
+        int colon = hostname.lastIndexOf(':');
+        if (colon <= 0) return;
+        try {
+            HostPort claimed = HostPort.parse(hostname.substring(0, colon),
+                    Integer.parseInt(hostname.substring(colon + 1).trim()));
+            if (claimed != null) loginHosts.put(playerId, claimed);
+        } catch (NumberFormatException malformed) {
+            // Not an address we can use.
+        }
+    }
+
+    /**
+     * Takes the proxy's signed offer to serve this player's pack. Called for every
+     * {@code JAVA_ROUTE} message on the network channel; anything not signed with this
+     * network's key, or meant for another player, is dropped.
+     */
+    public static void acceptProxyRoute(Player player, String payload) {
+        UUID id = player.getUniqueId();
+        ProxyRouteMessage offer = ProxyRouteMessage.decode(payload, NetworkMode.getNetworkKey(), id,
+                System.currentTimeMillis());
+        if (offer == null) return;
+        proxyJavaDeliverySeen = true;
+        proxyOffers.put(id, offer);
+        if (awaitingPack.contains(id) && player.isOnline()) sendResourcePack(player);
+    }
+
+    /** Drop a player's delivery bookkeeping when they leave. */
     public static void forgetPlayer(UUID playerId) {
         awaitingPack.remove(playerId);
         playerSessionGenerations.remove(playerId);
         cancelPlayerTasks(playerId);
-        resendAttempts.remove(playerId);
-        resendPending.remove(playerId);
+        DELIVERIES.forget(playerId);
+        playerHosts.remove(playerId);
+        loginHosts.remove(playerId);
+        proxyOffers.remove(playerId);
+        waitingForAlternate.remove(playerId);
+        joinSendDeferred.remove(playerId);
+        GamePortHosting.forget(playerId);
     }
 
     private static void cancelPlayerTasks(UUID playerId) {
@@ -334,13 +536,6 @@ public class AutoHost {
         if (joinTask != null) joinTask.cancel();
         BukkitTask retryTask = resendTasks.remove(playerId);
         if (retryTask != null) retryTask.cancel();
-    }
-
-    private static void settlePlayer(UUID playerId) {
-        playerSessionGenerations.put(playerId, playerSessionSequence.incrementAndGet());
-        cancelPlayerTasks(playerId);
-        resendAttempts.remove(playerId);
-        resendPending.remove(playerId);
     }
 
     /**
@@ -358,7 +553,8 @@ public class AutoHost {
         Player player = event.getPlayer();
         UUID id = player.getUniqueId();
         if (BedrockChecker.isBedrock(player)) {
-            settlePlayer(id);
+            cancelPlayerTasks(id);
+            DELIVERIES.forget(id);
             return;
         }
 
@@ -366,62 +562,64 @@ public class AutoHost {
         UUID packId = event.getID();
         if (packId != null && !packId.equals(RESOURCE_PACK_UUID)) return;
 
-        switch (event.getStatus().name()) {
-            case "SUCCESSFULLY_LOADED":
-            case "DECLINED":
-                // Settled: applied, or a deliberate opt-out. Nothing more to do.
-                settlePlayer(id);
-                return;
-            case "FAILED_DOWNLOAD":
-            case "DISCARDED": {
-                if (!resendPending.add(id)) return;
-                int attempts = resendAttempts.getOrDefault(id, 0);
-                if (attempts >= MAX_RESEND_ATTEMPTS) {
-                    Logger.warn("Resource pack delivery to " + player.getName() + " failed "
-                            + attempts + "x (last status " + event.getStatus().name()
-                            + "); giving up. They can retry with /rspm reload.");
-                    settlePlayer(id);
+        String status = event.getStatus().name();
+        String sha1 = Mix.getFinalSHA1();
+        ClientDeliveries.Decision decision = DELIVERIES.status(id, player.getName(), status,
+                System.currentTimeMillis());
+        if (decision instanceof ClientDeliveries.Send || decision instanceof ClientDeliveries.Exhausted) {
+            RSPLogger.detail("Resource pack " + status + " for " + player.getName() + "; switching route or retrying.");
+            scheduleDecision(player, () -> decision, sha1);
+        } else {
+            if (decision instanceof ClientDeliveries.Stop) cancelPlayerTasks(id);
+            if ("SUCCESSFULLY_LOADED".equals(status)) {
+                ClientDeliveries.Route route = DELIVERIES.currentRoute(id);
+                RSPLogger.detail("Resource pack loaded by " + player.getName()
+                        + (route == null ? "" : " via " + route.label()) + ".");
+            }
+            applyDecision(player, decision, sha1);
+        }
+    }
+
+    /**
+     * Carries out a resend decision a moment later, as the resend after a failed status always
+     * was: a client that just reported a failure is not ready for the next push on the same tick.
+     * If the pack changed in the meantime the player is simply offered the new one.
+     */
+    private static void scheduleDecision(Player player, java.util.function.Supplier<ClientDeliveries.Decision> decision,
+                                         String sha1) {
+        UUID id = player.getUniqueId();
+        long session = playerSessionGenerations.computeIfAbsent(
+                id, ignored -> playerSessionSequence.incrementAndGet());
+        AtomicReference<BukkitTask> ownTask = new AtomicReference<>();
+        BukkitTask task = Bukkit.getScheduler().runTaskLater(ResourcePackManager.plugin, () -> {
+            try {
+                if (!player.isOnline() || playerSessionGenerations.getOrDefault(id, -1L) != session) return;
+                if (sha1 == null || !sha1.equals(Mix.getFinalSHA1())) {
+                    offerPack(player, true);
                     return;
                 }
-                resendAttempts.put(id, attempts + 1);
-                RSPLogger.detail("Resource pack " + event.getStatus().name() + " for " + player.getName()
-                        + "; resending (attempt " + (attempts + 1) + "/" + MAX_RESEND_ATTEMPTS + ").");
-                long session = playerSessionGenerations.computeIfAbsent(
-                        id, ignored -> playerSessionSequence.incrementAndGet());
-                AtomicReference<BukkitTask> ownTask = new AtomicReference<>();
-                BukkitTask task = Bukkit.getScheduler().runTaskLater(ResourcePackManager.plugin, () -> {
-                    try {
-                        if (player.isOnline()
-                                && playerSessionGenerations.getOrDefault(id, -1L) == session) {
-                            sendResourcePack(player);
-                        }
-                    } finally {
-                        if (playerSessionGenerations.getOrDefault(id, -1L) == session) {
-                            resendPending.remove(id);
-                        }
-                        resendTasks.remove(id, ownTask.get());
-                    }
-                }, RESEND_DELAY_TICKS);
-                ownTask.set(task);
-                BukkitTask previous = resendTasks.put(id, task);
-                if (previous != null && previous != task) previous.cancel();
-                return;
+                applyDecision(player, decision.get(), sha1);
+            } finally {
+                resendTasks.remove(id, ownTask.get());
             }
-            case "INVALID_URL":
-                // A bad URL is a hosting/config problem, not the join-tick race —
-                // resending won't help, so don't loop on it.
-                Logger.warn("Client " + player.getName() + " reported INVALID_URL for the resource pack"
-                        + " — hosting/URL problem, not a timing one; not retrying.");
-                settlePlayer(id);
-                return;
-            case "FAILED_RELOAD":
-                // Downloading the same pack again cannot repair a client resource reload failure.
-                Logger.warn("Client " + player.getName() + " reported FAILED_RELOAD for the resource pack."
-                        + " Check that client's latest.log for the resource reload error; not retrying.");
-                settlePlayer(id);
-                return;
-            default:
-                // ACCEPTED / DOWNLOADED are still in progress.
+        }, RESEND_DELAY_TICKS);
+        ownTask.set(task);
+        BukkitTask previous = resendTasks.put(id, task);
+        if (previous != null && previous != task) previous.cancel();
+    }
+
+    /** Looks for downloads that stopped moving and moves those clients to another route. */
+    private static void checkStalledDownloads() {
+        long now = System.currentTimeMillis();
+        String sha1 = Mix.getFinalSHA1();
+        for (UUID id : DELIVERIES.downloading()) {
+            Player player = Bukkit.getPlayer(id);
+            if (player == null || !player.isOnline()) continue;
+            ClientDeliveries.Decision decision = DELIVERIES.tick(id, player.getName(), now,
+                    GamePortHosting.progressing(id), GamePortHosting.lastTransferAborted(id));
+            if (decision instanceof ClientDeliveries.NoAction) continue;
+            RSPLogger.detail("Resource pack download stalled for " + player.getName() + ".");
+            applyDecision(player, decision, sha1);
         }
     }
 
@@ -448,6 +646,10 @@ public class AutoHost {
                 DefaultConfig.isAutoHost() || DefaultConfig.isSelfHostForce();
         boolean networkModeActive = NetworkMode.isActive();
         if (!javaDeliveryEnabled && !networkModeActive) return;
+        if (javaDeliveryEnabled) {
+            startDeliveryServices();
+            GamePortHosting.publish(Mix.getFinalSHA1(), currentPack);
+        }
 
         // A reload re-runs this path even when the pack did not change, and re-registering costs
         // two sequential round trips to the host (initialize, then sha1) before the second one
@@ -461,6 +663,7 @@ public class AutoHost {
                 && javaDeliveryEnabled
                 && !networkModeActive
                 && !DefaultConfig.isSelfHostForce()
+                && selfHostedUrl == null
                 && publishedSHA1 != null
                 && publishedSHA1.equals(Mix.getFinalSHA1())) {
             RSPLogger.detail("Resource pack is unchanged and already hosted; skipping re-registration.");
@@ -560,9 +763,13 @@ public class AutoHost {
                         } catch (Exception e) {
                             if (run.active()) {
                                 rspUUID = null;
-                                done = false;
-                                Logger.warn("Failed to autohost resource pack!");
-                                e.printStackTrace();
+                                // With a self-hosted route in use, magmaguy.com was only the second
+                                // route; losing it must not restart hosting or resend the pack.
+                                if (selfHostedUrl == null) {
+                                    done = false;
+                                    Logger.warn("Failed to autohost resource pack!");
+                                    e.printStackTrace();
+                                }
                             }
                         }
                     } else {
@@ -633,94 +840,103 @@ public class AutoHost {
             RSPLogger.detail("Using magmaguy.com hosting for this resource pack.");
         }
 
-        if (client == null || !run.active()) return;
-
-        Optional<String> initResult;
-        try {
-            initResult = client.initialize(DataConfig.getRspUUID());
-        } catch (IOException e) {
+        if (registerRemote(run)) {
             if (!run.active()) return;
-            Logger.warn("Failed to communicate with remote server!");
-            e.printStackTrace();
-            rspUUID = null;
-            fallbackToSelfHost(run);
-            return;
-        }
-
-        if (!run.active()) return;
-
-        if (initResult.isEmpty()) {
-            rspUUID = null;
-            RSPLogger.detail("No resource pack found on the server! Uploading resource pack to the server...");
-            fallbackToSelfHost(run);
-            return;
-        }
-        rspUUID = initResult.get();
-        DataConfig.setRspUUID(rspUUID);
-
-        try {
-            MagmaguyRspClient.Sha1Result sha1Result = client.sha1Check(rspUUID, Mix.getFinalSHA1());
-            if (!run.active()) return;
-            if (sha1Result.matched()) {
-                // Remote server already has this resource pack
-                RSPLogger.detail("Remote server already has this resource pack!");
-                announceDelivery(run, "automatic hosting", MagmaguyRspClient.BASE_URL + rspUUID);
-                done = true;
-                publishedSHA1 = Mix.getFinalSHA1();
-                sendToOnlinePlayersIfFirstUpload(run);
-            } else if (sha1Result.errorOrNull() != null) {
-                // Server returned a structured error during sha1 check — react
-                // before wasting a multi-MB upload. SESSION_NOT_FOUND in
-                // particular clears rspUUID so the next keep-alive tick
-                // reinitializes; uploading against a dead session would just
-                // burn bandwidth and fail.
-                handleUploadError(run, sha1Result.errorOrNull());
-                fallbackToSelfHost(run);
-            } else {
-                uploadFile(run);
-            }
-        } catch (IOException e) {
-            if (!run.active()) return;
-            Logger.warn("Failed to communicate with remote server during SHA1 check!");
-            e.printStackTrace();
+            announceDelivery(run, "automatic hosting", MagmaguyRspClient.BASE_URL + rspUUID);
+            done = true;
+            sendToOnlinePlayersIfFirstUpload(run);
+        } else if (run.active()) {
             fallbackToSelfHost(run);
         }
     }
 
     /**
-     * Hybrid self-host-first sanity check:
+     * Makes magmaguy.com hold the current pack: opens or resumes the session, and uploads unless
+     * the host already has these bytes. Changes no delivery state, so it serves both as the
+     * main remote path and as the second route prepared when a client fails on self-hosting.
      *
+     * @return true when magmaguy.com now serves the current pack
+     */
+    private static boolean registerRemote(LifecycleRun run) {
+        synchronized (REMOTE_LOCK) {
+            MagmaguyRspClient c = client;
+            if (c == null || !run.active()) return false;
+            String sha1 = Mix.getFinalSHA1();
+            if (rspUUID != null && sha1 != null && sha1.equals(publishedSHA1)) return true;
+
+            Optional<String> initResult;
+            try {
+                initResult = c.initialize(DataConfig.getRspUUID());
+            } catch (IOException e) {
+                if (!run.active()) return false;
+                Logger.warn("Failed to communicate with remote server!");
+                e.printStackTrace();
+                rspUUID = null;
+                return false;
+            }
+            if (!run.active()) return false;
+            if (initResult.isEmpty()) {
+                rspUUID = null;
+                RSPLogger.detail("No resource pack found on the server! Uploading resource pack to the server...");
+                return false;
+            }
+            rspUUID = initResult.get();
+            DataConfig.setRspUUID(rspUUID);
+
+            try {
+                MagmaguyRspClient.Sha1Result sha1Result = c.sha1Check(rspUUID, sha1);
+                if (!run.active()) return false;
+                if (sha1Result.matched()) {
+                    RSPLogger.detail("Remote server already has this resource pack!");
+                    publishedSHA1 = sha1;
+                    return true;
+                }
+                if (sha1Result.errorOrNull() != null) {
+                    // A structured error during the sha1 check: react before wasting a multi-MB
+                    // upload. SESSION_NOT_FOUND clears rspUUID so the next attempt reinitializes.
+                    handleUploadError(run, sha1Result.errorOrNull());
+                    return false;
+                }
+                return uploadFile(run);
+            } catch (IOException e) {
+                if (!run.active()) return false;
+                Logger.warn("Failed to communicate with remote server during SHA1 check!");
+                e.printStackTrace();
+                return false;
+            }
+        }
+    }
+
+    /**
+     * Decides whether this server can serve the pack itself, and on which route.
+     *
+     * <p>Routes are tried in order: the Minecraft port itself (standalone servers, no second
+     * port needed), then the separate self-host port or the admin's {@code selfHostExternalUrl}.
+     * Each route gets the same three checks:</p>
      * <ol>
-     *   <li><b>Heuristic check on resolved host.</b> If {@link #resolveExternalHost(LifecycleRun)}
-     *       lands on an RFC1918, loopback, link-local, or unspecified address
-     *       ({@link #isNonRoutableHost(String)}), self-host can't possibly work for
-     *       internet clients — skip immediately and let the caller fall through to
-     *       remote hosting. Catches the common "ipify lookup failed, fell back to
-     *       LAN IP" failure mode.</li>
-     *   <li><b>Download probes.</b> Fetch a small sample of the pack through both
-     *       localhost and the advertised URL, checking it against the local file.
-     *       This catches missing files, incorrect routes, and routers that cannot
-     *       reach their own public address from the server's network.</li>
-     *   <li><b>External reachability probe.</b> POST the announced URL to
-     *       {@code POST /rsp/probe} on the magmaguy.com hoster — it fetches the
-     *       URL from a public vantage and reports back whether it's reachable.
-     *       Catches the most common production failure mode: server has a public
-     *       IP but the HTTP port isn't forwarded at the router/firewall, so
-     *       Layer 2 passes but no real client can ever download the pack.</li>
+     *   <li><b>Inside.</b> This server downloads a sample of the pack from its own listener and
+     *       compares it with the file. Catches a missing pack, a wrong route or a dead
+     *       listener.</li>
+     *   <li><b>Outside.</b> magmaguy.com requests the route carrying a one-time value, and this
+     *       server watches for that request arriving ({@link RouteVerifier}). Only this
+     *       establishes that players elsewhere can reach the route and that it is this server
+     *       answering, not another machine on the same address.</li>
+     *   <li><b>Own public address.</b> This server downloads the sample through the public URL.
+     *       Failing here is not a verdict: many routers cannot reach their own public address
+     *       (no NAT hairpin) while outside players connect fine. It decides only the cases the
+     *       outside check could not, and is reported for the admin's information.</li>
      * </ol>
      *
-     * <p>These checks cover the server's network and the external probe service.
-     * They cannot establish reachability from every player's network, or validate
-     * a complete client download. Forced self-hosting explicitly bypasses them.</p>
+     * <p>These checks cover this server's network and one outside vantage point. They cannot
+     * establish reachability from every player's network; a client that fails anyway is moved
+     * to another route (see {@link ClientDeliveries}). Forced self-hosting bypasses them.</p>
      *
-     * @param remoteUnavailable {@code true} when remote hosting has already failed.
-     *                          If magmaguy.com then can't run Layer 3 either, the pack
-     *                          is self-hosted on the strength of Layers 1 and 2, since
+     * @param remoteUnavailable {@code true} when remote hosting has already failed. If
+     *                          magmaguy.com then can't run the outside check either, a route
+     *                          this server can download through its public URL is used, since
      *                          the alternative is no pack at all.
-     * @return {@code true} when all checks pass and self-host is now active.
-     * {@code false} when the caller should fall through to remote hosting. On
-     * {@code false}, the self-host server is torn down so the subsequent
-     * remote-upload path doesn't announce a stale URL.
+     * @return {@code true} when a route passed and self-hosting is now active; {@code false}
+     * when the caller should use remote hosting.
      */
     private static boolean tryVerifiedSelfHost(LifecycleRun run, boolean remoteUnavailable) {
         if (!run.active() || Mix.getFinalResourcePack() == null) return false;
@@ -728,145 +944,182 @@ public class AutoHost {
             lastSelfHostCheck = "not attempted, selfHostEnabled is false";
             return false;
         }
-
-        // Layer 1: heuristic check on resolved external host.
-        String host;
+        java.net.URI externalUrl;
         try {
-            java.net.URI externalUrl = SelfHostPublicUrl.parse(DefaultConfig.getSelfHostExternalUrl());
-            host = externalUrl == null ? resolveExternalHost(run) : externalUrl.getHost();
+            externalUrl = SelfHostPublicUrl.parse(DefaultConfig.getSelfHostExternalUrl());
         } catch (IllegalArgumentException exception) {
             Logger.warn(exception.getMessage());
             lastSelfHostCheck = "failed: " + exception.getMessage();
             return false;
         }
-        if (!run.active()) return false;
-        if (host == null || isNonRoutableHost(host)) {
-            RSPLogger.detail("Self-host check: local pack link is not public"
-                    + formatOptionalDetail(host) + ". This is OK.");
-            lastSelfHostCheck = "failed: no public address for the pack link" + formatOptionalDetail(host)
-                    + ". Set selfHostExternalHost or selfHostExternalUrl.";
-            return false;
+        String host = null;
+        if (externalUrl == null) {
+            host = resolveExternalHost(run);
+            if (!run.active()) return false;
+            if (host == null || isNonRoutableHost(host)) {
+                RSPLogger.detail("Self-host check: local pack link is not public"
+                        + formatOptionalDetail(host) + ". This is OK.");
+                lastSelfHostCheck = "failed: no public address for the pack link" + formatOptionalDetail(host)
+                        + ". Set selfHostExternalHost or selfHostExternalUrl.";
+                selfHostRouteReports = List.of();
+                tearDownSelfHost();
+                return false;
+            }
         }
-
-        // Stand up the self-host server WITHOUT broadcasting yet — we only commit
-        // (and push the URL to players) after the reachability probes below pass.
-        if (!ensureSelfHostServer(run)) return false;
-        if (selfHostedUrl == null) return false;
-
-        // Verify actual pack bytes, first locally and then through the exact URL
-        // players receive. A public probe alone cannot detect broken NAT loopback.
-        int port = (selfHostServer != null) ? selfHostServer.port() : -1;
+        // Nothing is announced to players until a route has passed.
+        selfHostedUrl = null;
         File pack = Mix.getFinalResourcePack();
-        String localFailure = port <= 0 ? "no port is bound"
-                : packDownloadFailure("http://127.0.0.1:" + port + "/rspm.zip", pack);
-        if (localFailure != null) {
-            if (!run.active()) return false;
-            RSPLogger.detail("Self-host check: local pack server did not answer correctly. This is OK.");
-            lastSelfHostCheck = "failed: the pack web server on port " + port
-                    + " did not serve the pack locally (" + localFailure + ").";
-            tearDownSelfHost();
-            return false;
-        }
-        if (!run.active()) return false;
-        String advertisedFailure = packDownloadFailure(selfHostedUrl, pack);
-        if (advertisedFailure != null) {
-            if (!run.active()) return false;
-            RSPLogger.detail("Self-host check: the advertised pack URL failed a download from this server.");
-            lastSelfHostCheck = "failed: this server could not download the pack from " + selfHostedUrl
-                    + " (" + advertisedFailure + ").";
-            tearDownSelfHost();
-            return false;
-        }
-        if (!run.active()) return false;
+        String sha1 = GamePortPackService.normalizeSha1(Mix.getFinalSHA1());
+        List<SelfHostRouteReport> reports = new ArrayList<>();
+        SelfHostRouteReport chosen = null;
 
-        // Layer 3: external reachability probe via magmaguy.com hoster.
-        // The localhost probe just proved the server responds on 127.0.0.1; this
-        // step proves the URL is reachable FROM THE PUBLIC INTERNET, which is
-        // what actually matters for the clients we'll announce it to. Catches
-        // the very common "public IP detected, port not forwarded at router"
-        // failure mode that the previous two-layer check committed to silently.
-        ExternalProbe probe = externalReachabilityProbe(run, selfHostedUrl);
-        boolean unverifiedFallback = probe == ExternalProbe.UNVERIFIED && remoteUnavailable;
-        if (probe != ExternalProbe.REACHABLE && !unverifiedFallback) {
+        if (externalUrl == null && sha1 != null && samePortHostingUsable()) {
+            int port = Bukkit.getServer().getPort();
+            String base = "http://" + urlHost(host) + ":" + port;
+            SelfHostRouteReport report = checkRoute(run, SAME_PORT_LABEL,
+                    base + GamePortPackService.packPath(sha1),
+                    "http://" + localListenerHost() + ":" + port + GamePortPackService.packPath(sha1),
+                    nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, pack);
             if (!run.active()) return false;
-            // externalReachabilityProbe logs the specific reason; teardown stops
-            // the unreachable URL from being announced (see tearDownSelfHost for
-            // the network-mode nuance) before falling through to remote upload.
+            reports.add(report);
+            if (report.accepted()) chosen = report;
+        }
+        if (chosen == null && ensureSelfHostServer(run) && selfPortUrl != null) {
+            PackHttpServer server = selfHostServer;
+            int port = server == null ? -1 : server.port();
+            String url = selfPortUrl;
+            SelfHostRouteReport report = checkRoute(run,
+                    externalUrl == null ? "self-host port " + port : "selfHostExternalUrl", url,
+                    "http://127.0.0.1:" + port + "/rspm.zip",
+                    nonce -> RouteVerifier.withQueryNonce(url, nonce), pack);
+            if (!run.active()) return false;
+            reports.add(report);
+            if (report.accepted()) chosen = report;
+        }
+        if (!run.active()) return false;
+        boolean unverifiedFallback = false;
+        if (chosen == null && remoteUnavailable) {
+            for (SelfHostRouteReport report : reports) {
+                if (report.provenFromHere()) {
+                    chosen = report;
+                    unverifiedFallback = true;
+                    break;
+                }
+            }
+        }
+        selfHostRouteReports = List.copyOf(reports);
+        if (chosen == null) {
+            RSPLogger.detail("Self-host check: no self-hosted route passed. This is OK.");
+            lastSelfHostCheck = reports.isEmpty() ? "failed: no self-hosted route could be set up."
+                    : "failed: " + describeFailures(reports);
             tearDownSelfHost();
             return false;
         }
-
-        // All checks passed — NOW commit and push the verified URL to players.
-        if (!run.active()) return false;
-        commitSelfHost(run);
+        if (SAME_PORT_LABEL.equals(chosen.label())) closeUnusedSelfHostServer();
+        commitSelfHost(run, chosen.url(), chosen.label());
         if (unverifiedFallback) {
-            Logger.warn("magmaguy.com can't be reached, so the resource pack is self-hosted at " + selfHostedUrl
+            Logger.warn("magmaguy.com can't be reached, so the resource pack is self-hosted at " + chosen.url()
                     + " after this server downloaded it from that address. Players outside your network can't"
                     + " download it if the port isn't open to them.");
-            lastSelfHostCheck = "passed locally, self-hosting at " + selfHostedUrl
+            lastSelfHostCheck = "passed locally, self-hosting at " + chosen.url()
                     + ". magmaguy.com was unreachable, so outside access is unverified.";
             return true;
         }
-        RSPLogger.detail("Self-host sanity checks passed; using self-hosting at " + selfHostedUrl);
-        lastSelfHostCheck = "passed, self-hosting at " + selfHostedUrl;
+        RSPLogger.detail("Self-host checks passed; using " + chosen.label() + " at " + chosen.url());
+        lastSelfHostCheck = "passed, " + chosen.label() + " at " + chosen.url() + " (" + chosen.note() + ")";
         return true;
     }
 
-    /** Layer 3 outcome. UNVERIFIED means magmaguy.com could not run the check. */
-    private enum ExternalProbe {REACHABLE, UNREACHABLE, UNVERIFIED}
+    /** Runs the three checks of {@link #tryVerifiedSelfHost} on one route. */
+    private static SelfHostRouteReport checkRoute(LifecycleRun run, String label, String url, String localUrl,
+                                                  java.util.function.Function<String, String> verificationUrl,
+                                                  File pack) {
+        String internal = packDownloadFailure(localUrl, pack);
+        if (internal != null || !run.active()) {
+            return new SelfHostRouteReport(label, url, internal, null, null, false, false,
+                    "this server could not download the pack from its own listener ("
+                            + (internal == null ? "interrupted" : internal) + ")");
+        }
+        MagmaguyRspClient c = client;
+        RouteVerifier.Result outside = ROUTE_VERIFIER.verifyFromOutside(verificationUrl, c == null ? null : c::probe);
+        if (!run.active()) return new SelfHostRouteReport(label, url, null, outside, null, false, false, "interrupted");
+        RSPLogger.detail("Self-host check, " + label + ": outside check " + outside.outcome() + " — " + outside.detail());
+        return decideRoute(label, url, outside, () -> packDownloadFailure(url, pack));
+    }
 
     /**
-     * Layer 3 reachability check: ask the magmaguy.com hoster to fetch
-     * {@code selfHostedUrl} from its public vantage. The hoster enforces SSRF
-     * guards (rejects RFC1918 / loopback targets) and a tight timeout; we get
-     * a structured result back without hand-rolling our own probing
-     * infrastructure.
-     *
-     * <p><b>Decision policy on probe outcomes:</b>
-     * <ul>
-     *   <li>{@code reachable=true}  → external clients can reach our URL.
-     *       Self-host commits. Best path: zero-bandwidth-to-hoster + low latency.</li>
-     *   <li>{@code reachable=false} → external clients CAN'T reach our URL.
-     *       Tear down self-host so the caller falls through to the
-     *       magmaguy.com upload path.</li>
-     *   <li>Probe communication fails: reachability is unverified. Try remote
-     *       hosting first; failure of the probe does not establish that uploading
-     *       will fail too. Once remote hosting has failed as well, the caller
-     *       self-hosts on the local checks alone (see tryVerifiedSelfHost).</li>
-     * </ul>
-     *
-     * @return {@link ExternalProbe#REACHABLE} only when the probe confirmed external reachability.
+     * Turns the outside check into a verdict on one route. {@code ownFetch} downloads the pack
+     * sample through the public URL from this server and returns why it failed, or null; it is
+     * only run where its answer matters, and never decides against a route the outside check
+     * confirmed.
      */
-    private static ExternalProbe externalReachabilityProbe(LifecycleRun run, String url) {
-        if (!run.active()) return ExternalProbe.UNREACHABLE;
-        MagmaguyRspClient c = client;
-        if (c == null) {
-            RSPLogger.detail("Self-host check: external verification is unavailable.");
-            lastSelfHostCheck = "failed: the magmaguy.com reachability check is unavailable.";
-            return ExternalProbe.UNVERIFIED;
-        }
-        try {
-            MagmaguyRspClient.ProbeResult result = c.probe(url);
-            if (!run.active()) return ExternalProbe.UNREACHABLE;
-            if (result.reachable() && (result.status() == 200 || result.status() == 206)) {
-                RSPLogger.detail("External reachability probe via magmaguy.com: " + url
-                        + " is reachable from the public internet (HTTP "
-                        + result.status() + ", " + result.durationMs() + " ms). "
-                        + "Committing to self-host.");
-                return ExternalProbe.REACHABLE;
+    static SelfHostRouteReport decideRoute(String label, String url, RouteVerifier.Result outside,
+                                           java.util.function.Supplier<String> ownFetch) {
+        switch (outside.outcome()) {
+            case VERIFIED: {
+                // Informational only: no hairpin is normal and does not affect outside players.
+                String own = ownFetch.get();
+                return new SelfHostRouteReport(label, url, null, outside, own, true, false, own == null
+                        ? "an outside request arrived here"
+                        : "an outside request arrived here; this server can't reach its own public address ("
+                        + own + "), which some routers don't allow and outside players don't need");
             }
-            RSPLogger.detail("Self-host check: external pack request was not successful (HTTP "
-                    + result.status() + ")" + formatOptionalDetail(result.reasonOrNull()) + ".");
-            lastSelfHostCheck = "failed: magmaguy.com could not download the pack from " + url + " (HTTP "
-                    + result.status() + ")" + formatOptionalDetail(result.reasonOrNull()) + ".";
-            return ExternalProbe.UNREACHABLE;
-        } catch (java.io.IOException e) {
-            if (!run.active()) return ExternalProbe.UNREACHABLE;
-            RSPLogger.detail("External reachability probe via magmaguy.com failed to "
-                    + "communicate (" + e.getMessage() + "); self-hosting was not verified.");
-            lastSelfHostCheck = "failed: could not reach magmaguy.com to verify " + url
-                    + formatOptionalDetail(e.getMessage()) + ".";
-            return ExternalProbe.UNVERIFIED;
+            case WRONG_DESTINATION: {
+                // A reverse proxy or cache in front can answer the outside request without passing it
+                // on. If this server gets its own pack through the URL, the route is still ours.
+                String own = ownFetch.get();
+                return new SelfHostRouteReport(label, url, null, outside, own, own == null, false, own == null
+                        ? "the address answers from outside and serves this pack to this server"
+                        : "something answers on this address from outside, but it is not this server");
+            }
+            case BLOCKED:
+                return new SelfHostRouteReport(label, url, null, outside, null, false, false, outside.detail());
+            default: {
+                String own = ownFetch.get();
+                return new SelfHostRouteReport(label, url, null, outside, own, false, own == null,
+                        outside.detail() + (own == null ? "; this server can download the pack from the address" : ""));
+            }
+        }
+    }
+
+    private static String describeFailures(List<SelfHostRouteReport> reports) {
+        StringBuilder text = new StringBuilder();
+        for (SelfHostRouteReport report : reports) {
+            if (text.length() > 0) text.append(" ");
+            text.append(report.label()).append(" at ").append(report.url()).append(": ").append(report.note()).append(".");
+        }
+        return text.toString();
+    }
+
+    /** Whether this server may answer pack downloads on its Minecraft port. */
+    private static boolean samePortHostingUsable() {
+        return DefaultConfig.isSamePortHosting() && !NetworkMode.isActive() && GamePortHosting.active();
+    }
+
+    /** The address this server's own listener answers on, for the inside check. */
+    private static String localListenerHost() {
+        String bound = Bukkit.getIp();
+        if (bound == null || bound.isBlank() || bound.equals("0.0.0.0") || bound.equals("::")) return "127.0.0.1";
+        return urlHost(bound);
+    }
+
+    private static String urlHost(String host) {
+        String trimmed = host == null ? "" : host.trim();
+        return trimmed.indexOf(':') >= 0 && !trimmed.startsWith("[") ? "[" + trimmed + "]" : trimmed;
+    }
+
+    /** Standalone only: releases the separate port once the Minecraft port carries the pack. */
+    private static void closeUnusedSelfHostServer() {
+        if (!shouldCloseServerOnTeardown(NetworkMode.isActive())) return;
+        PackHttpServer server = selfHostServer;
+        selfHostServer = null;
+        selfPortUrl = null;
+        if (server != null) {
+            try {
+                server.close();
+            } catch (Exception ignored) {
+                // expected during teardown
+            }
         }
     }
 
@@ -969,6 +1222,7 @@ public class AutoHost {
                 }
             }
             selfHostServer = null;
+            selfPortUrl = null;
         }
         selfHostedUrl = null;
         done = false;
@@ -1026,33 +1280,30 @@ public class AutoHost {
         return false;
     }
 
-    private static void uploadFile(LifecycleRun run) {
-        if (!run.active() || client == null || rspUUID == null) return;
+    /** @return true when the upload succeeded and magmaguy.com now serves the current pack */
+    private static boolean uploadFile(LifecycleRun run) {
+        if (!run.active() || client == null || rspUUID == null) return false;
         RSPLogger.detail("Uploading resource!");
 
         UploadResult result;
         try {
             result = client.upload(rspUUID, Mix.getFinalResourcePack(), Mix.getFinalSHA1());
         } catch (IOException e) {
-            if (!run.active()) return;
+            if (!run.active()) return false;
             Logger.warn("Failed to communicate with remote server during upload!");
             e.printStackTrace();
-            fallbackToSelfHost(run);
-            return;
+            return false;
         }
 
-        if (!run.active()) return;
+        if (!run.active()) return false;
 
         if (result.success()) {
             RSPLogger.detail("Uploaded resource pack for automatic hosting! url: " + result.urlOrNull());
-            announceDelivery(run, "automatic hosting", result.urlOrNull());
-            done = true;
             publishedSHA1 = Mix.getFinalSHA1();
-            sendToOnlinePlayersIfFirstUpload(run);
-        } else {
-            handleUploadError(run, result.errorOrNull());
-            fallbackToSelfHost(run);
+            return true;
         }
+        handleUploadError(run, result.errorOrNull());
+        return false;
     }
 
     private static void sendStillAlive(LifecycleRun run) throws IOException {
@@ -1061,8 +1312,9 @@ public class AutoHost {
             if (!client.stillAlive(rspUUID)) {
                 if (!run.active()) return;
                 // Non-2xx — session may have expired. Reset UUID to trigger re-initialization.
+                // With a self-hosted route in use this was only the second route: drop it quietly.
                 rspUUID = null;
-                done = false;
+                if (selfHostedUrl == null) done = false;
             }
         } catch (IOException e) {
             if (!run.active()) return;
@@ -1125,8 +1377,20 @@ public class AutoHost {
         resendTasks.clear();
         playerSessionGenerations.clear();
         awaitingPack.clear();
-        resendAttempts.clear();
-        resendPending.clear();
+        // A reload disables and enables the plugin with the same players online. The pack is sent
+        // again to everyone, as a reload always did, except to players who declined it; where
+        // each player connected stays known.
+        DELIVERIES.restart();
+        waitingForAlternate.clear();
+        joinSendDeferred.clear();
+        proxyJavaDeliverySeen = false;
+        remoteAlternateNote = null;
+        selfHostRouteReports = List.of();
+        if (stallWatchTask != null) {
+            stallWatchTask.cancel();
+            stallWatchTask = null;
+        }
+        GamePortHosting.stop();
         // Cleared so that a re-enable does a full registration again. The skip in initialize()
         // assumes the keepAlive task below is still running; leaving this set across a shutdown
         // would skip re-registering and leave the host entry with nothing keeping it alive.
@@ -1183,8 +1447,9 @@ public class AutoHost {
             } catch (Exception ignored) {
             }
             selfHostServer = null;
-            selfHostedUrl = null;
         }
+        selfHostedUrl = null;
+        selfPortUrl = null;
         lastSelfHostCheck = null;
         javaPackRouteDescriptor = null;
         bedrockPackRouteDescriptor = null;
@@ -1564,9 +1829,10 @@ public class AutoHost {
      */
     private static boolean fallbackToSelfHost(LifecycleRun run) {
         if (!DefaultConfig.isSelfHostForce()) return tryVerifiedSelfHost(run, true);
-        if (!run.active() || !ensureSelfHostServer(run)) return false;
+        if (!run.active() || !ensureSelfHostServer(run) || selfPortUrl == null) return false;
         if (!run.active()) return false;
-        commitSelfHost(run);
+        selfHostRouteReports = List.of();
+        commitSelfHost(run, selfPortUrl, "self-hosting (forced)");
         lastSelfHostCheck = "skipped because selfHostForce is on, self-hosting unverified at " + selfHostedUrl;
         return true;
     }
@@ -1603,11 +1869,9 @@ public class AutoHost {
         // startBackendHttpServerIfNeeded for the Bedrock-output routes). Reuse it.
         if (selfHostServer != null) {
             if (!run.active()) return false;
-            if (selfHostedUrl == null) {
-                String url = selfHostUrl(run, selfHostServer, externalUrl);
-                if (!run.active() || url == null) return false;
-                selfHostedUrl = url;
-            }
+            String url = selfHostUrl(run, selfHostServer, externalUrl);
+            if (!run.active() || url == null) return false;
+            selfPortUrl = url;
             return true;
         }
         try {
@@ -1621,9 +1885,10 @@ public class AutoHost {
             String url = selfHostUrl(run, server, externalUrl);
             if (!run.active() || url == null) {
                 server.close();
+                selfHostServer = null;
                 return false;
             }
-            selfHostedUrl = url;
+            selfPortUrl = url;
             return true;
         } catch (IOException e) {
             Logger.warn("Self-host fallback failed: " + e.getMessage());
@@ -1643,9 +1908,11 @@ public class AutoHost {
      * URL to every online player. Only call after {@link #ensureSelfHostServer()}
      * succeeded AND the URL passed its reachability checks.
      */
-    private static void commitSelfHost(LifecycleRun run) {
+    private static void commitSelfHost(LifecycleRun run, String url, String label) {
         if (!run.active()) return;
-        announceDelivery(run, "self-hosting", selfHostedUrl);
+        selfHostedUrl = url;
+        primarySelfLabel = label;
+        announceDelivery(run, SAME_PORT_LABEL.equals(label) ? "self-hosting on the Minecraft port" : "self-hosting", url);
         done = true;
         broadcastResourcePackSync(run);
     }
@@ -1788,10 +2055,112 @@ public class AutoHost {
      * network-mode startup path and the fallback-self-host path can't drift apart.
      */
     private static PackHttpServer startPackHttpServer(int port) throws IOException {
-        return PackHttpServer.startWithDescriptor(
+        PackHttpServer server = PackHttpServer.startWithDescriptor(
                 () -> javaPackRouteDescriptor,
                 port,
                 "/rspm.zip");
+        server.setRequestObserver(new PackHttpServer.RequestObserver() {
+            @Override
+            public void onVerification(String nonce) {
+                ROUTE_VERIFIER.observe(nonce);
+            }
+
+            @Override
+            public void onTransfer(String routePath, long bytesSent, long size, boolean complete,
+                                   boolean minecraftClient, String minecraftUuid) {
+                if (!"/rspm.zip".equals(routePath) || !minecraftClient) return;
+                (complete ? selfPortCompleted : selfPortAborted).incrementAndGet();
+            }
+        });
+        return server;
+    }
+
+    /**
+     * Starts what per-player delivery needs for the plugin's lifetime: the hook on the Minecraft
+     * port (standalone servers with samePortHosting on) and the check for stalled downloads.
+     */
+    private static void startDeliveryServices() {
+        if (ResourcePackManager.plugin == null) return;
+        if (DefaultConfig.isSamePortHosting() && !NetworkMode.isActive()) {
+            GamePortHosting.start(ROUTE_VERIFIER);
+            if (playerHostRoutes == null) {
+                playerHostRoutes = new PlayerHostRoutes(ROUTE_VERIFIER,
+                        task -> Bukkit.getScheduler().runTaskAsynchronously(ResourcePackManager.plugin, task),
+                        url -> {
+                            MagmaguyRspClient c = client;
+                            if (c == null) throw new IOException("no magmaguy.com client");
+                            return c.probe(url);
+                        });
+            }
+        } else {
+            GamePortHosting.stop();
+            playerHostRoutes = null;
+        }
+        if (stallWatchTask == null) {
+            stallWatchTask = Bukkit.getScheduler().runTaskTimer(ResourcePackManager.plugin,
+                    AutoHost::checkStalledDownloads, STALL_CHECK_PERIOD_TICKS, STALL_CHECK_PERIOD_TICKS);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Diagnostics for /rspm status
+    // ------------------------------------------------------------------
+
+    /** Whether the Minecraft port answers pack downloads right now. */
+    public static boolean isSamePortHostingActive() {
+        return GamePortHosting.active();
+    }
+
+    /** Name of the self-hosted route in use, meaningful while {@link #getSelfHostedUrl()} is set. */
+    public static String getPrimarySelfLabel() {
+        return primarySelfLabel;
+    }
+
+    /** Whether magmaguy.com holds the current pack, as the main route or as the second one. */
+    public static boolean isRemoteHoldingPack() {
+        String sha1 = Mix.getFinalSHA1();
+        return rspUUID != null && sha1 != null && sha1.equals(publishedSHA1);
+    }
+
+    public static String getRemoteAlternateNote() {
+        return remoteAlternateNote;
+    }
+
+    public static boolean isRemoteUploadRejected() {
+        LifecycleRun run = lifecycleRun;
+        return run != null && run.remoteUploadRejected().get();
+    }
+
+    public static List<ClientDeliveries.RouteStats> getClientRouteStats() {
+        return DELIVERIES.stats();
+    }
+
+    public static List<String> getRecentClientFailures() {
+        return DELIVERIES.recentFailures();
+    }
+
+    public static GamePortPackService.Stats getSamePortStats() {
+        return GamePortHosting.stats();
+    }
+
+    /** Completed and broken-off Minecraft client downloads on the separate self-host port. */
+    public static long[] getSelfPortDownloads() {
+        return new long[]{selfPortCompleted.get(), selfPortAborted.get()};
+    }
+
+    /** Online players the proxy currently offers to serve, and whether any offer was ever seen. */
+    public static int[] getProxyOfferCounts() {
+        String sha1 = Mix.getFinalSHA1();
+        int current = 0;
+        for (ProxyRouteMessage offer : proxyOffers.values()) {
+            if (sha1 != null && sha1.equalsIgnoreCase(offer.sha1()) && !offer.baseUrls().isEmpty()) current++;
+        }
+        return new int[]{current, proxyOffers.size(), proxyJavaDeliverySeen ? 1 : 0};
+    }
+
+    public static List<PlayerHostRoutes.Entry> getPlayerAddressChecks() {
+        PlayerHostRoutes hostRoutes = playerHostRoutes;
+        return hostRoutes == null ? List.of() : hostRoutes.snapshot();
     }
 
     private static void announceBackendEndpoint(MagmaguyRspClient relayClient, String networkKey, int httpPort) {

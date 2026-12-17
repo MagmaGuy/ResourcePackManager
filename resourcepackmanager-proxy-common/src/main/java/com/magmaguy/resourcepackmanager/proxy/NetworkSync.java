@@ -125,6 +125,15 @@ public final class NetworkSync {
      */
     static final int STABLE_CYCLES_REQUIRED = 1;
 
+    /** The backend HTTP ports learned from announcements, for the Java pack fetcher. */
+    List<MagmaguyRspClient.BedrockEndpoint> announcedEndpoints() {
+        return announcedEndpoints;
+    }
+
+    int networkHttpOffset() {
+        return networkHttpOffset;
+    }
+
     /** Per-backend HTTP timeout. Tight enough that a dead backend doesn't stall a poll. */
     private static final Duration PER_BACKEND_TIMEOUT = Duration.ofSeconds(5);
 

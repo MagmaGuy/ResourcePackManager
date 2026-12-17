@@ -15,10 +15,17 @@ public final class RspmProxyConfig {
 
     private final int networkHttpOffset;
     private final boolean geyserExtensionAutoInstall;
+    private final boolean javaPackDelivery;
 
-    private RspmProxyConfig(int networkHttpOffset, boolean geyserExtensionAutoInstall) {
+    private RspmProxyConfig(int networkHttpOffset, boolean geyserExtensionAutoInstall, boolean javaPackDelivery) {
         this.networkHttpOffset = networkHttpOffset;
         this.geyserExtensionAutoInstall = geyserExtensionAutoInstall;
+        this.javaPackDelivery = javaPackDelivery;
+    }
+
+    /** Whether this proxy serves the backends' Java packs on its own port. */
+    public boolean javaPackDelivery() {
+        return javaPackDelivery;
     }
 
     public int networkHttpOffset() {
@@ -62,7 +69,9 @@ public final class RspmProxyConfig {
             }
             boolean extensionAutoInstall = !"false".equalsIgnoreCase(
                     String.valueOf(data.getOrDefault("geyser-extension-auto-install", true)).trim());
-            return new RspmProxyConfig(offset, extensionAutoInstall);
+            boolean javaDelivery = !"false".equalsIgnoreCase(
+                    String.valueOf(data.getOrDefault("java-pack-delivery", true)).trim());
+            return new RspmProxyConfig(offset, extensionAutoInstall, javaDelivery);
         }
     }
 
@@ -110,6 +119,16 @@ public final class RspmProxyConfig {
                 # future installation/staging; remove existing extension JARs while Geyser
                 # is stopped if the bridge must remain disabled.
                 geyser-extension-auto-install: true
+
+                # Serves each backend's Java resource pack on this proxy's own Minecraft port,
+                # so players download it from the address they already connect to and backend
+                # ports stay private. Nothing else has to be opened. The proxy copies each
+                # backend's pack over the internal link (the same one used for /bedrock.zip)
+                # and tells the backend where players can fetch it. Works without Geyser.
+                # Only the pack can be downloaded this way. If something in front of the proxy
+                # passes only Minecraft traffic, backends keep using their own delivery.
+                # Set false to never answer web requests on the proxy's port. Needs a restart.
+                java-pack-delivery: true
                 """;
         Files.writeString(configFile, yaml);
     }

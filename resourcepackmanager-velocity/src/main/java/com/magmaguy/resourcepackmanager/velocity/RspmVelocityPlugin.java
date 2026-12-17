@@ -5,6 +5,8 @@ import com.magmaguy.resourcepackmanager.mixer.engine.MixerLogger;
 import com.magmaguy.resourcepackmanager.proxy.GeyserBinder;
 import com.magmaguy.resourcepackmanager.proxy.GeyserBridgeExtensionInstaller;
 import com.magmaguy.resourcepackmanager.proxy.GeyserMappingsDeployer;
+import com.magmaguy.resourcepackmanager.http.delivery.HostPort;
+import com.magmaguy.resourcepackmanager.proxy.JavaPackDelivery;
 import com.magmaguy.resourcepackmanager.proxy.MergedPack;
 import com.magmaguy.resourcepackmanager.proxy.MergedOutputPublication;
 import com.magmaguy.resourcepackmanager.proxy.NetworkKeyAuthority;
@@ -31,7 +33,7 @@ import java.nio.file.Path;
         id = "resourcepackmanager",
         name = "ResourcePackManager",
         version = "2.4.16",
-        description = "Network-side companion to ResourcePackManager. Delivers the merged pack to Bedrock clients via Geyser on this proxy.",
+        description = "Network-side companion to ResourcePackManager. Serves each backend's Java pack on the proxy's port and delivers the merged pack to Bedrock clients via Geyser.",
         authors = {"MagmaGuy"},
         dependencies = {
                 @Dependency(id = "geyser", optional = true)
@@ -50,6 +52,7 @@ public final class RspmVelocityPlugin {
     private GeyserBinder bedrock;
     private VelocityGeyserBridgeLifecycleRelay bridgeLifecycleRelay;
     private VelocityNetworkKeyGrantListener keyGrantListener;
+    private JavaPackDelivery javaDelivery;
 
     @Inject
     public RspmVelocityPlugin(ProxyServer proxy, Logger slf4j, @DataDirectory Path dataDir) {
@@ -174,10 +177,11 @@ public final class RspmVelocityPlugin {
             }
         }
 
+        VelocityBackendListProvider backendList = new VelocityBackendListProvider(proxy);
         this.sync = new NetworkSync(
                 logger,
                 scheduler,
-                new VelocityBackendListProvider(proxy),
+                backendList,
                 workingDir,
                 config.networkHttpOffset(),
                 mixerLogger,
@@ -185,6 +189,23 @@ public final class RspmVelocityPlugin {
                 effectiveKey,
                 this::onMergedPackReady,
                 pluginUpdateCoordinator == null ? null : pluginUpdateCoordinator::accept);
+
+        // Java packs on the proxy's own port. Attached here, before Velocity binds its listener.
+        this.javaDelivery = new JavaPackDelivery(logger, scheduler, backendList, sync, workingDir, effectiveKey,
+                () -> proxy.getBoundAddress().getPort(), config.javaPackDelivery());
+        if (javaDelivery.enabled()) {
+            String failure = VelocityListenerHook.attach(proxy, javaDelivery.service());
+            javaDelivery.listenerHooked(failure == null, failure);
+            javaDelivery.setOnBackendPackChanged(backend -> proxy.getAllPlayers().forEach(player ->
+                    player.getCurrentServer().filter(server -> server.getServerInfo().getName().equals(backend))
+                            .ifPresent(server -> offerJavaRoute(player, server))));
+            javaDelivery.setOnAddressChecked(address -> proxy.getAllPlayers().forEach(player -> {
+                if (address.equals(claimedAddress(player))) {
+                    player.getCurrentServer().ifPresent(server -> offerJavaRoute(player, server));
+                }
+            }));
+            javaDelivery.start(3_000L, 5_000L);
+        }
 
         boolean geyserPresent = proxy.getPluginManager().getPlugin("geyser").isPresent();
         if (geyserPresent) {
@@ -227,7 +248,8 @@ public final class RspmVelocityPlugin {
                             proxy,
                             () -> RspmVelocityPlugin.this.sync,
                             () -> resolvedKey,
-                            () -> detectedGeyserDir);
+                            () -> detectedGeyserDir,
+                            () -> RspmVelocityPlugin.this.javaDelivery);
 
                     @Override
                     public void execute(Invocation invocation) {
@@ -279,12 +301,49 @@ public final class RspmVelocityPlugin {
     @Subscribe
     public void onServerPostConnect(com.velocitypowered.api.event.player.ServerPostConnectEvent event) {
         if (keyGrantListener == null) return;
-        event.getPlayer().getCurrentServer().ifPresent(keyGrantListener::provision);
+        event.getPlayer().getCurrentServer().ifPresent(server -> {
+            // The key first: a backend keyed by this very message can then check the offer.
+            keyGrantListener.provision(server);
+            offerJavaRoute(event.getPlayer(), server);
+        });
+    }
+
+    /** Starts checking the address a player connected to while they are still logging in. */
+    @Subscribe
+    public void onPostLogin(com.velocitypowered.api.event.connection.PostLoginEvent event) {
+        if (javaDelivery != null) javaDelivery.playerConnecting(claimedAddress(event.getPlayer()));
+    }
+
+    /**
+     * Keeps a player's client from writing to the proxy-to-backend channel. Everything on it is
+     * authored by this proxy; a message a client sends on it is dropped here.
+     */
+    @Subscribe
+    public void onPluginMessage(com.velocitypowered.api.event.connection.PluginMessageEvent event) {
+        if (event.getIdentifier().equals(VelocityNetworkKeyGrantListener.CHANNEL)
+                && event.getSource() instanceof com.velocitypowered.api.proxy.Player) {
+            event.setResult(com.velocitypowered.api.event.connection.PluginMessageEvent.ForwardResult.handled());
+        }
+    }
+
+    private void offerJavaRoute(com.velocitypowered.api.proxy.Player player,
+                                com.velocitypowered.api.proxy.ServerConnection server) {
+        if (javaDelivery == null) return;
+        String offer = javaDelivery.offerFor(player.getUniqueId(), claimedAddress(player),
+                server.getServerInfo().getName());
+        if (offer == null) return;
+        server.sendPluginMessage(VelocityNetworkKeyGrantListener.CHANNEL,
+                offer.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static HostPort claimedAddress(com.velocitypowered.api.proxy.Player player) {
+        return player.getVirtualHost().map(host -> HostPort.parse(host.getHostString(), host.getPort())).orElse(null);
     }
 
     @Subscribe
     public void onProxyShutdown(ProxyShutdownEvent event) {
         if (sync != null) sync.stop();
+        if (javaDelivery != null) javaDelivery.stop();
         if (pluginUpdateCoordinator != null) {
             try {
                 pluginUpdateCoordinator.applyPendingAtShutdown();

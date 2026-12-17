@@ -24,6 +24,8 @@ public final class RspmBungeePlugin extends Plugin {
     private NetworkSync sync;
     private ProxyPluginUpdateCoordinator pluginUpdateCoordinator;
     private GeyserBinder bedrock;
+    private com.magmaguy.resourcepackmanager.proxy.JavaPackDelivery javaDelivery;
+    private BungeeJavaDeliveryListener javaDeliveryListener;
 
     @Override
     public void onEnable() {
@@ -138,10 +140,11 @@ public final class RspmBungeePlugin extends Plugin {
             }
         }
 
+        BungeeBackendListProvider backendList = new BungeeBackendListProvider(this);
         this.sync = new NetworkSync(
                 logger,
                 scheduler,
-                new BungeeBackendListProvider(this),
+                backendList,
                 workingDir,
                 config.networkHttpOffset(),
                 mixerLogger,
@@ -149,6 +152,18 @@ public final class RspmBungeePlugin extends Plugin {
                 effectiveKey,
                 this::onMergedPackReady,
                 pluginUpdateCoordinator == null ? null : pluginUpdateCoordinator::accept);
+
+        // Java packs on the proxy's own port. BungeeCord opens its listeners after plugins
+        // enable, so the listener attaches itself once they exist.
+        this.javaDelivery = new com.magmaguy.resourcepackmanager.proxy.JavaPackDelivery(
+                logger, scheduler, backendList, sync, workingDir, effectiveKey,
+                () -> javaDeliveryListener == null ? -1 : javaDeliveryListener.listenerPort(),
+                config.javaPackDelivery());
+        if (javaDelivery.enabled()) {
+            this.javaDeliveryListener = new BungeeJavaDeliveryListener(this, javaDelivery);
+            javaDeliveryListener.register();
+            javaDelivery.start(3_000L, 5_000L);
+        }
 
         boolean geyserPresent = getProxy().getPluginManager().getPlugin("Geyser-BungeeCord") != null;
         if (geyserPresent) {
@@ -179,7 +194,8 @@ public final class RspmBungeePlugin extends Plugin {
                         this,
                         () -> RspmBungeePlugin.this.sync,
                         () -> resolvedKey,
-                        () -> detectedGeyserDir));
+                        () -> detectedGeyserDir,
+                        () -> RspmBungeePlugin.this.javaDelivery));
 
         // See Velocity entry — silent on the routine "we booted" line; the
         // Network-key auto-derived ✓ line above is the only critical boot signal.
@@ -188,6 +204,8 @@ public final class RspmBungeePlugin extends Plugin {
     @Override
     public void onDisable() {
         if (sync != null) sync.stop();
+        if (javaDeliveryListener != null) javaDeliveryListener.unregister();
+        if (javaDelivery != null) javaDelivery.stop();
         if (pluginUpdateCoordinator != null) {
             try {
                 pluginUpdateCoordinator.applyPendingAtShutdown();

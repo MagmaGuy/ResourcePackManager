@@ -30,12 +30,12 @@ ResourcePackManager automatically grabs the resource packs from automerge-compat
 # 🟠 Main Features
 
 * **Automatically merges all of your server's resource packs!**
-* **Self-hosts your resource pack directly from your server!** Falls back to free remote hosting if self-hosting is unavailable.
+* **Self-hosts your resource pack directly from your server, on the Minecraft port itself.** No second port to open. Falls back to free remote hosting if self-hosting is unavailable, and moves a player whose download fails to another working route.
 * **Automatically sends the resource pack to players when they log in!**
 * **Rebuilds the merged pack by itself** when another plugin's resource pack changes. [How it works](https://wiki.nightbreak.io/ResourcePackManager/faq#does-resourcepackmanager-rebuild-automatically-when-packs-change)
 * **Bedrock support!** Automatically converts your merged Java pack into a Bedrock-compatible pack for GeyserMC.
 * **Custom Bedrock entities!** FreeMinecraftModels and EliteMobs models render and animate for Bedrock players through the Geyser extension built into the same jar. [Geyser extension](https://wiki.nightbreak.io/ResourcePackManager/geyser-extension)
-* **Proxy network support!** Works with Velocity, BungeeCord, and Waterfall — Bedrock players receive a single merged pack across all servers.
+* **Proxy network support!** Works with Velocity, BungeeCord, and Waterfall — the proxy serves each backend's Java pack on its own port, so backends stay private, and Bedrock players receive a single merged pack across all servers.
 * **No network key to copy.** The proxy links each backend the first time a player joins it, and passes RSPM updates from your backends to the proxy. [Proxy networks](https://wiki.nightbreak.io/ResourcePackManager/proxy-networks#network-key)
 * **Supports manual additions in the mixer folder.**
 * **Turn off any plugin's pack** with one setting in its `compatible_plugins/` file. [How](https://wiki.nightbreak.io/ResourcePackManager/faq#how-do-i-exclude-one-automatic-plugin-integration)
@@ -62,7 +62,7 @@ Running multiple Geyser/Floodgate servers behind a proxy? Bedrock clients are li
 
 To set this up, just install ResourcePackManager both on your proxy server and the backend server (same ResourcePackManager.jar file). Once everything is set up, restart the proxy twice for the geyser mappings to get saved properly!
 
-Java players receive their packs directly from each backend on server switch. Full guide: [Proxy networks](https://wiki.nightbreak.io/ResourcePackManager/proxy-networks).
+Java players get each backend's own pack on server switch. With ResourcePackManager on the proxy, the proxy copies every backend's pack over the internal network and serves it on the port players already connect to, so no backend port has to be public and Geyser is not needed for it (`java-pack-delivery` in the proxy's config, on by default). Full guide: [Proxy networks](https://wiki.nightbreak.io/ResourcePackManager/proxy-networks).
 
 # 🟠 Limitations & Compatibility
 
@@ -110,7 +110,7 @@ ResourcePackManager merges where possible but cannot fix fundamental conflicts (
 
 # 🟠 Hosting
 
-ResourcePackManager attempts to self-host the resource packs directly from your server by default. This requires your server ports to be accessible to players. If you can't forward ports or prefer not to self-host, RSPM automatically falls back to free remote hosting on Nightbreak servers, made possible by [Patreon supporters](https://www.patreon.com/magmaguy). You can configure hosting mode in `config.yml`.
+ResourcePackManager self-hosts the resource pack directly from your server by default, on the Minecraft port players already use (`samePortHosting`), so there is no second port to open. An address is used only after the server downloaded the pack from itself and a request sent from outside your network was seen arriving; `/rspm status` shows each check and what, if anything, your host has to change. If nothing passes (for example a filter in front of the port that only lets Minecraft traffic through), RSPM automatically falls back to free remote hosting on Nightbreak servers, made possible by [Patreon supporters](https://www.patreon.com/magmaguy). A player whose download fails on one route is moved to another one with the same pack. You can configure hosting mode in `config.yml`.
 
 Free remote hosting accepts packs up to 51.2 MB; bigger packs need self-hosting. If players reach your server through an HTTPS reverse proxy, set `selfHostExternalUrl`. See [Self-hosting](https://wiki.nightbreak.io/ResourcePackManager/self-hosting) for ports and reachability checks.
 

@@ -2,6 +2,7 @@ package com.magmaguy.resourcepackmanager.http;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.magmaguy.resourcepackmanager.http.delivery.RouteVerifier;
 
 import java.io.File;
 import java.io.IOException;
@@ -30,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
@@ -88,16 +90,37 @@ public final class PackHttpServer implements AutoCloseable {
         }
     }
 
+    /**
+     * Told about requests to this server's file routes, for reachability checks
+     * and delivery diagnostics. Called on HTTP worker threads.
+     */
+    public interface RequestObserver {
+        /** A request carried a reachability-check value in its query string. */
+        void onVerification(String nonce);
+
+        /** A GET of a file route ended, complete or not. */
+        void onTransfer(String routePath, long bytesSent, long size, boolean complete,
+                        boolean minecraftClient, String minecraftUuid);
+    }
+
     private final HttpServer server;
     private final String pathPrefix;
     private final ExecutorService executor;
     private final Set<String> registeredPaths = ConcurrentHashMap.newKeySet();
+    private final AtomicReference<RequestObserver> observer;
 
-    private PackHttpServer(HttpServer server, String pathPrefix, ExecutorService executor) {
+    private PackHttpServer(HttpServer server, String pathPrefix, ExecutorService executor,
+                           AtomicReference<RequestObserver> observer) {
         this.server = server;
         this.pathPrefix = pathPrefix;
         this.executor = executor;
+        this.observer = observer;
         registeredPaths.add(pathPrefix);
+    }
+
+    /** Sets or clears the observer of this server's file routes. */
+    public void setRequestObserver(RequestObserver requestObserver) {
+        observer.set(requestObserver);
     }
 
     /** Compatibility overload for callers that publish one fixed file. */
@@ -139,7 +162,8 @@ public final class PackHttpServer implements AutoCloseable {
 
         HttpServer s = HttpServer.create(new InetSocketAddress(port), 0);
         FileRoute packRoute = new FileRoute(packDescriptorSupplier, "application/zip");
-        s.createContext(pathPrefix, exchange -> serveFile(exchange, pathPrefix, packRoute));
+        AtomicReference<RequestObserver> observer = new AtomicReference<>();
+        s.createContext(pathPrefix, exchange -> serveFile(exchange, pathPrefix, packRoute, observer));
         ExecutorService exec = newHttpExecutor();
         s.setExecutor(exec);
         try {
@@ -148,7 +172,7 @@ public final class PackHttpServer implements AutoCloseable {
             exec.shutdownNow();
             throw failure;
         }
-        return new PackHttpServer(s, pathPrefix, exec);
+        return new PackHttpServer(s, pathPrefix, exec, observer);
     }
 
     /**
@@ -181,7 +205,7 @@ public final class PackHttpServer implements AutoCloseable {
         Objects.requireNonNull(contentType, "contentType");
         FileRoute route = new FileRoute(descriptorSupplier, contentType);
         registerRouteIfAbsent(path,
-                exchange -> serveFile(exchange, path, route));
+                exchange -> serveFile(exchange, path, route, observer));
     }
 
     /**
@@ -272,16 +296,24 @@ public final class PackHttpServer implements AutoCloseable {
 
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
         exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
-        serveFile(exchange, routePath, route);
+        serveFile(exchange, routePath, route, null);
     }
 
     private static void serveFile(HttpExchange exchange,
                                   String routePath,
-                                  FileRoute route) throws IOException {
+                                  FileRoute route,
+                                  AtomicReference<RequestObserver> observerRef) throws IOException {
+        RequestObserver observer = observerRef == null ? null : observerRef.get();
+        long sent = 0L;
+        long bodyLength = -1L;
         try {
             if (!routePath.equals(exchange.getRequestURI().getPath())) {
                 exchange.sendResponseHeaders(404, -1);
                 return;
+            }
+            if (observer != null) {
+                String nonce = RouteVerifier.nonceFromQuery(exchange.getRequestURI().getRawQuery());
+                if (nonce != null) observer.onVerification(nonce);
             }
 
             String method = exchange.getRequestMethod();
@@ -339,6 +371,7 @@ public final class PackHttpServer implements AutoCloseable {
                     return;
                 }
                 exchange.sendResponseHeaders(200, length);
+                bodyLength = length;
                 try (var out = exchange.getResponseBody()) {
                     pinned.channel().position(0L);
                     byte[] buffer = new byte[FILE_BUFFER_SIZE];
@@ -354,12 +387,23 @@ public final class PackHttpServer implements AutoCloseable {
                         if (read == 0) continue;
                         out.write(buffer, 0, read);
                         remaining -= read;
+                        sent += read;
                     }
                 }
             }
         } catch (NoSuchFileException disappeared) {
             exchange.sendResponseHeaders(404, -1);
         } finally {
+            if (observer != null && bodyLength >= 0L) {
+                String agent = exchange.getRequestHeaders().getFirst("User-Agent");
+                try {
+                    observer.onTransfer(routePath, sent, bodyLength, sent == bodyLength,
+                            agent != null && agent.startsWith("Minecraft Java/"),
+                            exchange.getRequestHeaders().getFirst("X-Minecraft-UUID"));
+                } catch (RuntimeException ignored) {
+                    // Diagnostics must never affect a response.
+                }
+            }
             exchange.close();
         }
     }

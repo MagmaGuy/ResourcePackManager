@@ -36,6 +36,7 @@ final class RspmVelocityStatusCommand implements SimpleCommand {
     private final Supplier<NetworkSync> syncSupplier;
     private final Supplier<String> networkKeySupplier;
     private final Supplier<File> geyserPluginDirSupplier;
+    private final Supplier<com.magmaguy.resourcepackmanager.proxy.JavaPackDelivery> javaDeliverySupplier;
 
     /**
      * @param plugin                  this Velocity plugin's container (for version)
@@ -48,7 +49,9 @@ final class RspmVelocityStatusCommand implements SimpleCommand {
                               ProxyServer proxy,
                               Supplier<NetworkSync> syncSupplier,
                               Supplier<String> networkKeySupplier,
-                              Supplier<File> geyserPluginDirSupplier) {
+                              Supplier<File> geyserPluginDirSupplier,
+                              Supplier<com.magmaguy.resourcepackmanager.proxy.JavaPackDelivery> javaDeliverySupplier) {
+        this.javaDeliverySupplier = javaDeliverySupplier;
         this.plugin = plugin;
         this.proxy = proxy;
         this.syncSupplier = syncSupplier;
@@ -76,6 +79,8 @@ final class RspmVelocityStatusCommand implements SimpleCommand {
 
         ProxyStatusRenderer renderer = new ProxyStatusRenderer(
                 version, networkKeySupplier.get(), snap, geyser, floodgate, geyserDir);
+        com.magmaguy.resourcepackmanager.proxy.JavaPackDelivery javaDelivery = javaDeliverySupplier.get();
+        if (javaDelivery != null) renderer.withJavaDelivery(javaDelivery.snapshot());
         renderer.render(line -> send(source, line));
     }
 

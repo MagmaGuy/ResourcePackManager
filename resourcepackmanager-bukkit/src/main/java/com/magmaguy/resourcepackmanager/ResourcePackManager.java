@@ -195,6 +195,11 @@ public class ResourcePackManager extends JavaPlugin {
         initializationContext.step("Event Listeners");
         if (DefaultConfig.isAutoHost() || DefaultConfig.isSelfHostForce()) {
             Bukkit.getPluginManager().registerEvents(new PlayerManager(), this);
+            // Paper tells a plugin which address a player connected to; Spigot only does at login.
+            if (!com.magmaguy.easyminecraftgoals.network.ServerNetworkAccess.exposesVirtualHost()) {
+                Bukkit.getPluginManager().registerEvents(
+                        new com.magmaguy.resourcepackmanager.playermanager.LoginHostListener(), this);
+            }
         }
         Bukkit.getPluginManager().registerEvents(new ItemsAdderWarningListener(), this);
         // Self-gates on the proxy-missing-RSPM + Bedrock condition, so it is

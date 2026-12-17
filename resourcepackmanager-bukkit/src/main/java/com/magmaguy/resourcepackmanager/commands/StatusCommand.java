@@ -5,6 +5,7 @@ import com.magmaguy.magmacore.command.CommandData;
 import com.magmaguy.magmacore.util.Logger;
 import com.magmaguy.resourcepackmanager.ResourcePackManager;
 import com.magmaguy.resourcepackmanager.autohost.AutoHost;
+import com.magmaguy.resourcepackmanager.autohost.SelfHostRouteReport;
 import com.magmaguy.resourcepackmanager.bedrock.BukkitBedrockConverterContext;
 import com.magmaguy.resourcepackmanager.bedrock.converter.SoundDefinitionConverter;
 import com.magmaguy.resourcepackmanager.config.DefaultConfig;
@@ -193,7 +194,7 @@ public class StatusCommand extends AdvancedCommand {
             activePath = "&e(not yet ready - mixing, verifying hosting, or uploading)";
             activeUrl = null;
         } else if (selfUrl != null) {
-            activePath = "&aSELF-HOSTED";
+            activePath = "&aSELF-HOSTED &7(" + AutoHost.getPrimarySelfLabel() + ")";
             activeUrl = selfUrl;
         } else if (rspUuid != null) {
             activePath = "&aREMOTE (magmaguy.com)";
@@ -242,6 +243,8 @@ public class StatusCommand extends AdvancedCommand {
                 + (lastSelfHostCheck == null ? "&8(not run since startup)" : lastSelfHostCheck));
         Logger.sendMessage(sender, "");
 
+        sendDeliveryStatus(sender, done, selfUrl, javaPack);
+
         // ---------- Proxy deployment ----------
         Logger.sendMessage(sender, "&8&m----- &6Proxy deployment &8&m-----");
         Logger.sendMessage(sender, "&7Network proxy jar: &fResourcePackManager.jar");
@@ -269,6 +272,129 @@ public class StatusCommand extends AdvancedCommand {
         Logger.sendMessage(sender, "&7Online players: &f" + Bukkit.getOnlinePlayers().size());
 
         Logger.sendMessage(sender, "&8&m-------------------------");
+    }
+
+    /**
+     * How the Java pack reaches players: every route that was checked and what each check found,
+     * what clients reported per route, and anything only the admin or their host can fix.
+     * Prints addresses and counts only; no keys, tokens or player addresses.
+     */
+    private static void sendDeliveryStatus(CommandSender sender, boolean done, String selfUrl, File javaPack) {
+        Logger.sendMessage(sender, "&8&m----- &dJava delivery &8&m-----");
+        boolean network = NetworkMode.isActive();
+        String samePort;
+        if (!DefaultConfig.isSamePortHosting()) samePort = "&eoff (samePortHosting: false)";
+        else if (network) samePort = "&7not used on a backend; the proxy serves the pack on its own port";
+        else if (AutoHost.isSamePortHostingActive()) samePort = "&aanswering on Minecraft port " + Bukkit.getServer().getPort();
+        else samePort = "&cnot available (could not attach to the server's listener)";
+        Logger.sendMessage(sender, "&7Same-port hosting: " + samePort);
+
+        List<SelfHostRouteReport> reports = AutoHost.getSelfHostRouteReports();
+        boolean anyBlocked = false;
+        for (SelfHostRouteReport report : reports) {
+            anyBlocked |= report.blocked();
+            Logger.sendMessage(sender, "&7Route &f" + report.label() + "&7: " + report.url());
+            Logger.sendMessage(sender, "&7  Inside check: " + (report.internalFailure() == null
+                    ? "&apassed" : "&cfailed &7(" + report.internalFailure() + ")"));
+            if (report.outside() != null) {
+                Logger.sendMessage(sender, "&7  Outside check: " + describeOutcome(report.outside().outcome())
+                        + " &7(" + report.outside().detail() + ")");
+            }
+            if (report.outside() != null && report.ownFetchFailure() != null) {
+                Logger.sendMessage(sender, "&7  From this server to its public address: &efailed &7("
+                        + report.ownFetchFailure() + ")");
+            }
+            Logger.sendMessage(sender, "&7  Result: " + (report.accepted() ? "&ain use" : "&enot used")
+                    + " &7- " + report.note());
+        }
+
+        if (network) {
+            int[] offers = AutoHost.getProxyOfferCounts();
+            Logger.sendMessage(sender, "&7Proxy delivery: " + (offers[2] == 0
+                    ? "&eno offer from the proxy yet &7(it sends one per player; needs RSPM on the proxy)"
+                    : "&aoffered &7for " + offers[0] + " of " + Bukkit.getOnlinePlayers().size() + " online players"
+                    + (offers[1] > offers[0] ? " &7(" + (offers[1] - offers[0])
+                    + " offers are for an older pack or carry no address; run /rspm status on the proxy)" : "")));
+        }
+        Logger.sendMessage(sender, "&7magmaguy.com: " + (AutoHost.isRemoteHoldingPack()
+                ? "&aholds this pack" + (selfUrl != null ? " &7(second route)" : "")
+                : AutoHost.isRemoteUploadRejected() ? "&cpack is over the " + megabytes(MagmaguyRspClient.MAX_JAVA_UPLOAD_BYTES) + " MB limit"
+                : !DefaultConfig.isAutoHost() ? "&7off (autoHost: false)"
+                : selfUrl != null ? "&7not uploaded; it is uploaded if a client fails on self-hosting"
+                : "&enot registered"));
+        if (AutoHost.getRemoteAlternateNote() != null) {
+            Logger.sendMessage(sender, "&7  " + AutoHost.getRemoteAlternateNote());
+        }
+
+        List<com.magmaguy.resourcepackmanager.http.delivery.ClientDeliveries.RouteStats> stats = AutoHost.getClientRouteStats();
+        if (stats.isEmpty()) {
+            Logger.sendMessage(sender, "&7Client results: &8(no pack offered since startup)");
+        } else {
+            Logger.sendMessage(sender, "&7Client results since startup, per route:");
+            for (var stat : stats) {
+                Logger.sendMessage(sender, "&7  " + stat.label() + ": &f" + stat.offered() + " sent&7, &a"
+                        + stat.loaded() + " loaded&7, " + (stat.failed() > 0 ? "&c" : "&7") + stat.failed() + " failed&7, "
+                        + (stat.stalled() > 0 ? "&c" : "&7") + stat.stalled() + " stalled&7, " + stat.declined() + " declined");
+            }
+        }
+        var samePortStats = AutoHost.getSamePortStats();
+        if (samePortStats != null && samePortStats.connections() > 0) {
+            Logger.sendMessage(sender, "&7Same-port downloads: &a" + samePortStats.completed() + " complete&7, "
+                    + (samePortStats.aborted() > 0 ? "&e" : "&7") + samePortStats.aborted() + " broken off&7, "
+                    + samePortStats.refused() + " refused (limits), " + samePortStats.notFound() + " not found");
+        }
+        long[] selfPort = AutoHost.getSelfPortDownloads();
+        if (selfPort[0] + selfPort[1] > 0) {
+            Logger.sendMessage(sender, "&7Self-host port downloads: &a" + selfPort[0] + " complete&7, "
+                    + (selfPort[1] > 0 ? "&e" : "&7") + selfPort[1] + " broken off");
+        }
+        List<String> failures = AutoHost.getRecentClientFailures();
+        for (String failure : failures) Logger.sendMessage(sender, "&7  &c" + failure);
+        long untrusted = AutoHost.getPlayerAddressChecks().stream()
+                .filter(entry -> entry.trust() == com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes.Trust.UNTRUSTED)
+                .count();
+        if (untrusted > 0) {
+            Logger.sendMessage(sender, "&7Player-supplied addresses not used: &f" + untrusted
+                    + " &7(a request to them did not arrive on this server)");
+        }
+
+        // What only the admin or their host can fix.
+        boolean tooLarge = javaPack != null && javaPack.length() > MagmaguyRspClient.MAX_JAVA_UPLOAD_BYTES;
+        if (done && selfUrl == null && anyBlocked && !network) {
+            Logger.sendMessage(sender, "&7Self-hosting is optional here: magmaguy.com delivers the pack. To self-host,");
+            Logger.sendMessage(sender, "&7  ask your host to let web (HTTP) traffic through to the Minecraft port, or to");
+            Logger.sendMessage(sender, "&7  give this server a second port and set it as selfHostPort.");
+        }
+        if (!done && (tooLarge || AutoHost.isRemoteUploadRejected())) {
+            Logger.sendMessage(sender, "&c⚠ Needs action: the pack (" + (javaPack == null ? "?" : megabytes(javaPack.length()))
+                    + " MB) is over the " + megabytes(MagmaguyRspClient.MAX_JAVA_UPLOAD_BYTES)
+                    + " MB limit of magmaguy.com hosting and no self-hosted address passed its checks.");
+            if (network) {
+                Logger.sendMessage(sender, "&c  Install ResourcePackManager on the proxy so it serves the pack on the proxy's port,");
+                Logger.sendMessage(sender, "&c  or point selfHostExternalUrl at a web server that forwards to this backend.");
+            } else {
+                Logger.sendMessage(sender, "&c  Ask your host to open the Minecraft port to web (HTTP) traffic or to allocate a");
+                Logger.sendMessage(sender, "&c  second port for selfHostPort, or shrink the pack. Then run /rspm reload.");
+            }
+        } else if (!done && DefaultConfig.isAutoHost() && javaPack != null && javaPack.isFile()) {
+            Logger.sendMessage(sender, "&e⚠ No route is delivering the pack yet. RPM keeps retrying; if this stays, check that");
+            Logger.sendMessage(sender, "&e  this server can reach https://magmaguy.com and see the route results above.");
+        }
+        Logger.sendMessage(sender, "");
+    }
+
+    private static String describeOutcome(com.magmaguy.resourcepackmanager.http.delivery.RouteVerifier.Outcome outcome) {
+        return switch (outcome) {
+            case VERIFIED -> "&areachable from outside";
+            case VERIFIED_LOCALLY -> "&areaches this server";
+            case BLOCKED -> "&cblocked";
+            case WRONG_DESTINATION -> "&canother server answered";
+            case UNKNOWN -> "&ecould not be checked";
+        };
+    }
+
+    private static String megabytes(long bytes) {
+        return String.format(java.util.Locale.ROOT, "%.1f", bytes / 1_000_000.0);
     }
 
     /** Custom sounds on Bedrock: the setting, the packs whose sounds stay out, and what the last conversion added. */

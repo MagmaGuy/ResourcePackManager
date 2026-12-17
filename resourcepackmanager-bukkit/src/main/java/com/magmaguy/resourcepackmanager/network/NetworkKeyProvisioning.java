@@ -74,6 +74,14 @@ public final class NetworkKeyProvisioning implements PluginMessageListener {
     public void onPluginMessageReceived(String channel, Player player, byte[] message) {
         if (!CHANNEL.equals(channel) || message == null) return;
         String payload = new String(message, StandardCharsets.UTF_8).trim();
+        if (payload.startsWith(com.magmaguy.resourcepackmanager.http.delivery.ProxyRouteMessage.PREFIX + ":")) {
+            // The proxy's offer to serve this player's Java pack. Authenticated with the network key
+            // inside acceptProxyRoute, because a client can write to this channel too.
+            if (player != null) {
+                com.magmaguy.resourcepackmanager.autohost.AutoHost.acceptProxyRoute(player, payload);
+            }
+            return;
+        }
         if (!payload.startsWith(GRANT + ":")) return;
 
         String body = payload.substring(GRANT.length() + 1).trim();

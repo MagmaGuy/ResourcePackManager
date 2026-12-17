@@ -70,6 +70,8 @@ public class DefaultConfig extends ConfigurationFile {
     private static boolean selfHostForce = false;
     @Getter
     private static boolean preferSelfHost = true;
+    @Getter
+    private static boolean samePortHosting = true;
 
 
     public DefaultConfig() {
@@ -209,17 +211,19 @@ public class DefaultConfig extends ConfigurationFile {
 
         selfHostEnabled = ConfigurationEngine.setBoolean(
                 List.of(
-                        "Fallback to a local HTTP server when uploading the pack to magmaguy.com fails.",
-                        "When enabled (default), if the upload fails for any reason (server down, file too large, etc.)",
-                        "RPM will start a local HTTP server on `selfHostPort` and use that URL to push the pack to players.",
-                        "The pack URL must pass local download and external reachability checks before use.",
-                        "If verification fails or is unavailable, RPM keeps trying remote hosting.",
+                        "Lets this server serve the resource pack itself: on the Minecraft port (see samePortHosting)",
+                        "or on `selfHostPort`. With preferSelfHost on this is tried first; otherwise it is the fallback",
+                        "when uploading the pack to magmaguy.com fails (server down, file too large, etc.).",
+                        "A self-hosted address is used only after this server downloaded the pack from itself and a",
+                        "request sent from outside your network was seen arriving here. /rspm status shows each check.",
+                        "If no address passes, RPM uses remote hosting.",
                         "Interaction with selfHostForce: forced=true always self-hosts regardless of this flag."),
                 fileConfiguration, "selfHostEnabled", true);
 
         selfHostPort = ConfigurationEngine.setInt(
                 List.of(
-                        "Port for the self-host HTTP server.",
+                        "Port for the separate self-host HTTP server. Not needed when samePortHosting works:",
+                        "the pack is then served on the Minecraft port and this port can stay closed.",
                         "-1 (default) = auto-derive: HTTP port = Minecraft server port + networkHttpOffset-v2.",
                         "  This makes single-host networks (multiple backends on localhost) auto-stagger:",
                         "  each backend already has a unique MC port, so each gets a unique HTTP port,",
@@ -291,16 +295,28 @@ public class DefaultConfig extends ConfigurationFile {
 
         preferSelfHost = ConfigurationEngine.setBoolean(
                 List.of(
-                        "Default (true): try self-hosting first, then use magmaguy.com if verification fails.",
-                        "Automatic self-hosting requires a public address and all of these checks:",
-                        "  1. A small download through localhost must match the resource pack.",
-                        "  2. The advertised pack URL must return the same sample from this server's network.",
-                        "     This catches routers that cannot reach their own public address locally.",
-                        "  3. The magmaguy.com probe must confirm external reachability.",
-                        "A failed or unavailable check means self-hosting is not verified; try remote hosting.",
-                        "These checks do not guarantee a full download from every player's network.",
+                        "Default (true): try self-hosting first, then use magmaguy.com if no address passes.",
+                        "Each self-hosted address (the Minecraft port, then selfHostPort or selfHostExternalUrl) is checked:",
+                        "  1. This server downloads a sample of the pack from its own listener.",
+                        "  2. magmaguy.com requests the address from outside, and this server must see that request",
+                        "     arrive. That proves outside players can reach it and that it is this server answering.",
+                        "  3. This server tries the public address itself. Many routers do not allow that; it is",
+                        "     reported in /rspm status but does not rule the address out.",
+                        "A player whose download still fails is moved to another working route automatically.",
                         "Set to false to try remote hosting first, with verified self-hosting as fallback.",
                         "selfHostForce=true bypasses verification. selfHostEnabled=false disables automatic self-hosting."),
                 fileConfiguration, "preferSelfHost", true);
+
+        samePortHosting = ConfigurationEngine.setBoolean(
+                List.of(
+                        "Default (true): serve the resource pack on the Minecraft port itself, so no second port",
+                        "has to be opened or allocated. Web requests for the pack are answered there; everything",
+                        "else on the port is Minecraft as usual. Only the pack can be downloaded this way.",
+                        "Used on standalone servers. Behind Velocity or BungeeCord the proxy does this instead",
+                        "(java-pack-delivery in the proxy's ResourcePackManager config).",
+                        "If something in front of the port only passes Minecraft traffic (some DDoS filters and",
+                        "tunnels), the check fails and RPM uses selfHostPort or remote hosting.",
+                        "Set to false to never answer web requests on the Minecraft port. Needs a restart."),
+                fileConfiguration, "samePortHosting", true);
     }
 }

@@ -21,6 +21,10 @@
             <artifactId>api</artifactId>
         </dependency>
         <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-transport</artifactId>
+        </dependency>
+        <dependency>
             <groupId>com.magmaguy</groupId>
             <artifactId>resourcepackmanager-proxy-common</artifactId>
             <version>${project.version}</version>

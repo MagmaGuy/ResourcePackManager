@@ -32,6 +32,13 @@ public final class ProxyStatusRenderer {
     private final boolean geyserDetected;
     private final boolean floodgateDetected;
     private final File geyserPluginDir;
+    private JavaPackDelivery.Snapshot javaDelivery;
+
+    /** Adds the Java delivery section to the report. */
+    public ProxyStatusRenderer withJavaDelivery(JavaPackDelivery.Snapshot snapshot) {
+        this.javaDelivery = snapshot;
+        return this;
+    }
 
     public ProxyStatusRenderer(String pluginVersion,
                                String networkKey,
@@ -174,6 +181,8 @@ public final class ProxyStatusRenderer {
         }
         line.accept("");
 
+        renderJavaDelivery(line);
+
         // ---------- Geyser deploy state ----------
         line.accept("&8&m----- &bGeyser deploy &8&m-----");
         if (geyserPluginDir == null) {
@@ -259,6 +268,65 @@ public final class ProxyStatusRenderer {
             }
         }
         line.accept("&8&m-------------------------");
+    }
+
+    /**
+     * Java pack delivery on the proxy's port: whether the listener answers web requests, what
+     * the outside check found, the copy held for each backend, and what downloads did.
+     * Addresses and counts only; nothing here is a secret.
+     */
+    private void renderJavaDelivery(Consumer<String> line) {
+        if (javaDelivery == null) return;
+        line.accept("&8&m----- &dJava pack delivery &8&m-----");
+        if (!javaDelivery.enabled()) {
+            line.accept("&7Off &8(java-pack-delivery: false). Backends use their own delivery routes.");
+            line.accept("");
+            return;
+        }
+        if (!javaDelivery.listenerHooked()) {
+            line.accept("&c⚠ Not serving on the proxy's port: &f"
+                    + (javaDelivery.hookFailure() == null ? "the listener is not attached yet" : javaDelivery.hookFailure()));
+            line.accept("&7  Backends use their own delivery routes until this works.");
+        } else {
+            line.accept("&7Serving on the proxy's port: &a" + javaDelivery.listenerPort());
+        }
+        if (javaDelivery.publicCheck() == null) {
+            line.accept("&7Outside check: &8(not run yet)");
+        } else {
+            String colour = switch (javaDelivery.publicCheck().outcome()) {
+                case VERIFIED, VERIFIED_LOCALLY -> "&a";
+                case UNKNOWN -> "&e";
+                default -> "&c";
+            };
+            line.accept("&7Outside check" + (javaDelivery.publicBase() == null ? "" : " of " + javaDelivery.publicBase())
+                    + ": " + colour + javaDelivery.publicCheck().outcome() + " &7(" + javaDelivery.publicCheck().detail() + ")");
+            if (javaDelivery.publicCheck().outcome() == com.magmaguy.resourcepackmanager.http.delivery.RouteVerifier.Outcome.BLOCKED) {
+                line.accept("&7  Players are still served on an address confirmed for them. If none is, their");
+                line.accept("&7  backend uses its own route. To fix it for everyone, whatever sits in front of");
+                line.accept("&7  the proxy port has to let web (HTTP) traffic through.");
+            }
+        }
+        if (javaDelivery.packs().isEmpty()) {
+            line.accept("&7Backend packs held: &8none yet");
+        }
+        for (JavaPackDelivery.BackendPack pack : javaDelivery.packs()) {
+            line.accept("&7  &f" + pack.backend() + "&7: " + (pack.sha1() == null
+                    ? "&eno copy"
+                    : "&asha1 " + pack.sha1().substring(0, 8) + " &8(" + humanBytes(pack.size()) + ")")
+                    + " &7- last fetch: " + pack.lastOutcome());
+        }
+        var transfers = javaDelivery.transfers();
+        line.accept("&7Downloads: &a" + transfers.completed() + " complete&7, "
+                + (transfers.aborted() > 0 ? "&e" : "&7") + transfers.aborted() + " broken off&7, "
+                + transfers.refused() + " refused (limits), " + transfers.notFound() + " not found, "
+                + transfers.active() + " running");
+        long confirmed = javaDelivery.addresses().stream().filter(entry ->
+                entry.trust() == com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes.Trust.TRUSTED).count();
+        long rejected = javaDelivery.addresses().stream().filter(entry ->
+                entry.trust() == com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes.Trust.UNTRUSTED).count();
+        line.accept("&7Player addresses: &a" + confirmed + " confirmed&7, " + rejected
+                + " not used &8(a request to them did not arrive here)&7; offers sent: " + javaDelivery.offersSent());
+        line.accept("");
     }
 
     // ---- helpers ----

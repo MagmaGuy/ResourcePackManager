@@ -1,0 +1,408 @@
+package com.magmaguy.resourcepackmanager.http.gameport;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandler;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelPipeline;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * First handler of an accepted game-port connection. Decides from the first
+ * bytes whether the peer speaks HTTP.
+ *
+ * <p>A Minecraft handshake starts with a length prefix followed by packet id
+ * {@code 0x00}, and a legacy ping with {@code 0xFE}; neither can spell
+ * {@code "GET "} or {@code "HEAD "}. Anything that is not one of those two
+ * words is handed on unchanged and this handler removes itself, so game
+ * traffic pays for one comparison of its first packet.</p>
+ *
+ * <p>An HTTP connection has every other handler removed and is answered
+ * entirely here. File reads run on the service's own threads; the network
+ * threads only write buffers that are already in memory.</p>
+ */
+final class GamePortSniffer extends ChannelInboundHandlerAdapter {
+
+    static final String NAME = "rspm-gameport";
+    private static final byte[] GET = "GET ".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] HEAD = "HEAD ".getBytes(StandardCharsets.US_ASCII);
+    private static final String HAPROXY_DECODER = "HAProxyMessageDecoder";
+
+    private final GamePortPackService service;
+    /** True once this instance was placed behind a PROXY-protocol decoder. */
+    private final boolean behindProxyProtocol;
+    private boolean positionChecked;
+    private boolean http;
+    private boolean answered;
+    private boolean admitted;
+    private ByteBuf pending;
+    private InetAddress remote;
+    private ScheduledFuture<?> deadline;
+    private ScheduledFuture<?> stallWatch;
+
+    // Download state. Written on the I/O thread before a write, read on the event loop after it.
+    private volatile FileChannel file;
+    private volatile long lastProgressNanos;
+    private GamePortPackService.PackEntry entry;
+    private long sent;
+    private long startedNanos;
+    private boolean minecraftClient;
+    private UUID playerId;
+    private boolean recorded;
+
+    GamePortSniffer(GamePortPackService service, boolean behindProxyProtocol) {
+        this.service = service;
+        this.behindProxyProtocol = behindProxyProtocol;
+        this.positionChecked = behindProxyProtocol;
+    }
+
+    @Override
+    public void channelRead(ChannelHandlerContext ctx, Object msg) {
+        if (http) {
+            if (msg instanceof ByteBuf buffer) readHttp(ctx, buffer);
+            else io.netty.util.ReferenceCountUtil.release(msg);
+            return;
+        }
+        if (!(msg instanceof ByteBuf buffer)) {
+            ctx.fireChannelRead(msg);
+            return;
+        }
+        if (!positionChecked) {
+            positionChecked = true;
+            String decoder = laterProxyProtocolDecoder(ctx);
+            if (decoder != null) {
+                // The PROXY header comes first on this listener. Step behind its decoder so the
+                // first bytes this handler compares are the client's own.
+                ChannelPipeline pipeline = ctx.pipeline();
+                pipeline.remove(this);
+                pipeline.addAfter(decoder, NAME, new GamePortSniffer(service, true));
+                ctx.fireChannelRead(buffer);
+                return;
+            }
+        }
+        pending = pending == null ? buffer : Unpooled.wrappedBuffer(pending, buffer);
+        int match = httpPrefix(pending);
+        if (match == 0) return; // Still a possible prefix of GET/HEAD; wait for more bytes.
+        if (match < 0 || service.isClosed()) {
+            ByteBuf passed = pending;
+            pending = null;
+            ctx.pipeline().remove(this);
+            ctx.fireChannelRead(passed);
+            return;
+        }
+        ByteBuf first = pending;
+        pending = null;
+        takeOver(ctx);
+        readHttp(ctx, first);
+    }
+
+    /** 1 when the bytes start an HTTP GET or HEAD, -1 when they cannot, 0 when more bytes are needed. */
+    static int httpPrefix(ByteBuf buffer) {
+        int get = prefix(buffer, GET);
+        if (get > 0) return 1;
+        int head = prefix(buffer, HEAD);
+        if (head > 0) return 1;
+        return get == 0 || head == 0 ? 0 : -1;
+    }
+
+    private static int prefix(ByteBuf buffer, byte[] word) {
+        int available = buffer.readableBytes();
+        int start = buffer.readerIndex();
+        for (int index = 0; index < Math.min(available, word.length); index++) {
+            if (buffer.getByte(start + index) != word[index]) return -1;
+        }
+        return available >= word.length ? 1 : 0;
+    }
+
+    private String laterProxyProtocolDecoder(ChannelHandlerContext ctx) {
+        boolean afterSelf = false;
+        for (Map.Entry<String, ChannelHandler> handler : ctx.pipeline()) {
+            if (handler.getValue() == this) {
+                afterSelf = true;
+            } else if (afterSelf && handler.getValue().getClass().getSimpleName().equals(HAPROXY_DECODER)) {
+                return handler.getKey();
+            }
+        }
+        return null;
+    }
+
+    private void takeOver(ChannelHandlerContext ctx) {
+        http = true;
+        ChannelPipeline pipeline = ctx.pipeline();
+        for (String name : new ArrayList<>(pipeline.names())) {
+            ChannelHandler handler = pipeline.get(name);
+            if (handler == null || handler == this) continue;
+            try {
+                pipeline.remove(handler);
+            } catch (RuntimeException alreadyGone) {
+                // Another handler removed it while reacting to an earlier removal.
+            }
+        }
+        SocketAddress address = ctx.channel().remoteAddress();
+        remote = address instanceof InetSocketAddress inet ? inet.getAddress() : null;
+        admitted = service.admit(remote, !behindProxyProtocol);
+        if (!admitted) {
+            respond(ctx, 503, "Service Unavailable", "Retry-After: 5\r\n");
+            return;
+        }
+        deadline = ctx.executor().schedule(() -> {
+            if (!answered) respond(ctx, 408, "Request Timeout", "");
+        }, GamePortPackService.REQUEST_DEADLINE_MILLIS, TimeUnit.MILLISECONDS);
+    }
+
+    private void readHttp(ChannelHandlerContext ctx, ByteBuf buffer) {
+        if (answered) {
+            buffer.release();
+            return;
+        }
+        pending = pending == null ? buffer : Unpooled.wrappedBuffer(pending, buffer);
+        int end = headerEnd(pending);
+        if (end < 0) {
+            if (pending.readableBytes() > GamePortPackService.MAX_REQUEST_BYTES) {
+                respond(ctx, 431, "Request Header Fields Too Large", "");
+            }
+            return;
+        }
+        if (end > GamePortPackService.MAX_REQUEST_BYTES) {
+            respond(ctx, 431, "Request Header Fields Too Large", "");
+            return;
+        }
+        String head = pending.toString(pending.readerIndex(), end, StandardCharsets.ISO_8859_1);
+        releasePending();
+        handle(ctx, head);
+    }
+
+    private static int headerEnd(ByteBuf buffer) {
+        int start = buffer.readerIndex();
+        int limit = buffer.writerIndex() - 3;
+        for (int index = start; index < limit; index++) {
+            if (buffer.getByte(index) == '\r' && buffer.getByte(index + 1) == '\n'
+                    && buffer.getByte(index + 2) == '\r' && buffer.getByte(index + 3) == '\n') {
+                return index - start;
+            }
+        }
+        return -1;
+    }
+
+    private void handle(ChannelHandlerContext ctx, String head) {
+        String[] lines = head.split("\r\n");
+        String[] request = lines[0].split(" ");
+        if (request.length != 3 || !request[2].startsWith("HTTP/1.")) {
+            respond(ctx, 400, "Bad Request", "");
+            return;
+        }
+        boolean headOnly = request[0].equals("HEAD");
+        String target = request[1];
+        int query = target.indexOf('?');
+        String path = query < 0 ? target : target.substring(0, query);
+
+        if (path.startsWith(GamePortPackService.VERIFY_PREFIX)) {
+            String nonce = path.substring(GamePortPackService.VERIFY_PREFIX.length());
+            if (isNonce(nonce) && service.observeNonce(nonce)) {
+                respond(ctx, 200, "OK", "Content-Type: text/plain\r\nCache-Control: no-store\r\n");
+            } else {
+                service.countNotFound();
+                respond(ctx, 404, "Not Found", "");
+            }
+            return;
+        }
+
+        String sha1 = packSha1(path);
+        GamePortPackService.PackEntry found = sha1 == null ? null : service.lookup(sha1);
+        if (found == null) {
+            service.countNotFound();
+            respond(ctx, 404, "Not Found", "");
+            return;
+        }
+        for (int index = 1; index < lines.length; index++) {
+            String line = lines[index];
+            int colon = line.indexOf(':');
+            if (colon <= 0) continue;
+            String name = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+            String value = line.substring(colon + 1).trim();
+            if (name.equals("user-agent")) minecraftClient = value.startsWith("Minecraft Java/");
+            else if (name.equals("x-minecraft-uuid")) playerId = parseUuid(value);
+        }
+        String headers = "Content-Type: application/zip\r\n"
+                + "Content-Length: " + found.size() + "\r\n"
+                + "ETag: \"sha1-" + found.sha1() + "\"\r\n"
+                + "Cache-Control: public, max-age=86400, immutable\r\n"
+                + "X-Content-Type-Options: nosniff\r\n";
+        if (headOnly) {
+            respondRaw(ctx, 200, "OK", headers);
+            return;
+        }
+        entry = found;
+        answered = true;
+        cancel(deadline);
+        startedNanos = System.nanoTime();
+        lastProgressNanos = startedNanos;
+        service.transferStarted(playerId);
+        ctx.write(Unpooled.copiedBuffer(statusLine(200, "OK") + headers + "Connection: close\r\n\r\n",
+                StandardCharsets.ISO_8859_1));
+        stallWatch = ctx.executor().scheduleAtFixedRate(() -> {
+            if (System.nanoTime() - lastProgressNanos > GamePortPackService.STALL_MILLIS * 1_000_000L) {
+                ctx.close();
+            }
+        }, 10, 10, TimeUnit.SECONDS);
+        pump(ctx);
+    }
+
+    /** Reads the next chunk off the network threads and writes it; the write's completion asks for the next. */
+    private void pump(ChannelHandlerContext ctx) {
+        try {
+            service.io().execute(() -> {
+                try {
+                    FileChannel channel = file;
+                    if (channel == null) {
+                        channel = FileChannel.open(entry.file().toPath(), StandardOpenOption.READ);
+                        file = channel;
+                        if (channel.size() != entry.size()) throw new IOException("pack replaced");
+                    }
+                    int length = (int) Math.min(GamePortPackService.CHUNK_BYTES, entry.size() - sent);
+                    if (length <= 0) {
+                        ctx.close();
+                        return;
+                    }
+                    ByteBuffer chunk = ByteBuffer.allocate(length);
+                    long position = sent;
+                    while (chunk.hasRemaining()) {
+                        int read = channel.read(chunk, position + chunk.position());
+                        if (read < 0) throw new IOException("pack ended early");
+                    }
+                    chunk.flip();
+                    ctx.writeAndFlush(Unpooled.wrappedBuffer(chunk)).addListener(result -> {
+                        if (!result.isSuccess()) {
+                            ctx.close();
+                            return;
+                        }
+                        sent += length;
+                        lastProgressNanos = System.nanoTime();
+                        service.transferProgress(playerId);
+                        if (sent < entry.size()) pump(ctx);
+                        else ctx.close();
+                    });
+                } catch (IOException | RuntimeException failure) {
+                    ctx.close();
+                }
+            });
+        } catch (RejectedExecutionException overloaded) {
+            ctx.close();
+        }
+    }
+
+    private static String packSha1(String path) {
+        if (!path.startsWith(GamePortPackService.PACK_PREFIX) || !path.endsWith(".zip")) return null;
+        String name = path.substring(GamePortPackService.PACK_PREFIX.length(), path.length() - 4);
+        // Hex is hex in either case; a hash written in capitals names the same pack.
+        return name.length() == 40 ? GamePortPackService.normalizeSha1(name) : null;
+    }
+
+    static boolean isNonce(String nonce) {
+        if (nonce.length() < 16 || nonce.length() > 64) return false;
+        for (int index = 0; index < nonce.length(); index++) {
+            char c = nonce.charAt(index);
+            if ((c < '0' || c > '9') && (c < 'a' || c > 'z')) return false;
+        }
+        return true;
+    }
+
+    private static UUID parseUuid(String value) {
+        try {
+            String raw = value.replace("-", "");
+            if (raw.length() != 32) return null;
+            return new UUID(Long.parseUnsignedLong(raw.substring(0, 16), 16),
+                    Long.parseUnsignedLong(raw.substring(16), 16));
+        } catch (RuntimeException invalid) {
+            return null;
+        }
+    }
+
+    private static String statusLine(int status, String reason) {
+        return "HTTP/1.1 " + status + " " + reason + "\r\n";
+    }
+
+    private void respond(ChannelHandlerContext ctx, int status, String reason, String headers) {
+        respondRaw(ctx, status, reason, headers + "Content-Length: 0\r\n");
+    }
+
+    private void respondRaw(ChannelHandlerContext ctx, int status, String reason, String headers) {
+        if (answered) return;
+        answered = true;
+        cancel(deadline);
+        releasePending();
+        ctx.writeAndFlush(Unpooled.copiedBuffer(statusLine(status, reason) + headers + "Connection: close\r\n\r\n",
+                StandardCharsets.ISO_8859_1)).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) {
+        cleanUp();
+        if (!http) ctx.fireChannelInactive();
+    }
+
+    @Override
+    public void handlerRemoved(ChannelHandlerContext ctx) {
+        if (!http) releasePending();
+        else if (!ctx.channel().isActive()) cleanUp();
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+        if (http) ctx.close();
+        else ctx.fireExceptionCaught(cause);
+    }
+
+    private void cleanUp() {
+        cancel(deadline);
+        cancel(stallWatch);
+        releasePending();
+        FileChannel channel = file;
+        file = null;
+        if (channel != null) {
+            try {
+                channel.close();
+            } catch (IOException ignored) {
+                // Nothing to recover: the download is over either way.
+            }
+        }
+        if (entry != null && !recorded) {
+            recorded = true;
+            service.transferFinished(new GamePortPackService.Transfer(entry.sha1(), sent, entry.size(),
+                    sent == entry.size(), (System.nanoTime() - startedNanos) / 1_000_000L,
+                    minecraftClient, playerId, System.currentTimeMillis()));
+        }
+        if (admitted) {
+            admitted = false;
+            service.release(remote, !behindProxyProtocol);
+        }
+    }
+
+    private void releasePending() {
+        if (pending != null) {
+            pending.release();
+            pending = null;
+        }
+    }
+
+    private static void cancel(ScheduledFuture<?> task) {
+        if (task != null) task.cancel(false);
+    }
+}

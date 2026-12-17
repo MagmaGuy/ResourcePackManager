@@ -1,0 +1,263 @@
+package com.magmaguy.resourcepackmanager.proxy;
+
+import com.magmaguy.resourcepackmanager.http.PackHttpServer;
+import com.magmaguy.resourcepackmanager.http.delivery.HostPort;
+import com.magmaguy.resourcepackmanager.http.delivery.ProxyRouteMessage;
+import com.magmaguy.resourcepackmanager.http.gameport.GamePortPackService;
+import com.magmaguy.resourcepackmanager.http.gameport.ServerChannelInjector;
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.nio.NioServerSocketChannel;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.File;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Random;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * A proxy listener on loopback with two private backends behind it, each a real
+ * {@link PackHttpServer} serving its own pack on {@code /rspm.zip}. No Geyser, no Bedrock
+ * artifacts: the Java path must stand on its own.
+ */
+class JavaPackDeliveryTest {
+
+    private static final String KEY = "test-network-key";
+
+    @TempDir
+    Path tempDir;
+
+    private final List<BackendListProvider.Backend> backends = new ArrayList<>();
+    private final List<PackHttpServer> servers = new ArrayList<>();
+    private final List<String> changed = new CopyOnWriteArrayList<>();
+    private EventLoopGroup group;
+    private Channel listener;
+    private JavaPackDelivery delivery;
+    private int proxyPort;
+
+    private static final ProxyLogger QUIET = new ProxyLogger() {
+        @Override
+        public void info(String message) {
+        }
+
+        @Override
+        public void warn(String message) {
+        }
+
+        @Override
+        public void warn(String message, Throwable t) {
+        }
+    };
+
+    @BeforeEach
+    void start() throws Exception {
+        System.setProperty(com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.DISABLE_REMOTE_RELAY_PROPERTY, "true");
+        group = new NioEventLoopGroup(2);
+        listener = new ServerBootstrap().group(group).channel(NioServerSocketChannel.class)
+                .childHandler(new ChannelInitializer<Channel>() {
+                    @Override
+                    protected void initChannel(Channel channel) {
+                        channel.pipeline().addLast(new ChannelInboundHandlerAdapter());
+                    }
+                }).bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
+        proxyPort = ((InetSocketAddress) listener.localAddress()).getPort();
+        delivery = newDelivery(true);
+        delivery.setOnBackendPackChanged(changed::add);
+        assertTrue(ServerChannelInjector.inject(listener, delivery.service()));
+        delivery.listenerHooked(true, null);
+    }
+
+    private JavaPackDelivery newDelivery(boolean enabled) {
+        // Offset 0: each fixture's HTTP server stands in for "Minecraft port + offset".
+        return new JavaPackDelivery(QUIET, (task, delay, interval) -> () -> { }, () -> List.copyOf(backends),
+                () -> 0, List::of, tempDir.resolve("work").toFile(), KEY, () -> proxyPort, enabled);
+    }
+
+    @AfterEach
+    void stop() throws Exception {
+        delivery.stop();
+        for (PackHttpServer server : servers) server.close();
+        listener.close().sync();
+        group.shutdownGracefully(0, 1, java.util.concurrent.TimeUnit.SECONDS).sync();
+    }
+
+    private File writePack(String name, long seed, int size) throws Exception {
+        byte[] bytes = new byte[size];
+        new Random(seed).nextBytes(bytes);
+        Path file = tempDir.resolve(name);
+        Files.write(file, bytes);
+        return file.toFile();
+    }
+
+    private static String sha1(File file) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(Files.readAllBytes(file.toPath())));
+    }
+
+    private void addBackend(String name, File pack) throws Exception {
+        PackHttpServer server = PackHttpServer.start(pack, 0, "/rspm.zip");
+        servers.add(server);
+        backends.add(new BackendListProvider.Backend(name, "127.0.0.1", server.port()));
+    }
+
+    private ProxyRouteMessage offer(UUID player, HostPort claimed, String backend) {
+        return ProxyRouteMessage.decode(delivery.offerFor(player, claimed, backend), KEY, player,
+                System.currentTimeMillis());
+    }
+
+    private HttpResponse<byte[]> download(String url) throws Exception {
+        return HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(url)).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    @Test
+    void servesEachBackendsOwnPackOnTheProxyPortAcrossSwitches() throws Exception {
+        File packA = writePack("a.zip", 1, 700_000);
+        File packB = writePack("b.zip", 2, 400_000);
+        addBackend("lobby", packA);
+        addBackend("survival", packB);
+        delivery.poll();
+        assertEquals(List.of("lobby", "survival"), changed);
+
+        UUID player = UUID.randomUUID();
+        HostPort claimed = HostPort.parse("127.0.0.1", proxyPort);
+        delivery.playerConnecting(claimed);
+        waitFor(() -> !offer(player, claimed, "lobby").baseUrls().isEmpty());
+
+        // A -> B -> A: every stop gets that backend's hash and bytes, from the proxy's port only.
+        for (String[] hop : new String[][]{{"lobby", "a.zip"}, {"survival", "b.zip"}, {"lobby", "a.zip"}}) {
+            File expected = tempDir.resolve(hop[1]).toFile();
+            ProxyRouteMessage message = offer(player, claimed, hop[0]);
+            assertEquals(sha1(expected), message.sha1());
+            assertEquals(List.of("http://127.0.0.1:" + proxyPort), message.baseUrls());
+            HttpResponse<byte[]> response = download(message.baseUrls().get(0) + GamePortPackService.packPath(message.sha1()));
+            assertEquals(200, response.statusCode());
+            assertArrayEquals(Files.readAllBytes(expected.toPath()), response.body());
+        }
+        assertEquals(3, delivery.snapshot().transfers().completed());
+    }
+
+    @Test
+    void aRebuiltPackReplacesTheOldCopyAndTheOldHashStopsBeingServed() throws Exception {
+        File pack = writePack("a.zip", 1, 300_000);
+        addBackend("lobby", pack);
+        delivery.poll();
+        String first = delivery.snapshot().packs().get(0).sha1();
+        assertEquals(sha1(pack), first);
+
+        delivery.poll();
+        assertEquals(List.of("lobby"), changed, "an unchanged pack is not copied or announced again");
+        assertEquals("unchanged", delivery.snapshot().packs().get(0).lastOutcome());
+
+        byte[] rebuilt = new byte[350_000];
+        new Random(99).nextBytes(rebuilt);
+        Files.write(pack.toPath(), rebuilt);
+        delivery.poll();
+        String second = delivery.snapshot().packs().get(0).sha1();
+        assertNotEquals(first, second);
+        assertEquals(List.of("lobby", "lobby"), changed);
+        String base = "http://127.0.0.1:" + proxyPort;
+        assertEquals(404, download(base + GamePortPackService.packPath(first)).statusCode(), "no stale pack");
+        assertArrayEquals(rebuilt, download(base + GamePortPackService.packPath(second)).body());
+    }
+
+    @Test
+    void aBackendThatGoesAwayKeepsItsLastCopyAndABackendWithoutAPackOffersNone() throws Exception {
+        File pack = writePack("a.zip", 1, 100_000);
+        addBackend("lobby", pack);
+        backends.add(new BackendListProvider.Backend("closed", "127.0.0.1", 1));
+        delivery.poll();
+        servers.get(0).close();
+        delivery.poll();
+        JavaPackDelivery.Snapshot snapshot = delivery.snapshot();
+        JavaPackDelivery.BackendPack lobby = snapshot.packs().stream().filter(p -> p.backend().equals("lobby")).findFirst().orElseThrow();
+        assertEquals(sha1(pack), lobby.sha1(), "the backend decides whether this copy is still current");
+        JavaPackDelivery.BackendPack closed = snapshot.packs().stream().filter(p -> p.backend().equals("closed")).findFirst().orElseThrow();
+        assertNull(closed.sha1());
+        assertTrue(closed.lastOutcome().contains("could not reach"));
+
+        UUID player = UUID.randomUUID();
+        ProxyRouteMessage none = offer(player, null, "closed");
+        assertNotNull(none, "the backend is still told that the proxy has nothing for it");
+        assertNull(none.sha1());
+        assertTrue(none.baseUrls().isEmpty());
+        assertFalse(none.pending());
+    }
+
+    @Test
+    void anAddressThatDoesNotLeadToThisProxyIsNeverOffered() throws Exception {
+        addBackend("lobby", writePack("a.zip", 1, 50_000));
+        delivery.poll();
+        UUID player = UUID.randomUUID();
+        // A client lying about where it connected: nothing of ours listens there.
+        HostPort forged = HostPort.parse("127.0.0.1", servers.get(0).port());
+        delivery.playerConnecting(forged);
+        waitFor(() -> !offer(player, forged, "lobby").pending());
+        assertTrue(offer(player, forged, "lobby").baseUrls().isEmpty());
+    }
+
+    @Test
+    void offersAreBoundToThePlayerAndTheNetworkKey() throws Exception {
+        addBackend("lobby", writePack("a.zip", 1, 50_000));
+        delivery.poll();
+        UUID player = UUID.randomUUID();
+        String payload = delivery.offerFor(player, null, "lobby");
+        assertNotNull(ProxyRouteMessage.decode(payload, KEY, player, System.currentTimeMillis()));
+        assertNull(ProxyRouteMessage.decode(payload, KEY, UUID.randomUUID(), System.currentTimeMillis()));
+        assertNull(ProxyRouteMessage.decode(payload, "other-network", player, System.currentTimeMillis()));
+    }
+
+    @Test
+    void disabledDeliveryOffersNothingAndFetchesNothing() throws Exception {
+        JavaPackDelivery off = newDelivery(false);
+        try {
+            addBackend("lobby", writePack("a.zip", 1, 50_000));
+            assertFalse(off.enabled());
+            assertNull(off.offerFor(UUID.randomUUID(), null, "lobby"));
+        } finally {
+            off.stop();
+        }
+    }
+
+    @Test
+    void etagParsingAcceptsOnlyOurOwnForm() {
+        String sha = "0123456789abcdef0123456789abcdef01234567";
+        assertEquals(sha, JavaPackDelivery.sha1FromEtag("\"sha1-" + sha + "\""));
+        assertEquals(sha, JavaPackDelivery.sha1FromEtag("W/\"sha1-" + sha.toUpperCase() + "\""));
+        assertNull(JavaPackDelivery.sha1FromEtag("\"abc\""));
+        assertNull(JavaPackDelivery.sha1FromEtag(null));
+    }
+
+    private static void waitFor(java.util.function.BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 8000;
+        while (!condition.getAsBoolean()) {
+            assertTrue(System.currentTimeMillis() < deadline, "condition not reached in time");
+            Thread.sleep(25);
+        }
+    }
+}
