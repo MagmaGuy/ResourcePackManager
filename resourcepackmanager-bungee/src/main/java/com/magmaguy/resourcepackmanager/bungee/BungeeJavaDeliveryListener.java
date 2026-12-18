@@ -58,6 +58,10 @@ public final class BungeeJavaDeliveryListener implements Listener {
     private int attachAttempts;
     /** Whether this round of attaching already told delivery that the port is served. */
     private boolean hookedReported;
+    /** Why the last read of the proxy's listeners failed, if it did; named if attempts run out. */
+    private RuntimeException lastReadFailure;
+    /** Set when the plugin unregisters, so an attempt already running schedules nothing more. */
+    private boolean stopped;
     private volatile boolean throttleUnavailable;
 
     BungeeJavaDeliveryListener(Plugin plugin, JavaPackDelivery delivery) {
@@ -86,9 +90,11 @@ public final class BungeeJavaDeliveryListener implements Listener {
     }
 
     private synchronized void scheduleAttach() {
+        if (stopped) return;
         if (attachTask != null) attachTask.cancel();
         attachAttempts = 0;
         hookedReported = false;
+        lastReadFailure = null;
         attachTask = plugin.getProxy().getScheduler().schedule(plugin, this::attach, 0, FAST_ATTACH_MILLIS,
                 TimeUnit.MILLISECONDS);
     }
@@ -130,7 +136,9 @@ public final class BungeeJavaDeliveryListener implements Listener {
         }
     }
 
-    void unregister() {
+    // Synchronized with attach, so an attempt running now cannot schedule another after this.
+    synchronized void unregister() {
+        stopped = true;
         if (attachTask != null) attachTask.cancel();
         synchronized (attached) {
             for (Channel listener : attached) ServerChannelInjector.eject(listener);
@@ -140,10 +148,16 @@ public final class BungeeJavaDeliveryListener implements Listener {
 
     // Synchronized with scheduleAttach, so an attempt never cancels the task a reload just started.
     private synchronized void attach() {
+        if (stopped) {
+            attachTask.cancel();
+            return;
+        }
         GamePortPackService service = delivery.service();
         String failure = null;
         try {
-            for (Channel listener : listenerChannels()) {
+            List<Channel> listeners = listenerChannels();
+            lastReadFailure = null;
+            for (Channel listener : listeners) {
                 if (ServerChannelInjector.inject(listener, service)) {
                     synchronized (attached) {
                         attached.add(listener);
@@ -152,7 +166,8 @@ public final class BungeeJavaDeliveryListener implements Listener {
                 }
             }
         } catch (ListenersChanging binding) {
-            // The next attempt reads the set again.
+            // The next attempt reads the set again; if every one fails, the cause is named at the end.
+            lastReadFailure = binding.getCause() instanceof RuntimeException cause ? cause : binding;
         } catch (ReflectiveOperationException | RuntimeException unreadable) {
             failure = "could not attach to the proxy's listeners (" + unreadable.getClass().getSimpleName() + ")";
         }
@@ -166,6 +181,9 @@ public final class BungeeJavaDeliveryListener implements Listener {
         if (served >= configuredListeners()) {
             attachTask.cancel();
         } else if (failure != null || ++attachAttempts >= FAST_ATTACH_ATTEMPTS + SLOW_ATTACH_ATTEMPTS) {
+            if (failure == null && lastReadFailure != null) {
+                failure = "could not read the proxy's listeners (" + lastReadFailure.getClass().getSimpleName() + ")";
+            }
             if (served == 0) {
                 delivery.listenerHooked(false, failure != null ? failure : "the proxy opened no listener to attach to");
             } else if (failure != null) {

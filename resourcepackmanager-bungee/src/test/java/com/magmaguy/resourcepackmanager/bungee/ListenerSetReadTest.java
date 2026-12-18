@@ -62,6 +62,11 @@ class ListenerSetReadTest {
                 () -> BungeeJavaDeliveryListener.serverChannelsIn(changing));
     }
 
+    /**
+     * Not every run lands a read inside a change; the test asserts only that none fails any other way,
+     * so it cannot be flaky. With the wrapping removed it reproduced the failure within a fraction of
+     * a second.
+     */
     @Test
     void aSetChangedFromAnotherThreadNeverFailsTheReadAnyOtherWay() throws Exception {
         Set<Object> listeners = new HashSet<>();
