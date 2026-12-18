@@ -491,6 +491,9 @@ class CompactBedrockPackEquivalenceTest {
         Path bundle = fmm.resolve("rspm_bedrock_pack");
         png(bundle.resolve("textures/entity/ghoul/skin.png"), SKIN, true);
         png(bundle.resolve("textures/entity/ghoul/skin_copy.png"), SKIN, false);
+        // A third encoding, named only in JSON: it can join skin.png only if it is recompressed
+        // before the duplicate pass runs.
+        pngWithText(bundle.resolve("textures/entity/ghoul/skin_again.png"), SKIN);
         write(bundle.resolve("materials/notes.material"), "textures/entity/ghoul/skin_copy is referenced here\n");
         write(bundle.resolve("entity/ghoul.entity.json"), """
                 {
@@ -499,7 +502,8 @@ class CompactBedrockPackEquivalenceTest {
                     "description": {
                       "identifier": "fmm:ghoul",
                       "materials": { "default": "entity_alphatest" },
-                      "textures": { "default": "textures/entity/ghoul/skin", "copy": "textures/entity/ghoul/skin_copy" },
+                      "textures": { "default": "textures/entity/ghoul/skin", "copy": "textures/entity/ghoul/skin_copy",
+                        "again": "textures/entity/ghoul/skin_again" },
                       "geometry": { "default": "geometry.fmm.ghoul" },
                       "animations": { "idle": "animation.fmm.ghoul.idle", "same_as_item": "animation.fmm.ghoul.head" },
                       "render_controllers": [ "controller.render.fmm.ghoul" ]
@@ -605,6 +609,18 @@ class CompactBedrockPackEquivalenceTest {
         Files.write(file, out.toByteArray());
     }
 
+    /** As {@link #png} through ImageIO, with a tEXt chunk after IHDR: other bytes, the same pixels. */
+    private static void pngWithText(Path file, int colour) throws IOException {
+        png(file, colour, false);
+        byte[] plain = Files.readAllBytes(file);
+        int afterHeader = 8 + 4 + 4 + 13 + 4;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(plain, 0, afterHeader);
+        chunk(out, "tEXt", "Comment\0written by an image editor".getBytes(StandardCharsets.ISO_8859_1));
+        out.write(plain, afterHeader, plain.length - afterHeader);
+        Files.write(file, out.toByteArray());
+    }
+
     private static void chunk(ByteArrayOutputStream out, String type, byte[] data) {
         out.writeBytes(new byte[]{(byte) (data.length >>> 24), (byte) (data.length >>> 16),
                 (byte) (data.length >>> 8), (byte) data.length});
@@ -625,5 +641,23 @@ class CompactBedrockPackEquivalenceTest {
         assertNotEquals(Arrays.toString(Files.readAllBytes(bundle.resolve("skin.png"))),
                 Arrays.toString(Files.readAllBytes(bundle.resolve("skin_copy.png"))));
         assertEquals(Pixels.of(bundle.resolve("skin.png")), Pixels.of(bundle.resolve("skin_copy.png")));
+        assertNotEquals(Arrays.toString(Files.readAllBytes(bundle.resolve("skin_copy.png"))),
+                Arrays.toString(Files.readAllBytes(bundle.resolve("skin_again.png"))));
+        assertEquals(Pixels.of(bundle.resolve("skin.png")), Pixels.of(bundle.resolve("skin_again.png")));
+    }
+
+    @Test
+    void texturesWithEqualPixelsAreRecompressedBeforeTheDuplicatePassSoTheyShareOneFile() throws Exception {
+        Path java = fixture();
+        Converted off = convert(java, false, "off");
+        Converted on = convert(java, true, "on");
+        assertTrue(off.files().contains("textures/entity/ghoul/skin_again.png"), "different bytes without the setting");
+        assertFalse(on.files().contains("textures/entity/ghoul/skin_again.png"), "one file once recompressed");
+        JsonObject textures = JsonParser.parseString(Files.readString(on.root().resolve("entity/ghoul.entity.json")))
+                .getAsJsonObject().getAsJsonObject("minecraft:client_entity").getAsJsonObject("description")
+                .getAsJsonObject("textures");
+        assertEquals("textures/entity/ghoul/skin", textures.get("again").getAsString());
+        // Named in a file that is not JSON, so it stays even though its pixels are the same.
+        assertTrue(on.files().contains("textures/entity/ghoul/skin_copy.png"));
     }
 }
