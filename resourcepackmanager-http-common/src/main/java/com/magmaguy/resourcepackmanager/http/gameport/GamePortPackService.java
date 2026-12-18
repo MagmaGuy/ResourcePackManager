@@ -234,9 +234,10 @@ public final class GamePortPackService implements AutoCloseable {
         }
     }
 
+    /** Whether the hash is published and its file is still the one published, so it can be served. */
     public boolean isPublished(String sha1) {
         String key = normalizeSha1(sha1);
-        return key != null && packs.containsKey(key);
+        return key != null && lookup(key) != null;
     }
 
     public void setTransferListener(Consumer<Transfer> listener) {

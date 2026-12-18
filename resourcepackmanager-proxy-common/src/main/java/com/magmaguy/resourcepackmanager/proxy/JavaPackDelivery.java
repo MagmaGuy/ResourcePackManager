@@ -120,8 +120,15 @@ public final class JavaPackDelivery {
     private volatile MagmaguyRspClient hoster;
     private volatile long offersSent;
     private volatile InputStream inFlight;
-    private volatile long inFlightSinceMillis;
+    private final java.util.concurrent.ScheduledExecutorService watchdog =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "RSPM-java-delivery-watchdog");
+                thread.setDaemon(true);
+                return thread;
+            });
     private ProxySchedulerAdapter.Cancellable pollTask;
+    /** Longest one pack copy may take before its download is closed. */
+    volatile long maxFetchMillis = MAX_FETCH_MILLIS;
 
     /**
      * @param sync         supplies the backend HTTP ports learned from announcements
@@ -224,6 +231,9 @@ public final class JavaPackDelivery {
     public void stop() {
         if (pollTask != null) pollTask.cancel();
         pollTask = null;
+        // A copy still downloading would otherwise keep its thread blocked after shutdown.
+        closeQuietly(inFlight);
+        watchdog.shutdownNow();
         service.close();
         io.shutdownNow();
         MagmaguyRspClient client = hoster;
@@ -297,18 +307,7 @@ public final class JavaPackDelivery {
 
     /** One fetch pass over every backend. Scheduled by {@link #start}; callable directly in tests. */
     void poll() {
-        if (!polling.compareAndSet(false, true)) {
-            // A backend that stopped sending mid-download must not stall every later poll.
-            InputStream stuck = inFlight;
-            if (stuck != null && System.currentTimeMillis() - inFlightSinceMillis > MAX_FETCH_MILLIS) {
-                try {
-                    stuck.close();
-                } catch (IOException ignored) {
-                    // The read fails either way.
-                }
-            }
-            return;
-        }
+        if (!polling.compareAndSet(false, true)) return;
         try {
             List<BackendListProvider.Backend> listed;
             try {
@@ -340,6 +339,7 @@ public final class JavaPackDelivery {
         String host = endpoint.host();
         if (host != null && host.indexOf(':') >= 0 && !host.startsWith("[")) host = "[" + host + "]";
         Path temp = null;
+        java.util.concurrent.ScheduledFuture<?> guard = null;
         try {
             HttpRequest.Builder request = HttpRequest.newBuilder(
                             URI.create("http://" + host + ":" + endpoint.port() + PACK_ROUTE))
@@ -351,8 +351,10 @@ public final class JavaPackDelivery {
             HttpResponse<InputStream> response = http.send(request.build(), HttpResponse.BodyHandlers.ofInputStream());
             int status = response.statusCode();
             try (InputStream body = response.body()) {
-                inFlightSinceMillis = System.currentTimeMillis();
                 inFlight = body;
+                // The request timeout only covers the headers. A backend that stops sending mid-pack must not
+                // hold this thread, and every later poll behind it, so its body is closed from outside.
+                guard = watchdog.schedule(() -> closeQuietly(body), maxFetchMillis, TimeUnit.MILLISECONDS);
                 if (status == 304) {
                     outcome(state, "unchanged", true);
                     return;
@@ -414,6 +416,7 @@ public final class JavaPackDelivery {
                     + " (" + (failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage())
                     + ")", false);
         } finally {
+            if (guard != null) guard.cancel(false);
             inFlight = null;
             if (temp != null) deleteQuietly(temp.toFile());
         }
@@ -440,6 +443,7 @@ public final class JavaPackDelivery {
             File file = state.file;
             if (sha1 == null || file == null || !file.isFile()) continue;
             current.add(sha1);
+            // Two backends may hold the same hash; the file published for it may be one the other has since deleted.
             if (!service.isPublished(sha1)) service.publish(sha1, file);
         }
         service.retainOnly(current);
@@ -474,6 +478,15 @@ public final class JavaPackDelivery {
         if (value.startsWith("W/")) value = value.substring(2);
         value = value.replace("\"", "");
         return value.startsWith("sha1-") ? GamePortPackService.normalizeSha1(value.substring(5)) : null;
+    }
+
+    private static void closeQuietly(InputStream stream) {
+        if (stream == null) return;
+        try {
+            stream.close();
+        } catch (IOException | RuntimeException ignored) {
+            // The blocked read fails either way.
+        }
     }
 
     private static void deleteQuietly(File file) {

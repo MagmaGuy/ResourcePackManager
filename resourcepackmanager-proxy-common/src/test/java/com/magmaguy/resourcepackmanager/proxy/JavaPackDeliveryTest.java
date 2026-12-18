@@ -246,6 +246,75 @@ class JavaPackDeliveryTest {
     }
 
     @Test
+    void aHashTwoBackendsShareIsStillServedAfterTheFirstMovesOn() throws Exception {
+        File lobbyPack = writePack("a.zip", 1, 200_000);
+        File survivalPack = writePack("b.zip", 1, 200_000); // the same bytes
+        addBackend("lobby", lobbyPack);
+        addBackend("survival", survivalPack);
+        delivery.poll();
+        String shared = sha1(survivalPack);
+        // lobby changes twice; its copy of the shared pack is deleted on the second change.
+        for (int seed : new int[]{7, 8}) {
+            byte[] rebuilt = new byte[210_000];
+            new Random(seed).nextBytes(rebuilt);
+            Files.write(lobbyPack.toPath(), rebuilt);
+            delivery.poll();
+        }
+        assertEquals(shared, delivery.snapshot().packs().stream()
+                .filter(p -> p.backend().equals("survival")).findFirst().orElseThrow().sha1());
+
+        HttpResponse<byte[]> response = download("http://127.0.0.1:" + proxyPort + GamePortPackService.packPath(shared));
+        assertEquals(200, response.statusCode(), "survival still holds that pack");
+        assertArrayEquals(Files.readAllBytes(survivalPack.toPath()), response.body());
+    }
+
+    /** A backend that sends the headers of a large pack, a few bytes, then nothing. */
+    private java.net.ServerSocket stalledBackend(String name) throws Exception {
+        java.net.ServerSocket server = new java.net.ServerSocket(0, 4, java.net.InetAddress.getLoopbackAddress());
+        Thread thread = new Thread(() -> {
+            try (java.net.Socket socket = server.accept()) {
+                byte[] head = new byte[4096];
+                socket.getInputStream().read(head);
+                socket.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n"
+                        + "Content-Type: application/zip\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                socket.getOutputStream().write(new byte[1024]);
+                socket.getOutputStream().flush();
+                while (!server.isClosed()) Thread.sleep(50);
+            } catch (Exception ignored) {
+                // closed by the test
+            }
+        }, "stalled-backend");
+        thread.setDaemon(true);
+        thread.start();
+        backends.add(new BackendListProvider.Backend(name, "127.0.0.1", server.getLocalPort()));
+        return server;
+    }
+
+    @Test
+    void aBackendThatStopsSendingMidPackCannotHoldPollingUp() throws Exception {
+        delivery.maxFetchMillis = 500;
+        try (java.net.ServerSocket ignored = stalledBackend("stalled")) {
+            org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(8),
+                    () -> delivery.poll(), "one serialised poll must end on its own");
+            assertNull(delivery.snapshot().packs().get(0).sha1());
+        }
+    }
+
+    @Test
+    void stoppingClosesADownloadThatIsStillRunning() throws Exception {
+        try (java.net.ServerSocket ignored = stalledBackend("stalled")) {
+            Thread poller = new Thread(delivery::poll, "poller");
+            poller.setDaemon(true);
+            poller.start();
+            Thread.sleep(1000);
+            assertTrue(poller.isAlive(), "the fixture must hold the download open");
+            delivery.stop();
+            poller.join(5000);
+            assertFalse(poller.isAlive(), "stop() must end the blocked read");
+        }
+    }
+
+    @Test
     void etagParsingAcceptsOnlyOurOwnForm() {
         String sha = "0123456789abcdef0123456789abcdef01234567";
         assertEquals(sha, JavaPackDelivery.sha1FromEtag("\"sha1-" + sha + "\""));
