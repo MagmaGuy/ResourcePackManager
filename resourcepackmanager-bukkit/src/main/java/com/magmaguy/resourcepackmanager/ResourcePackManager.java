@@ -145,6 +145,11 @@ public class ResourcePackManager extends JavaPlugin {
      * every listener of this plugin in {@link #onDisable}, so each enable registers them once.
      */
     private void registerDeliveryListeners() {
+        // Behind a proxy, the network key and the proxy's offer to serve a player's pack arrive as plugin
+        // messages when the player connects. A proxy that already holds the pack sends that offer once, so a
+        // player who joined before this channel was listened to never got one. Registered whatever the hosting
+        // settings are, as it always was: the key also links the Bedrock side. A no-op on standalone servers.
+        com.magmaguy.resourcepackmanager.network.NetworkKeyProvisioning.register();
         if (!DefaultConfig.isAutoHost() && !DefaultConfig.isSelfHostForce()) return;
         Bukkit.getPluginManager().registerEvents(new PlayerManager(), this);
         // Paper tells a plugin which address a player connected to; Spigot only does at login.
@@ -229,9 +234,7 @@ public class ResourcePackManager extends JavaPlugin {
         initializationContext.step("Geyser Bridge");
         GeyserBridgeInstaller.register();
 
-        // Behind a proxy this listens for the network key the proxy pushes when a
-        // player first connects. It is a no-op on standalone servers.
-        com.magmaguy.resourcepackmanager.network.NetworkKeyProvisioning.register();
+        // The proxy's plugin channel is registered in onEnable, with the pack delivery listeners.
 
         initializationContext.step("Geyser Pack Provider");
         GeyserPackProvider.register();

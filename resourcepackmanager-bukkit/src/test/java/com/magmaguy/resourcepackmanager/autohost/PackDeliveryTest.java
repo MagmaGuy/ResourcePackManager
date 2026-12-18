@@ -313,6 +313,27 @@ class PackDeliveryTest {
         assertEquals(2, server.sentTo(p).size(), "a loaded pack is not sent again");
     }
 
+    /**
+     * The watchdog publishes the unchanged pack again and the server's own address is withdrawn while it is
+     * verified. A retry that falls due in that moment has nowhere to go; it goes out when the address is back.
+     */
+    @Test
+    void aRetryDueWhileTheOnlyRouteIsBeingVerifiedAgainGoesOutAfterwards() {
+        server.selfSha = A;
+        join(p);
+        delivery.status(p, "ACCEPTED");
+        delivery.status(p, "FAILED_DOWNLOAD");
+
+        server.selfSha = null; // verification under way
+        server.advance(PackDelivery.RESEND_DELAY_TICKS);
+        assertEquals(List.of("self"), server.sentTo(p));
+
+        server.selfSha = A; // verified: the same route again
+        delivery.routesChangedForAll();
+        server.advance(PackDelivery.RESEND_DELAY_TICKS);
+        assertEquals(List.of("self", "self"), server.sentTo(p));
+    }
+
     /** The other half: a report nobody heard leaves the delivery offered, and no later publication retries it. */
     @Test
     void aFailureNobodyHeardIsNotRetriedByTheRepeatedPublication() {

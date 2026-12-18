@@ -43,6 +43,24 @@ final class DeliveryListenerOrderTest {
         assertEquals(2, count(source, "registerDeliveryListeners()"), "its declaration and its one call");
     }
 
+    /**
+     * Behind a proxy the offer to serve a player's pack arrives as a plugin message when the player connects. A
+     * proxy that already holds the pack sends it once, so a channel registered after the wait for other plugins
+     * missed it for good.
+     */
+    @Test
+    void theProxyChannelIsListenedToFromTheSameMoment() throws Exception {
+        String source = Files.readString(SOURCE, StandardCharsets.UTF_8);
+        int declaration = source.indexOf("private void registerDeliveryListeners()");
+        String body = source.substring(declaration, source.indexOf("public void onLoad()"));
+
+        int channel = body.indexOf("NetworkKeyProvisioning.register();");
+        assertTrue(channel >= 0, "registered with the delivery listeners");
+        assertTrue(channel < body.indexOf("DefaultConfig.isAutoHost()"),
+                "whatever the hosting settings are: the key also links the Bedrock side");
+        assertEquals(1, count(source, "NetworkKeyProvisioning.register()"), "and nowhere else");
+    }
+
     private static int count(String text, String part) {
         int count = 0;
         for (int at = text.indexOf(part); at >= 0; at = text.indexOf(part, at + 1)) count++;

@@ -122,6 +122,12 @@ public final class ClientDeliveries {
         Route pendingRoute;
         boolean pendingRetry;
         String pendingReason;
+        /**
+         * The route a retry is owed on, when that route was not there at the moment the retry was due. The
+         * server's own address is withdrawn while an unchanged pack is verified again; the retry goes out when
+         * the route is back.
+         */
+        Route owedRetry;
 
         Session(String sha1) {
             this.sha1 = sha1;
@@ -132,7 +138,7 @@ public final class ClientDeliveries {
         int offered, loaded, failed, stalled, declined;
     }
 
-    private enum ChoiceKind {ROUTE, EXHAUST, STOP}
+    private enum ChoiceKind {ROUTE, EXHAUST, WAIT, STOP}
 
     private record Choice(ChoiceKind kind, Route route, boolean retry, String stopReason) {
     }
@@ -309,7 +315,9 @@ public final class ClientDeliveries {
             if (listed(session, planned) && !failed(session, planned)) return send(session, planned, nowMillis, reason);
             if (usable != null) return send(session, usable, nowMillis, reason);
         }
-        // What was decided is no longer possible: decide again, now.
+        // What was decided is no longer possible: decide again, now. A retry that did not go out was counted
+        // when it was decided and is given back.
+        if (session.pendingRetry) session.sameRouteRetries = Math.max(0, session.sameRouteRetries - 1);
         Choice choice = choose(session, reason);
         return switch (choice.kind()) {
             case ROUTE -> {
@@ -317,6 +325,7 @@ public final class ClientDeliveries {
                 yield send(session, choice.route(), nowMillis, reason);
             }
             case EXHAUST -> exhaust(session, reason, nowMillis);
+            case WAIT -> awaitRoute(session, choice.route(), nowMillis);
             case STOP -> giveUp(session, choice.stopReason(), nowMillis);
         };
     }
@@ -433,10 +442,19 @@ public final class ClientDeliveries {
                 return offer ? new Stop("this client already failed to load this pack", false) : new NoAction();
             }
             case AWAITING_ALTERNATE, GAVE_UP -> {
+                if (session.sends >= MAX_SENDS) return new NoAction();
                 Route usable = firstUsable(session);
-                if (usable == null || session.sends >= MAX_SENDS) return new NoAction();
-                session.sameRouteRetries = 0;
-                return pending(session, usable, false, "new route", nowMillis);
+                if (usable != null) {
+                    session.sameRouteRetries = 0;
+                    session.owedRetry = null;
+                    return pending(session, usable, false, "new route", nowMillis);
+                }
+                // No route it has not tried, but the route its retry is owed on may be back.
+                Route back = owedRetryRoute(session);
+                if (back == null || session.sameRouteRetries >= MAX_SAME_ROUTE_RETRIES) return new NoAction();
+                session.owedRetry = null;
+                session.sameRouteRetries++;
+                return pending(session, back, true, "route restored", nowMillis);
             }
             default -> {
                 // PENDING_SEND chooses from the new list when it is dispatched; LOADED and DECLINED are done.
@@ -451,6 +469,7 @@ public final class ClientDeliveries {
         return switch (choice.kind()) {
             case ROUTE -> send(session, choice.route(), nowMillis, "offer");
             case EXHAUST -> exhaust(session, "offer", nowMillis);
+            case WAIT -> awaitRoute(session, choice.route(), nowMillis);
             case STOP -> giveUp(session, choice.stopReason(), nowMillis);
         };
     }
@@ -470,6 +489,7 @@ public final class ClientDeliveries {
                 yield pending(session, choice.route(), choice.retry(), reason, nowMillis);
             }
             case EXHAUST -> exhaust(session, reason, nowMillis);
+            case WAIT -> awaitRoute(session, choice.route(), nowMillis);
             case STOP -> giveUp(session, choice.stopReason(), nowMillis);
         };
     }
@@ -486,9 +506,11 @@ public final class ClientDeliveries {
         Route usable = firstUsable(session);
         if (usable != null) return new Choice(ChoiceKind.ROUTE, usable, false, null);
         if (!session.askedForAlternate) return new Choice(ChoiceKind.EXHAUST, null, false, null);
-        if (session.current != null && listed(session, session.current)
-                && session.sameRouteRetries < MAX_SAME_ROUTE_RETRIES) {
-            return new Choice(ChoiceKind.ROUTE, session.current, true, null);
+        if (session.current != null && session.sameRouteRetries < MAX_SAME_ROUTE_RETRIES) {
+            if (listed(session, session.current)) return new Choice(ChoiceKind.ROUTE, session.current, true, null);
+            // A retry is left, and the route to retry is not there at the moment. That is no reason to give up:
+            // the server's own address is away for as long as it takes to verify an unchanged pack again.
+            return new Choice(ChoiceKind.WAIT, session.current, true, null);
         }
         return new Choice(ChoiceKind.STOP, null, false,
                 "every route failed for this client (last: " + reason + ")");
@@ -509,14 +531,27 @@ public final class ClientDeliveries {
     }
 
     private Decision giveUp(Session session, String reason, long nowMillis) {
+        session.owedRetry = null;
         enter(session, Phase.GAVE_UP, nowMillis);
         return new Stop(reason, true);
+    }
+
+    /**
+     * Nothing can be sent now, and a retry on {@code route} is owed for when it is back: {@link #update} hands it
+     * out as a {@link Pending} send when a route with that id or URL is listed again. No caller holds this
+     * attempt, so nothing resumes it in the meantime.
+     */
+    private Decision awaitRoute(Session session, Route route, long nowMillis) {
+        session.owedRetry = route;
+        enter(session, Phase.AWAITING_ALTERNATE, nowMillis);
+        return new NoAction();
     }
 
     private Decision send(Session session, Route route, long nowMillis, String reason) {
         session.current = route;
         session.sends++;
         session.pendingRoute = null;
+        session.owedRetry = null;
         enter(session, Phase.OFFERED, nowMillis);
         counter(route).offered++;
         return new Send(route, session.sends, reason);
@@ -547,6 +582,16 @@ public final class ClientDeliveries {
 
     private static Route firstUsable(Session session) {
         for (Route route : session.routes) if (!failed(session, route)) return route;
+        return null;
+    }
+
+    /** The route a retry is owed on, as it is listed now: by its id, or under another id for the same URL. */
+    private static Route owedRetryRoute(Session session) {
+        Route owed = session.owedRetry;
+        if (owed == null) return null;
+        for (Route route : session.routes) {
+            if (route.id().equals(owed.id()) || owed.url() != null && owed.url().equals(route.url())) return route;
+        }
         return null;
     }
 

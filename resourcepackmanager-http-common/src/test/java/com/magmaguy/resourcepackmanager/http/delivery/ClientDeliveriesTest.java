@@ -283,6 +283,72 @@ class ClientDeliveriesTest {
      * out on it and the client loads it, declines it or fails to load it. The owner's preparation then
      * finishes, successfully or not: nothing is sent.
      */
+    /**
+     * The only route failed and its retry is decided. Before the retry goes out the route is withdrawn for a
+     * moment, as the server's own address is while an unchanged pack is verified again. The retry is still owed:
+     * it goes out when the route is back, once, and within the same limit of retries.
+     */
+    @Test
+    void aRetryWhoseRouteIsAwayForAMomentGoesOutWhenTheRouteIsBack() {
+        deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT), true, 0);
+        Exhausted exhausted = assertInstanceOf(Exhausted.class,
+                deliveries.status(player, "Steve", "FAILED_DOWNLOAD", SHA, null, 100));
+        Pending retry = assertInstanceOf(Pending.class,
+                deliveries.resume(player, exhausted.attempt(), SHA, List.of(SAME_PORT), 200));
+
+        // The route is away when the retry is due.
+        assertInstanceOf(NoAction.class, deliveries.dispatch(player, retry.attempt(), SHA, List.of(), 300));
+        assertInstanceOf(NoAction.class, deliveries.refresh(player, SHA, SIZE, List.of(), 400), "still away");
+
+        // It is back: the owed retry is pending again and goes out on it.
+        Pending again = assertInstanceOf(Pending.class,
+                deliveries.refresh(player, SHA, SIZE, List.of(SAME_PORT), 500));
+        Send send = assertInstanceOf(Send.class,
+                deliveries.dispatch(player, again.attempt(), SHA, List.of(SAME_PORT), 600));
+        assertEquals(SAME_PORT, send.route());
+        assertEquals(2, send.sendNumber());
+        assertInstanceOf(NoAction.class, deliveries.refresh(player, SHA, SIZE, List.of(SAME_PORT), 700),
+                "the retry went out; another refresh sends nothing");
+    }
+
+    /** The same when the route is away at the moment the owner comes back without an alternate. */
+    @Test
+    void anOwnerThatComesBackWhileTheRouteIsAwayLeavesTheRetryOwed() {
+        deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT), true, 0);
+        Exhausted exhausted = assertInstanceOf(Exhausted.class,
+                deliveries.status(player, "Steve", "FAILED_DOWNLOAD", SHA, null, 100));
+
+        assertInstanceOf(NoAction.class, deliveries.resume(player, exhausted.attempt(), SHA, List.of(), 200));
+
+        Pending retry = assertInstanceOf(Pending.class,
+                deliveries.refresh(player, SHA, SIZE, List.of(SAME_PORT), 300));
+        assertEquals(SAME_PORT, assertInstanceOf(Send.class,
+                deliveries.dispatch(player, retry.attempt(), SHA, List.of(SAME_PORT), 400)).route());
+    }
+
+    /** A route that keeps coming and going does not buy more than the retries one route is allowed. */
+    @Test
+    void anOwedRetryIsStillBounded() {
+        deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT), true, 0);
+        Exhausted exhausted = assertInstanceOf(Exhausted.class,
+                deliveries.status(player, "Steve", "FAILED_DOWNLOAD", SHA, null, 100));
+        Decision next = deliveries.resume(player, exhausted.attempt(), SHA, List.of(SAME_PORT), 200);
+        int sends = 1;
+        for (int round = 0; round < 12; round++) {
+            if (!(next instanceof Pending pending)) break;
+            // Away when due, back afterwards, then the retry itself fails.
+            assertInstanceOf(NoAction.class, deliveries.dispatch(player, pending.attempt(), SHA, List.of(), 0));
+            Pending back = assertInstanceOf(Pending.class, deliveries.refresh(player, SHA, SIZE, List.of(SAME_PORT), 0));
+            assertInstanceOf(Send.class, deliveries.dispatch(player, back.attempt(), SHA, List.of(SAME_PORT), 0));
+            sends++;
+            next = deliveries.status(player, "Steve", "FAILED_DOWNLOAD", SHA, List.of(SAME_PORT), 0);
+        }
+        assertInstanceOf(Stop.class, next);
+        assertEquals(1 + ClientDeliveries.MAX_SAME_ROUTE_RETRIES, sends);
+        assertInstanceOf(NoAction.class, deliveries.refresh(player, SHA, SIZE, List.of(SAME_PORT), 0),
+                "nothing is owed after giving up");
+    }
+
     @Test
     void f2_theOwnersLateContinuationSendsNothingOnceTheDeliveryMovedOn() {
         for (String outcome : new String[]{"SUCCESSFULLY_LOADED", "DECLINED", "FAILED_RELOAD"}) {
