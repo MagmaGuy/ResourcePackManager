@@ -902,7 +902,8 @@ public class AutoHost {
                         // directly. Falling through here when rspUUID is null used to re-run
                         // commitSelfHost() every 30 seconds, which re-sent the pack to every online
                         // Java player and left clients stuck in an endless resource-pack reload loop.
-                        if (selfHostedUrl == null && selfHostRecheckApplies(run) && SELF_HOST_RECHECK.due()) {
+                        if (selfHostRecheckDue(SELF_HOST_RECHECK, done, selfHostedUrl != null,
+                                selfHostRecheckApplies(run))) {
                             recheckSelfHost(run);
                         }
                         if (rspUUID == null) return;
@@ -961,6 +962,22 @@ public class AutoHost {
      */
     static boolean selfHostRetryPlanned(boolean planned, boolean done, boolean selfHostInUse, boolean applies) {
         return planned && done && !selfHostInUse && applies;
+    }
+
+    /** Whether the keep-alive loop runs the self-host check now: a retry is planned, as status says, and due. */
+    static boolean selfHostRecheckDue(SelfHostRecheck recheck, boolean done, boolean selfHostInUse, boolean applies) {
+        return selfHostRetryPlanned(recheck.nextAttemptMillis() >= 0, done, selfHostInUse, applies) && recheck.due();
+    }
+
+    /** When the next self-host check runs, as status shows it, or -1 when no retry will run. */
+    static long nextSelfHostCheckMillis(long next, boolean done, boolean selfHostInUse, boolean applies) {
+        return selfHostRetryPlanned(next >= 0, done, selfHostInUse, applies) ? next : -1L;
+    }
+
+    /** The warning for a pack web server that failed to start, or null when the same reason was warned already. */
+    static String selfHostServerFailureWarning(String reason, String previousReason) {
+        String failure = String.valueOf(reason);
+        return failure.equals(previousReason) ? null : "Self-host fallback failed: " + reason;
     }
 
     /**
@@ -1116,8 +1133,8 @@ public class AutoHost {
             announceDelivery(run, "automatic hosting", MagmaguyRspClient.BASE_URL + rspUUID);
             done = true;
             // The self-host check above failed. Where retries apply, the next one runs while magmaguy.com serves
-            // players; the startup attempts before this point do not count toward the backoff.
-            if (selfHostRecheckApplies(run)) SELF_HOST_RECHECK.failed();
+            // players. Startup runs again when magmaguy.com drops the session; each time the schedule starts fresh.
+            if (selfHostRecheckApplies(run)) SELF_HOST_RECHECK.startupFailed();
             sendToOnlinePlayersIfFirstUpload(run);
         } else if (run.active()) {
             fallbackToSelfHost(run);
@@ -1251,6 +1268,8 @@ public class AutoHost {
         String host = null;
         String detected = null;
         String configuredHost = DefaultConfig.getSelfHostExternalHost();
+        // A proxy address that arrives after this point is not in this check; a failure retries it soon.
+        SELF_HOST_RECHECK.attemptStarted();
         List<String> listedCandidates = NetworkMode.isActive() && (configuredHost == null || configuredHost.isBlank())
                 ? PROXY_ADDRESSES.candidates() : List.of();
         if (externalUrl == null) {
@@ -1351,7 +1370,7 @@ public class AutoHost {
     }
 
     /** Whether a candidate host came from a proxy's server list and not from this server's own detection. */
-    private static boolean fromProxy(String candidate, List<String> listedCandidates, String detected) {
+    static boolean fromProxy(String candidate, List<String> listedCandidates, String detected) {
         if (candidate == null || (detected != null && candidate.equalsIgnoreCase(detected.trim()))) return false;
         for (String listed : listedCandidates) {
             if (candidate.equalsIgnoreCase(listed)) return true;
@@ -1728,6 +1747,7 @@ public class AutoHost {
         joinSendDeferred.clear();
         proxyJavaDeliverySeen = false;
         heldOffers.clear();
+        PROXY_ADDRESSES.dropHeld();
         remoteAlternateNote = null;
         selfHostRouteReports = List.of();
         if (stallWatchTask != null) {
@@ -2232,9 +2252,9 @@ public class AutoHost {
             return true;
         } catch (IOException e) {
             // A retry that hits the same failure again stays quiet; a new reason is reported.
-            String failure = String.valueOf(e.getMessage());
-            if (!failure.equals(lastSelfHostServerFailure)) Logger.warn("Self-host fallback failed: " + e.getMessage());
-            lastSelfHostServerFailure = failure;
+            String warning = selfHostServerFailureWarning(e.getMessage(), lastSelfHostServerFailure);
+            if (warning != null) Logger.warn(warning);
+            lastSelfHostServerFailure = String.valueOf(e.getMessage());
             lastSelfHostCheck = "failed: could not start the pack web server" + formatOptionalDetail(e.getMessage()) + ".";
             return false;
         }
@@ -2512,7 +2532,7 @@ public class AutoHost {
         return PROXY_ADDRESSES.hosts();
     }
 
-    /** What the proxy last said about the check of its own port. */
+    /** What the proxies say about the checks of their own ports; see {@link ProxyAddressBook#portState()}. */
     public static BackendAddressMessage.ProxyPort getProxyPortState() {
         return PROXY_ADDRESSES.portState();
     }
@@ -2534,7 +2554,7 @@ public class AutoHost {
         LifecycleRun run = lifecycleRun;
         long next = SELF_HOST_RECHECK.nextAttemptMillis();
         boolean applies = run != null && run.active() && selfHostRecheckApplies(run);
-        return selfHostRetryPlanned(next >= 0, done, selfHostedUrl != null, applies) ? next : -1L;
+        return nextSelfHostCheckMillis(next, done, selfHostedUrl != null, applies);
     }
 
     public static List<PlayerHostRoutes.Entry> getPlayerAddressChecks() {

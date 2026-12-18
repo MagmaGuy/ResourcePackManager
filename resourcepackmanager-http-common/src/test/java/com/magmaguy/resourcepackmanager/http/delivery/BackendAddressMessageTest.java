@@ -90,6 +90,15 @@ class BackendAddressMessageTest {
     }
 
     @Test
+    void aHostWithUrlOrWhitespaceCharactersIsNotACandidate() {
+        for (String odd : new String[]{"play example.net", "play.example.net/x", "play.example.net?x=1",
+                "play.example.net#x", "user@play.example.net", "play\texample.net", "play.example.net x",
+                "198.51.7.20/24", "play.example.net／x", "user＠play.example.net", "play.example.net\\x"}) {
+            assertNull(BackendAddressMessage.selfHostCandidate(odd), odd);
+        }
+    }
+
+    @Test
     void internationalNamesAreCheckedInTheirAsciiForm() {
         assertEquals("xn--bcher-kva.de", BackendAddressMessage.selfHostCandidate("bücher.de"));
         assertEquals("xn--bcher-kva.de", BackendAddressMessage.selfHostCandidate("BÜCHER.de"));

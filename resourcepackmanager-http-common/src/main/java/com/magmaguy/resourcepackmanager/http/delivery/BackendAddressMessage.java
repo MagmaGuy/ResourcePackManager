@@ -100,6 +100,7 @@ public record BackendAddressMessage(UUID player, long issuedAtMillis, String hos
         if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length() > 2) {
             trimmed = trimmed.substring(1, trimmed.length() - 1);
         }
+        if (!plainHost(trimmed)) return null;
         String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
         if (lower.indexOf(':') < 0) {
             // An international name is checked, and used, in the form DNS resolves.
@@ -108,6 +109,8 @@ public record BackendAddressMessage(UUID player, long issuedAtMillis, String hos
             } catch (IllegalArgumentException notAName) {
                 return null;
             }
+            // The ASCII form is checked again: a full-width "／" or "＠" becomes the ASCII one.
+            if (!plainHost(lower)) return null;
         }
         return switch (NetAddresses.kind(lower)) {
             case LITERAL -> {
@@ -117,6 +120,21 @@ public record BackendAddressMessage(UUID player, long issuedAtMillis, String hos
             case PUBLIC_NAME -> lower;
             default -> null;
         };
+    }
+
+    /**
+     * Whether the text can only be a host: no whitespace, and none of the characters that end a host
+     * in a URL ({@code / ? # @}). Such text would make the pack link point somewhere else.
+     */
+    private static boolean plainHost(String host) {
+        for (int index = 0; index < host.length(); index++) {
+            char c = host.charAt(index);
+            if (Character.isWhitespace(c) || Character.isSpaceChar(c) || Character.isISOControl(c)
+                    || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String sign(String networkKey, String body) {

@@ -70,6 +70,56 @@ class SelfHostRecheckTest {
     }
 
     @Test
+    void aNewAddressThatArrivesDuringARunningCheckIsTriedTwoMinutesAfterIt() {
+        recheck.failed();
+        advance(5 * MINUTE);
+        assertTrue(recheck.due());
+        recheck.attemptStarted(); // the check reads the candidates here
+        advance(10_000L);
+        recheck.newCandidate(); // too late for this check
+        advance(20_000L);
+        recheck.failed();
+        assertEquals(2, waitMinutes(), "the new address is not left waiting out the backoff");
+        advance(2 * MINUTE);
+        recheck.attemptStarted();
+        recheck.failed();
+        assertEquals(5, waitMinutes(), "the backoff starts over for the new address");
+    }
+
+    @Test
+    void aCheckWithoutANewAddressKeepsTheBackoff() {
+        recheck.failed();
+        advance(5 * MINUTE);
+        recheck.attemptStarted();
+        recheck.failed();
+        assertEquals(10, waitMinutes());
+    }
+
+    @Test
+    void aStartupAttemptStartsTheScheduleFresh() {
+        // Rechecks failed earlier; then magmaguy.com dropped the session and startup ran again.
+        for (int i = 0; i < 3; i++) {
+            recheck.attemptStarted();
+            recheck.failed();
+        }
+        recheck.attemptStarted();
+        recheck.startupFailed();
+        assertEquals(5, waitMinutes(), "earlier failures do not count toward this one");
+        advance(5 * MINUTE);
+        recheck.attemptStarted();
+        recheck.failed();
+        assertEquals(10, waitMinutes());
+    }
+
+    @Test
+    void aNewAddressDuringTheStartupAttemptIsTriedTwoMinutesAfterIt() {
+        recheck.attemptStarted();
+        recheck.newCandidate();
+        recheck.startupFailed();
+        assertEquals(2, waitMinutes());
+    }
+
+    @Test
     void aNewAddressBeforeAnyCheckDoesNotStartOne() {
         // The lifecycle's own first check runs anyway and will include the address.
         recheck.newCandidate();

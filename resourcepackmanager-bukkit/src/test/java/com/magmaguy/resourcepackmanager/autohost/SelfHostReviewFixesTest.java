@@ -66,6 +66,60 @@ class SelfHostReviewFixesTest {
     }
 
     @Test
+    void aHostIsFromTheProxyOnlyWhenThisServerDidNotDetectItItself() {
+        List<String> listed = List.of("play.example.net", "198.51.7.20");
+        assertFalse(AutoHost.fromProxy("198.51.7.20", listed, "198.51.7.20"),
+                "the detected address keeps the unchecked fallback even when a proxy lists it too");
+        assertFalse(AutoHost.fromProxy("PLAY.example.net", listed, " play.EXAMPLE.net "),
+                "detection matches in any case");
+        assertTrue(AutoHost.fromProxy("play.example.net", listed, "10.0.0.5"),
+                "detection found only a private address; the host came from the proxy");
+        assertTrue(AutoHost.fromProxy("play.example.net", listed, null));
+        assertTrue(AutoHost.fromProxy("Play.Example.NET", listed, "10.0.0.5"), "the proxy's list matches in any case");
+        assertFalse(AutoHost.fromProxy("203.0.113.50", listed, "10.0.0.5"), "not in any proxy's list");
+        assertFalse(AutoHost.fromProxy(null, listed, null));
+    }
+
+    @Test
+    void theRetryLoopRunsACheckOnlyWhenStatusSaysOneIsPlannedAndItIsDue() {
+        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+        SelfHostRecheck recheck = new SelfHostRecheck(now::get);
+        // recheck, done, selfHostInUse, applies
+        assertFalse(AutoHost.selfHostRecheckDue(recheck, true, false, true), "nothing failed yet");
+        recheck.failed();
+        assertFalse(AutoHost.selfHostRecheckDue(recheck, true, false, true), "not due yet");
+        now.addAndGet(SelfHostRecheck.FIRST_RETRY_MILLIS);
+        assertTrue(AutoHost.selfHostRecheckDue(recheck, true, false, true));
+        assertFalse(AutoHost.selfHostRecheckDue(recheck, false, false, true), "delivery not done");
+        assertFalse(AutoHost.selfHostRecheckDue(recheck, true, true, true), "self-hosting in use");
+        assertFalse(AutoHost.selfHostRecheckDue(recheck, true, false, false), "rechecks do not apply");
+    }
+
+    @Test
+    void statusNamesTheNextCheckOnlyWhileARetryIsPlanned() {
+        long next = 1_000_000L;
+        // next, done, selfHostInUse, applies
+        assertEquals(next, AutoHost.nextSelfHostCheckMillis(next, true, false, true));
+        assertTrue(AutoHost.nextSelfHostCheckMillis(-1L, true, false, true) < 0, "nothing failed");
+        assertTrue(AutoHost.nextSelfHostCheckMillis(next, false, false, true) < 0, "delivery not done");
+        assertTrue(AutoHost.nextSelfHostCheckMillis(next, true, true, true) < 0, "self-hosting in use");
+        assertTrue(AutoHost.nextSelfHostCheckMillis(next, true, false, false) < 0, "a standalone server");
+    }
+
+    @Test
+    void aPackServerStartFailureIsWarnedOncePerReason() {
+        String first = AutoHost.selfHostServerFailureWarning("Address already in use", null);
+        assertTrue(first != null && first.startsWith("Self-host fallback failed") && first.contains("Address already in use"),
+                String.valueOf(first));
+        assertNull(AutoHost.selfHostServerFailureWarning("Address already in use", "Address already in use"),
+                "the same failure again stays quiet");
+        assertTrue(AutoHost.selfHostServerFailureWarning("Permission denied", "Address already in use") != null,
+                "a new reason is reported");
+        assertTrue(AutoHost.selfHostServerFailureWarning(null, "Address already in use") != null);
+        assertNull(AutoHost.selfHostServerFailureWarning(null, "null"), "a failure with no message is one reason");
+    }
+
+    @Test
     void aRetryIsPlannedOnlyWhileTheRetryLoopRunsIt() {
         // planned, done, selfHostInUse, applies
         assertTrue(AutoHost.selfHostRetryPlanned(true, true, false, true));

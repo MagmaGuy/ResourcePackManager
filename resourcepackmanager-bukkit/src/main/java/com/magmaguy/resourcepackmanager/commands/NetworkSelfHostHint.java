@@ -19,7 +19,8 @@ final class NetworkSelfHostHint {
      * @param network             whether this server runs behind a proxy
      * @param servedFromMagmaguy  whether delivery is done and magmaguy.com is the route in use
      * @param selfHostCheckFailed whether this backend's self-host check ran and found no route
-     * @param proxyPort           what the proxy last said about its own port
+     * @param proxyPort           what the proxies say about their own ports: NOT_VERIFIED when any failed,
+     *                            VERIFIED when every one with a result passed, UNKNOWN when none has one
      * @param configuredHost      {@code selfHostExternalHost}, or null when it is not set
      * @param selfHostPort        the port this backend's pack server listens on, or -1 when none runs
      * @param proxyHosts          the hosts the proxies list for this backend, oldest first

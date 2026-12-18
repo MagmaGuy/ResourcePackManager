@@ -99,7 +99,8 @@ class NetworkSelfHostHintTest {
     }
 
     @Test
-    void theNextCheckLineAppearsOnlyWhileARetryIsPlanned() {
+    void theNextCheckLineNamesTheTimeLeftAndIsAbsentWithoutATime() {
+        // Whether a retry is planned is decided by AutoHost.nextSelfHostCheckMillis (SelfHostReviewFixesTest).
         assertEquals(null, NetworkSelfHostHint.nextCheckLine(-1, 1_000L));
         assertTrue(NetworkSelfHostHint.nextCheckLine(1_000L + 5 * 60_000L, 1_000L).contains("in 5 min"));
         assertTrue(NetworkSelfHostHint.nextCheckLine(1_000L, 1_000L).contains("under a minute"));

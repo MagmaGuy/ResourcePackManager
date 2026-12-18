@@ -80,6 +80,55 @@ class ProxyAddressBookTest {
     }
 
     @Test
+    void aProxyWhosePortFailedIsNotHiddenByAnotherThatJoinedLater() {
+        assertEquals(ProxyPort.UNKNOWN, book.portState(), "no proxy has reported");
+        book.offer(player, signed("198.51.7.20", ProxyPort.NOT_VERIFIED), KEY, now);
+        book.offer(player, signed("play.example.net", ProxyPort.VERIFIED), KEY, now);
+        assertEquals(ProxyPort.NOT_VERIFIED, book.portState(), "one proxy's port failed");
+        book.offer(player, signed("198.51.7.20", ProxyPort.NOT_VERIFIED), KEY, now);
+        book.offer(player, signed("play.example.net", ProxyPort.VERIFIED), KEY, now);
+        assertEquals(ProxyPort.NOT_VERIFIED, book.portState(), "the order players join in changes nothing");
+
+        book.offer(player, signed("198.51.7.20", ProxyPort.VERIFIED), KEY, now);
+        assertEquals(ProxyPort.VERIFIED, book.portState(), "every reporting proxy passed");
+    }
+
+    @Test
+    void aProxyWithoutACheckResultDoesNotHideOneThatHasIt() {
+        book.offer(player, signed("198.51.7.20", ProxyPort.UNKNOWN), KEY, now);
+        assertEquals(ProxyPort.UNKNOWN, book.portState());
+        book.offer(player, signed("play.example.net", ProxyPort.VERIFIED), KEY, now);
+        book.offer(player, signed("198.51.7.20", ProxyPort.UNKNOWN), KEY, now);
+        assertEquals(ProxyPort.VERIFIED, book.portState());
+    }
+
+    @Test
+    void spellingsOfOneHostShareOneSlot() {
+        assertEquals(ProxyAddressBook.Outcome.NEW_CANDIDATE,
+                book.offer(player, signed("Play.Example.net", ProxyPort.NOT_VERIFIED), KEY, now));
+        assertEquals(ProxyAddressBook.Outcome.KNOWN,
+                book.offer(player, signed("play.example.net", ProxyPort.VERIFIED), KEY, now),
+                "the same host spelled another way does not restart the retries");
+        assertEquals(List.of("play.example.net"), book.candidates());
+        assertEquals(1, book.hosts().size());
+        assertEquals(ProxyPort.VERIFIED, book.portState(), "its state follows its latest message");
+
+        assertEquals(ProxyAddressBook.Outcome.NOT_PUBLIC,
+                book.offer(player, signed("Backend.LAN", ProxyPort.VERIFIED), KEY, now));
+        assertEquals(ProxyAddressBook.Outcome.KNOWN,
+                book.offer(player, signed("backend.lan", ProxyPort.VERIFIED), KEY, now),
+                "a private host is compared without case too");
+        assertEquals(2, book.hosts().size());
+    }
+
+    @Test
+    void aHeldMessageIsDroppedAtShutdown() {
+        book.offer(player, signed("198.51.7.20", ProxyPort.NOT_VERIFIED), null, now);
+        book.dropHeld();
+        assertNull(book.takeHeld());
+    }
+
+    @Test
     void atMostFourProxyHostsAreKept() {
         for (int i = 1; i <= ProxyAddressBook.MAX_HOSTS; i++) {
             assertEquals(ProxyAddressBook.Outcome.NEW_CANDIDATE,
@@ -87,6 +136,8 @@ class ProxyAddressBookTest {
         }
         assertEquals(ProxyAddressBook.Outcome.FULL, book.offer(player, signed("198.51.7.99", ProxyPort.UNKNOWN), KEY, now));
         assertEquals(List.of("198.51.7.1", "198.51.7.2", "198.51.7.3", "198.51.7.4"), book.candidates());
+        book.newLifecycle();
+        assertEquals(List.of("198.51.7.99"), book.candidates(), "/rspm reload starts over from the host that did not fit");
     }
 
     @Test
