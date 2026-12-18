@@ -39,7 +39,17 @@ public final class RouteVerifier {
         UNKNOWN
     }
 
-    public record Result(Outcome outcome, String detail, long atMillis) {
+    /** @param status the HTTP status the outside probe got, or 0 when it got none */
+    public record Result(Outcome outcome, String detail, long atMillis, int status) {
+        public Result(Outcome outcome, String detail, long atMillis) {
+            this(outcome, detail, atMillis, 0);
+        }
+
+        /** Whether the outside probe was served the URL (200 or 206). */
+        public boolean outsideServed() {
+            return status == 200 || status == 206;
+        }
+
         public boolean usable() {
             return outcome == Outcome.VERIFIED || outcome == Outcome.VERIFIED_LOCALLY;
         }
@@ -143,8 +153,9 @@ public final class RouteVerifier {
                     : result(Outcome.UNKNOWN, "an outside request arrived here but got HTTP " + answer.status());
         }
         if (reason == null) {
-            return result(Outcome.WRONG_DESTINATION, "the address answered an outside request with HTTP "
-                    + answer.status() + ", but that request never arrived at this server");
+            return new Result(Outcome.WRONG_DESTINATION, "the address answered an outside request with HTTP "
+                    + answer.status() + ", but that request never arrived at this server", System.currentTimeMillis(),
+                    answer.status());
         }
         return switch (reason) {
             case "CONNECT_TIMEOUT" -> result(Outcome.BLOCKED,

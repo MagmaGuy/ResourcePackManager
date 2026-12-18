@@ -1123,8 +1123,13 @@ public class AutoHost {
                         + own + "), which some routers don't allow and outside players don't need");
             }
             case WRONG_DESTINATION: {
-                // A reverse proxy or cache in front can answer the outside request without passing it
-                // on. If this server gets its own pack through the URL, the route is still ours.
+                // A reverse proxy or cache in front of the admin's own URL can serve the outside request
+                // without passing it on. If outside players were served and this server gets its own pack
+                // through that URL, the route is still ours. Anything else answering is another server.
+                if (!"selfHostExternalUrl".equals(label) || !outside.outsideServed()) {
+                    return new SelfHostRouteReport(label, url, null, outside, null, false, false,
+                            "something answers on this address from outside, but it is not this server");
+                }
                 String own = ownFetch.get();
                 return new SelfHostRouteReport(label, url, null, outside, own, own == null, false, own == null
                         ? "the address answers from outside and serves this pack to this server"

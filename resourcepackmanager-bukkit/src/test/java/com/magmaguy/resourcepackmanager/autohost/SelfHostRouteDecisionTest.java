@@ -65,6 +65,24 @@ class SelfHostRouteDecisionTest {
     }
 
     @Test
+    void anOutsideRefusalIsNeverTakenForAReverseProxy() {
+        // Split-horizon DNS: this server fetches its own pack, outside players get 403 or 404.
+        for (int status : new int[]{403, 404}) {
+            SelfHostRouteReport report = AutoHost.decideRoute("selfHostExternalUrl", "https://packs.example.com/rspm.zip",
+                    outside(new ProbeResult(true, status, 30, null), false), () -> null);
+            assertFalse(report.accepted(), "HTTP " + status + " from outside");
+        }
+    }
+
+    @Test
+    void onlyTheConfiguredExternalUrlMayBeAReverseProxy() {
+        // On an address RSPM derived itself, an outside 200 that never arrived here is another server.
+        SelfHostRouteReport report = AutoHost.decideRoute("same port", URL,
+                outside(new ProbeResult(true, 200, 30, null), false), () -> null);
+        assertFalse(report.accepted());
+    }
+
+    @Test
     void anUnavailableProbeNeverCountsAsOutsideSuccess() {
         SelfHostRouteReport reachableFromHere = AutoHost.decideRoute("same port", URL,
                 outside(new ProbeResult(false, 0, 0, "RATE_LIMITED"), false), () -> null);
