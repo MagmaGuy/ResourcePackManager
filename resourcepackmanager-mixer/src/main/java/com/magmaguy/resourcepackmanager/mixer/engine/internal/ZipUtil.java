@@ -180,8 +180,22 @@ public final class ZipUtil {
         try {
             java.util.Map<String, Path> files = new java.util.HashMap<>();
             for (ParallelZipWriter.Entry entry : entries) files.put(entry.name(), entry.file());
-            DuplicateTextures.Plan plan = DuplicateTextures.plan(files.keySet(),
-                    name -> Files.readAllBytes(files.get(name)));
+            DuplicateTextures.Plan plan = DuplicateTextures.plan(files.keySet(), new DuplicateTextures.Reader() {
+                @Override
+                public byte[] read(String entryName) throws IOException {
+                    return Files.readAllBytes(files.get(entryName));
+                }
+
+                @Override
+                public java.io.InputStream open(String entryName) throws IOException {
+                    return Files.newInputStream(files.get(entryName));
+                }
+
+                @Override
+                public long size(String entryName) throws IOException {
+                    return Files.size(files.get(entryName));
+                }
+            });
             if (plan.removed().isEmpty() && plan.rewritten().isEmpty()) return entries;
             List<ParallelZipWriter.Entry> shared = new ArrayList<>(entries.size());
             int written = 0;

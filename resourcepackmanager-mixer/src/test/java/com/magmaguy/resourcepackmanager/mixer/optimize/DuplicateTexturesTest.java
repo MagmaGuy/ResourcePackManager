@@ -176,6 +176,129 @@ final class DuplicateTexturesTest {
         assertTrue(plan.rewritten().isEmpty());
     }
 
+    @Test
+    void anOverlayReplacingTheKeptTextureKeepsBothCopies() throws Exception {
+        twoGoblins();
+        // Newer clients draw goblin_a with a different skin; goblin_b must keep the base one.
+        pack.put("overlay_26/assets/fmm/textures/entity/goblin_a/skin.png", OTHER);
+
+        DuplicateTextures.Plan plan = plan();
+
+        assertTrue(plan.removed().isEmpty(), "goblin_b would show goblin_a's overlay skin");
+        assertTrue(plan.rewritten().isEmpty());
+    }
+
+    @Test
+    void anOverlayHoldingOnlyTheMetadataOfEitherTextureKeepsBothCopies() throws Exception {
+        twoGoblins();
+        pack.put("overlay_26/assets/fmm/textures/entity/goblin_b/skin.png.mcmeta",
+                "{\"animation\":{}}".getBytes(StandardCharsets.UTF_8));
+        assertTrue(plan().removed().isEmpty(), "the copy is animated on newer clients");
+
+        pack.remove("overlay_26/assets/fmm/textures/entity/goblin_b/skin.png.mcmeta");
+        pack.put("overlay_26/assets/fmm/textures/entity/goblin_a/skin.png.mcmeta",
+                "{\"animation\":{}}".getBytes(StandardCharsets.UTF_8));
+        assertTrue(plan().removed().isEmpty(), "the kept texture is animated on newer clients");
+    }
+
+    @Test
+    void aCopyNamedWithEscapedSlashesIsKept() throws Exception {
+        twoGoblins();
+        text("assets/fmm/font/icons.json",
+                "{\"providers\":[{\"type\":\"bitmap\",\"file\":\"fmm:entity\\/goblin_b\\/skin.png\",\"chars\":[\"a\"]}]}");
+
+        assertTrue(plan().removed().isEmpty(), "the client reads that path as fmm:entity/goblin_b/skin.png");
+    }
+
+    @Test
+    void aCopyNamedWithUnicodeEscapesIsKept() throws Exception {
+        twoGoblins();
+        text("assets/fmm/font/icons.json",
+                "{\"providers\":[{\"type\":\"bitmap\",\"file\":\"fmm:entity/goblin_\\u0062/skin.png\",\"chars\":[\"a\"]}]}");
+
+        assertTrue(plan().removed().isEmpty(), "the client reads that path as fmm:entity/goblin_b/skin.png");
+    }
+
+    @Test
+    void aModelNamingTheCopyWithEscapesIsRewrittenLikeAnyOther() throws Exception {
+        twoGoblins();
+        text("assets/fmm/models/goblin_b/body.json",
+                "{\"textures\":{\"0\":\"fmm:entity\\/goblin_b\\/skin\",\"1\":\"fmm:entity/goblin_b/hat\"}}");
+
+        DuplicateTextures.Plan plan = plan();
+
+        assertEquals(Set.of("assets/fmm/textures/entity/goblin_b/skin.png"), plan.removed());
+        JsonObject model = json(plan.rewritten().get("assets/fmm/models/goblin_b/body.json"));
+        assertEquals("fmm:entity/goblin_a/skin", model.getAsJsonObject("textures").get("0").getAsString());
+    }
+
+    @Test
+    void anUnreadableJsonFileWithEscapesStopsEverything() throws Exception {
+        twoGoblins();
+        text("assets/fmm/font/icons.json", "{\"file\":\"fmm:entity\\/goblin_b\\/skin.png\" broken");
+
+        assertTrue(plan().removed().isEmpty(), "its references cannot be read reliably");
+    }
+
+    @Test
+    void texturesAreDigestedFromAStreamNeverReadWhole() throws Exception {
+        twoGoblins();
+        DuplicateTextures.Reader streamingOnly = new DuplicateTextures.Reader() {
+            @Override
+            public byte[] read(String entryName) throws java.io.IOException {
+                if (entryName.endsWith(".png")) throw new AssertionError("read whole: " + entryName);
+                return pack.get(entryName);
+            }
+
+            @Override
+            public java.io.InputStream open(String entryName) {
+                return new java.io.ByteArrayInputStream(pack.get(entryName));
+            }
+
+            @Override
+            public long size(String entryName) {
+                return pack.get(entryName).length;
+            }
+        };
+
+        assertEquals(Set.of("assets/fmm/textures/entity/goblin_b/skin.png"),
+                DuplicateTextures.plan(pack.keySet(), streamingOnly).removed());
+    }
+
+    @Test
+    void aTextFileOverThePerFileLimitStopsEverythingWithoutBeingRead() throws Exception {
+        twoGoblins();
+        text("assets/fmm/lang/en_us.json", "{}");
+        DuplicateTextures.Reader reader = new DuplicateTextures.Reader() {
+            @Override
+            public byte[] read(String entryName) {
+                if (entryName.endsWith("en_us.json")) throw new AssertionError("an oversized file was read");
+                return pack.get(entryName);
+            }
+
+            @Override
+            public long size(String entryName) {
+                return entryName.endsWith("en_us.json") ? DuplicateTextures.MAX_FILE_BYTES + 1 : pack.get(entryName).length;
+            }
+        };
+
+        DuplicateTextures.Plan plan = DuplicateTextures.plan(pack.keySet(), reader);
+
+        assertTrue(plan.removed().isEmpty());
+        assertTrue(plan.rewritten().isEmpty());
+    }
+
+    @Test
+    void moreRetainedJsonThanTheBudgetStopsEverything() throws Exception {
+        twoGoblins();
+
+        DuplicateTextures.Plan plan = DuplicateTextures.plan(pack.keySet(), pack::get,
+                DuplicateTextures.MAX_FILE_BYTES, 64);
+
+        assertTrue(plan.removed().isEmpty(), "the models and atlas naming the copy hold more than 64 bytes");
+        assertTrue(plan.rewritten().isEmpty());
+    }
+
     private DuplicateTextures.Plan plan() throws Exception {
         return DuplicateTextures.plan(pack.keySet(), pack::get);
     }

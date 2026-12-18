@@ -7,7 +7,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -51,14 +53,30 @@ public final class DuplicateTextures {
             "gui/", "mob_effect/", "map/", "font/", "colormap/", "environment/", "misc/");
     private static final Set<String> TEXT_FILES = Set.of("json", "mcmeta", "properties", "fsh", "vsh", "glsl", "txt",
             "lang", "yml", "yaml", "toml", "cfg", "jem", "jpm");
+    private static final Set<String> JSON_FILES = Set.of("json", "mcmeta", "jem", "jpm");
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
 
     private DuplicateTextures() {
     }
 
+    /** Largest single file read whole while planning. */
+    static final long MAX_FILE_BYTES = 8L * 1024 * 1024;
+    /** Most text held at once, as the models and atlases that name a copy. */
+    static final long MAX_RETAINED_BYTES = 32L * 1024 * 1024;
+
     /** Reads one pack file by its entry name. */
     public interface Reader {
         byte[] read(String entryName) throws IOException;
+
+        /** The file as a stream; textures are only ever digested this way. */
+        default InputStream open(String entryName) throws IOException {
+            return new ByteArrayInputStream(read(entryName));
+        }
+
+        /** The file's size in bytes, or -1 when it is not known without reading it. */
+        default long size(String entryName) throws IOException {
+            return -1;
+        }
     }
 
     /**
@@ -70,7 +88,24 @@ public final class DuplicateTextures {
     }
 
     public static Plan plan(Collection<String> entryNames, Reader reader) throws IOException {
+        return plan(entryNames, reader, MAX_FILE_BYTES, MAX_RETAINED_BYTES);
+    }
+
+    static Plan plan(Collection<String> entryNames, Reader reader, long maxFileBytes, long maxRetainedBytes)
+            throws IOException {
         Set<String> names = new TreeSet<>(entryNames);
+
+        // An overlay holding a texture or its metadata changes it for some clients. Sharing it with another texture
+        // would carry that change over to the other one's models, so neither end of such a pair is touched.
+        Set<String> overlaid = new HashSet<>();
+        for (String name : names) {
+            int assets = name.indexOf("/assets/");
+            if (assets <= 0) continue;
+            String inOverlay = name.substring(assets + 1);
+            if (inOverlay.endsWith(".png.mcmeta")) inOverlay = inOverlay.substring(0, inOverlay.length() - 7);
+            Matcher texture = TEXTURE.matcher(inOverlay);
+            if (texture.matches()) overlaid.add(texture.group(1) + ":" + texture.group(2));
+        }
 
         // 1. Candidate textures, grouped by content. Names are sorted, so the first of a group is the one kept.
         Map<String, List<String>> idsByContent = new LinkedHashMap<>();
@@ -82,28 +117,24 @@ public final class DuplicateTextures {
             if (names.contains(name + ".mcmeta") || BY_CONVENTION.stream().anyMatch(path::startsWith)) continue;
             String id = texture.group(1) + ":" + path;
             entryById.put(id, name);
-            idsByContent.computeIfAbsent(sha256(reader.read(name)), ignored -> new ArrayList<>()).add(id);
+            idsByContent.computeIfAbsent(sha256(reader, name), ignored -> new ArrayList<>()).add(id);
         }
         Map<String, String> keptByCopy = new HashMap<>();
         for (List<String> group : idsByContent.values()) {
+            if (group.stream().anyMatch(overlaid::contains)) continue;
             for (int i = 1; i < group.size(); i++) keptByCopy.put(group.get(i), group.get(0));
         }
         if (keptByCopy.isEmpty()) return Plan.NOTHING;
-        // An overlay holding the same path would have to be rewritten in step too; leave such textures alone.
         Set<String> kept = new HashSet<>();
-        for (String name : names) {
-            int assets = name.indexOf("/assets/");
-            if (assets <= 0) continue;
-            Matcher texture = TEXTURE.matcher(name.substring(assets + 1));
-            if (texture.matches()) kept.add(texture.group(1) + ":" + texture.group(2));
-        }
 
         // 2. What the atlases do. An unknown kind of source ends the step; folder scans and listings are noted.
         Set<String> listedByName = new HashSet<>();
         List<String> scannedFolders = new ArrayList<>();
         for (String name : names) {
             if (!ATLAS.matcher(name).matches()) continue;
-            JsonObject atlas = object(new String(reader.read(name), StandardCharsets.UTF_8));
+            byte[] content = readBounded(reader, name, maxFileBytes);
+            if (content == null) return Plan.NOTHING;
+            JsonObject atlas = object(new String(content, StandardCharsets.UTF_8));
             if (atlas == null) return Plan.NOTHING;
             for (JsonObject source : sources(atlas)) {
                 String type = string(source.get("type"));
@@ -129,11 +160,23 @@ public final class DuplicateTextures {
         // 3. Every mention of a copy, anywhere in the pack. One this class cannot rewrite keeps the copy.
         Set<String> namedByAModel = new HashSet<>();
         Map<String, JsonObject> parsed = new TreeMap<>();
+        long retained = 0;
         for (String name : names) {
             String extension = name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
             if (!TEXT_FILES.contains(extension)) continue;
-            String text = new String(reader.read(name), StandardCharsets.UTF_8);
+            byte[] content = readBounded(reader, name, maxFileBytes);
+            if (content == null) return Plan.NOTHING;
+            String text = new String(content, StandardCharsets.UTF_8);
             Set<String> mentioned = mentions(text, keptByCopy.keySet());
+            if (JSON_FILES.contains(extension)) {
+                // The client reads JSON strings decoded, so "a\/b" and "a/b" name a/b just as plainly.
+                JsonElement document = element(text);
+                if (document != null) {
+                    for (String string : strings(document)) mentioned.addAll(mentions(string, keptByCopy.keySet()));
+                } else if (text.indexOf('\\') >= 0) {
+                    return Plan.NOTHING;
+                }
+            }
             if (mentioned.isEmpty()) continue;
             boolean model = MODEL.matcher(name).matches();
             JsonObject json = model || ATLAS.matcher(name).matches() ? object(text) : null;
@@ -141,6 +184,8 @@ public final class DuplicateTextures {
                 kept.addAll(mentioned);
                 continue;
             }
+            retained += content.length;
+            if (retained > maxRetainedBytes) return Plan.NOTHING;
             Set<String> rewritable = model ? modelTextures(json) : plainAtlasSources(json);
             for (String id : mentioned) {
                 if (!rewritable.contains(id) || occurrences(json, id) != countIn(json, id, model)) kept.add(id);
@@ -182,12 +227,45 @@ public final class DuplicateTextures {
     }
 
     private static JsonObject object(String text) {
+        JsonElement element = element(text);
+        return element != null && element.isJsonObject() ? element.getAsJsonObject() : null;
+    }
+
+    private static JsonElement element(String text) {
         try {
-            JsonElement element = JsonParser.parseString(text);
-            return element.isJsonObject() ? element.getAsJsonObject() : null;
+            return JsonParser.parseString(text);
         } catch (RuntimeException malformed) {
             return null;
         }
+    }
+
+    /** Every string of the document, member names included, as the client decodes them. */
+    private static List<String> strings(JsonElement element) {
+        List<String> found = new ArrayList<>();
+        List<JsonElement> open = new ArrayList<>();
+        open.add(element);
+        while (!open.isEmpty()) {
+            JsonElement next = open.remove(open.size() - 1);
+            if (next.isJsonPrimitive()) {
+                if (next.getAsJsonPrimitive().isString()) found.add(next.getAsString());
+            } else if (next.isJsonArray()) {
+                for (JsonElement child : next.getAsJsonArray()) open.add(child);
+            } else if (next.isJsonObject()) {
+                for (Map.Entry<String, JsonElement> member : next.getAsJsonObject().entrySet()) {
+                    found.add(member.getKey());
+                    open.add(member.getValue());
+                }
+            }
+        }
+        return found;
+    }
+
+    /** The whole file, or null when it is larger than this step reads into memory. */
+    private static byte[] readBounded(Reader reader, String name, long maxFileBytes) throws IOException {
+        long size = reader.size(name);
+        if (size > maxFileBytes) return null;
+        byte[] content = reader.read(name);
+        return content == null || content.length > maxFileBytes ? null : content;
     }
 
     private static Set<String> modelTextures(JsonObject model) {
@@ -310,11 +388,18 @@ public final class DuplicateTextures {
         return changed;
     }
 
-    private static String sha256(byte[] content) {
+    private static String sha256(Reader reader, String name) throws IOException {
+        MessageDigest digest;
         try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));
+            digest = MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException(impossible);
         }
+        try (InputStream in = reader.open(name)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) >= 0) digest.update(buffer, 0, read);
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 }
