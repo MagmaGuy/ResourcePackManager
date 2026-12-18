@@ -87,11 +87,14 @@ public class AutoHost {
     private static final Map<UUID, Long> playerSessionGenerations = new ConcurrentHashMap<>();
     private static final AtomicLong playerSessionSequence = new AtomicLong();
     /**
-     * Online players who were held back because no pack was published yet. Only the first
-     * publication of a lifecycle broadcasts to everyone, so a re-registration later in the
-     * lifecycle sends to these players instead of leaving them without a pack.
+     * Online players who were held back because no route to the pack existed yet, and the address
+     * each standalone player connected through. Only the first publication of a lifecycle
+     * broadcasts to everyone, so a re-registration later in the lifecycle, a confirmed player
+     * address or the Minecraft port starting to answer sends to these players instead of leaving
+     * them without a pack.
      */
-    private static final Set<UUID> awaitingPack = ConcurrentHashMap.newKeySet();
+    private static final PlayerAddressWaits addressWaits =
+            new PlayerAddressWaits(AutoHost::runOnServerThread, AutoHost::revisitWaiting);
 
     static final String SAME_PORT_LABEL = "same port";
     static final String REMOTE_LABEL = "magmaguy.com";
@@ -102,8 +105,6 @@ public class AutoHost {
     private static final RouteVerifier ROUTE_VERIFIER = new RouteVerifier();
     /** Per-player delivery state: which route each client is on and what it reported. */
     private static final ClientDeliveries DELIVERIES = new ClientDeliveries();
-    /** Address each standalone player's client says it connected to. A claim until verified. */
-    private static final Map<UUID, HostPort> playerHosts = new ConcurrentHashMap<>();
     /** The proxy's latest offer to serve each player's pack. */
     private static final Map<UUID, ProxyRouteMessage> proxyOffers = new ConcurrentHashMap<>();
     /** Players whose routes all failed while another route is being prepared. */
@@ -296,11 +297,11 @@ public class AutoHost {
         // broken. If the backend's pack isn't built, neither Java nor Bedrock can work, so this is
         // the root-cause signal admins should see first.
         if (routes.isEmpty()) {
-            awaitingPack.add(id);
+            addressWaits.waiting(id);
             if (!done) warnPackNotReady(player);
             return;
         }
-        awaitingPack.remove(id);
+        addressWaits.served(id);
         applyDecision(player, DELIVERIES.offer(id, sha1, pack.length(), routes, automatic,
                 System.currentTimeMillis()), sha1);
     }
@@ -332,7 +333,7 @@ public class AutoHost {
         }
         // The address the player themselves connected to, once shown to lead here.
         PlayerHostRoutes hostRoutes = playerHostRoutes;
-        HostPort claimed = playerHosts.get(id);
+        HostPort claimed = addressWaits.host(id);
         if (hostRoutes != null && claimed != null && GamePortHosting.active()) {
             hostRoutes.prepare(claimed); // no-op while the last check is recent
             String base = hostRoutes.trustedBase(claimed);
@@ -471,20 +472,50 @@ public class AutoHost {
     }
 
     /**
-     * Notes the address a standalone player's client says it connected to and starts checking
-     * that it leads to this server's Minecraft port. Behind a proxy the address a backend sees
-     * is the proxy's internal one, so the proxy does this instead.
+     * Notes the address a standalone player's client says it connected to and, once the Minecraft
+     * port answers, starts checking that it leads there. A player who joins before that, during
+     * the first mix for one, keeps the address for when it does. Behind a proxy the address a
+     * backend sees is the proxy's internal one, so the proxy does this instead.
      */
     private static void rememberPlayerAddress(Player player) {
-        PlayerHostRoutes hostRoutes = playerHostRoutes;
-        if (hostRoutes == null || NetworkMode.isActive() || !GamePortHosting.active()) return;
+        if (NetworkMode.isActive()) return;
         java.net.InetSocketAddress address =
                 com.magmaguy.easyminecraftgoals.network.ServerNetworkAccess.virtualHost(player);
         HostPort claimed = address == null ? loginHosts.remove(player.getUniqueId())
                 : HostPort.parse(address.getHostString(), address.getPort());
-        if (claimed == null) return;
-        playerHosts.put(player.getUniqueId(), claimed);
-        hostRoutes.prepare(claimed);
+        PlayerHostRoutes hostRoutes = playerHostRoutes;
+        addressWaits.remember(player.getUniqueId(), claimed,
+                hostRoutes != null && GamePortHosting.active() ? hostRoutes : null);
+    }
+
+    /**
+     * Looks at a waiting player again, on the server thread: offers them the pack if a route now
+     * exists. Finding the routes starts the check of their address, whose result comes back here.
+     * No route yet leaves them waiting without repeating the not-ready warning.
+     */
+    private static void revisitWaiting(UUID id) {
+        if (!addressWaits.isWaiting(id)) return;
+        Player player = Bukkit.getPlayer(id);
+        if (player == null || !player.isOnline()) return;
+        File pack = Mix.getFinalResourcePack();
+        String sha1 = Mix.getFinalSHA1();
+        if (pack == null || sha1 == null || routesFor(id, sha1).isEmpty()) return;
+        offerPack(player, true);
+    }
+
+    /** Runs a task on the server thread, or drops it once the plugin is disabled. */
+    private static void runOnServerThread(Runnable task) {
+        if (ResourcePackManager.plugin == null || !ResourcePackManager.plugin.isEnabled()) return;
+        try {
+            Bukkit.getScheduler().runTask(ResourcePackManager.plugin, task);
+        } catch (IllegalStateException | org.bukkit.plugin.IllegalPluginAccessException disabled) {
+            // Disabled between the check and the call.
+        }
+    }
+
+    /** The Minecraft port answers with the current pack: waiting players' addresses can be checked. */
+    private static void gamePortListening() {
+        if (GamePortHosting.active() && !NetworkMode.isActive()) addressWaits.hostingStarted();
     }
 
     /** Waiting players a finished address check gives a route to. */
@@ -496,21 +527,6 @@ public class AutoHost {
             if (checked.address().equals(hosts.get(id))) woken.add(id);
         }
         return woken;
-    }
-
-    /**
-     * A player who joined while their address was being checked found no route and waits in
-     * {@link #awaitingPack}. Once the check confirms the address, they are offered the pack on it.
-     */
-    private static void addressChecked(PlayerHostRoutes.Entry checked) {
-        if (ResourcePackManager.plugin == null || !ResourcePackManager.plugin.isEnabled()) return;
-        if (playersToWake(checked, awaitingPack, playerHosts).isEmpty()) return;
-        Bukkit.getScheduler().runTask(ResourcePackManager.plugin, () -> {
-            for (UUID id : playersToWake(checked, Set.copyOf(awaitingPack), playerHosts)) {
-                Player player = Bukkit.getPlayer(id);
-                if (player != null && player.isOnline() && awaitingPack.contains(id)) sendResourcePack(player);
-            }
-        });
     }
 
     /**
@@ -581,7 +597,7 @@ public class AutoHost {
                 + " address(es)" + (offer.pending() ? ", with a check still running" : "") + ".");
         proxyJavaDeliverySeen = true;
         proxyOffers.put(id, offer);
-        if (awaitingPack.contains(id) && player.isOnline()) sendResourcePack(player);
+        if (addressWaits.isWaiting(id) && player.isOnline()) sendResourcePack(player);
     }
 
     /**
@@ -611,11 +627,10 @@ public class AutoHost {
 
     /** Drop a player's delivery bookkeeping when they leave. */
     public static void forgetPlayer(UUID playerId) {
-        awaitingPack.remove(playerId);
+        addressWaits.forget(playerId);
         playerSessionGenerations.remove(playerId);
         cancelPlayerTasks(playerId);
         DELIVERIES.forget(playerId);
-        playerHosts.remove(playerId);
         loginHosts.remove(playerId);
         proxyOffers.remove(playerId);
         heldOffers.remove(playerId);
@@ -742,6 +757,8 @@ public class AutoHost {
         if (javaDeliveryEnabled) {
             startDeliveryServices();
             GamePortHosting.publish(Mix.getFinalSHA1(), currentPack);
+            // Players who joined while there was nothing to serve, the first mix for one.
+            gamePortListening();
         }
 
         // A reload re-runs this path even when the pack did not change, and re-registering costs
@@ -1489,7 +1506,7 @@ public class AutoHost {
         joinSendTasks.clear();
         resendTasks.clear();
         playerSessionGenerations.clear();
-        awaitingPack.clear();
+        addressWaits.clearWaiting();
         // A reload disables and enables the plugin with the same players online. The pack is sent
         // again to everyone, as a reload always did, except to players who declined it; where
         // each player connected stays known.
@@ -1872,15 +1889,15 @@ public class AutoHost {
         if (firstUpload) {
             broadcastResourcePackSync(run);
             firstUpload = false;
-        } else if (!awaitingPack.isEmpty()) {
+        } else if (addressWaits.anyWaiting()) {
             // Hosting was re-registered later in this lifecycle (an expired session, for one).
             // Everyone who already had the pack keeps it; only players held back meanwhile need it.
             Bukkit.getScheduler().runTask(ResourcePackManager.plugin, () -> {
                 if (!run.active()) return;
-                for (UUID id : Set.copyOf(awaitingPack)) {
+                for (UUID id : addressWaits.waitingNow()) {
                     Player player = Bukkit.getPlayer(id);
                     if (player == null || !player.isOnline()) {
-                        awaitingPack.remove(id);
+                        addressWaits.served(id);
                         continue;
                     }
                     sendResourcePack(player);
@@ -2197,7 +2214,7 @@ public class AutoHost {
     private static void startDeliveryServices() {
         if (ResourcePackManager.plugin == null) return;
         if (gamePortHostingAllowed()) {
-            GamePortHosting.start(ROUTE_VERIFIER);
+            GamePortHosting.start(ROUTE_VERIFIER, AutoHost::gamePortListening);
             if (playerHostRoutes == null) {
                 playerHostRoutes = new PlayerHostRoutes(ROUTE_VERIFIER,
                         task -> Bukkit.getScheduler().runTaskAsynchronously(ResourcePackManager.plugin, task),
@@ -2209,7 +2226,7 @@ public class AutoHost {
                         new com.magmaguy.resourcepackmanager.http.delivery.LocalListeners(
                                 GamePortHosting::boundAddresses),
                         AutoHost::confirmedRouteAuthorities);
-                playerHostRoutes.setOnChecked(AutoHost::addressChecked);
+                playerHostRoutes.setOnChecked(addressWaits::checked);
             }
         } else {
             GamePortHosting.stop();

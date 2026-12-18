@@ -35,8 +35,12 @@ final class GamePortHosting {
     private GamePortHosting() {
     }
 
-    /** Starts the service and hooks the listeners. Safe to call again. */
-    static synchronized void start(RouteVerifier verifier) {
+    /**
+     * Starts the service and hooks the listeners. Safe to call again.
+     *
+     * @param listening run on the server thread when the hook succeeds only on a later attempt
+     */
+    static synchronized void start(RouteVerifier verifier, Runnable listening) {
         if (service != null) return;
         service = new GamePortPackService(verifier::observe);
         if (hook() > 0) return;
@@ -45,7 +49,14 @@ final class GamePortHosting {
 
             @Override
             public void run() {
-                if (service == null || hook() > 0 || ++attempts >= MAX_RETRIES) cancelRetry();
+                if (service == null) {
+                    cancelRetry();
+                } else if (hook() > 0) {
+                    cancelRetry();
+                    listening.run();
+                } else if (++attempts >= MAX_RETRIES) {
+                    cancelRetry();
+                }
             }
         }, 1L, RETRY_PERIOD_TICKS);
     }
