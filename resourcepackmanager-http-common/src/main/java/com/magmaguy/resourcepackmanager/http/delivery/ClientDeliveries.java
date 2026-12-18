@@ -74,6 +74,10 @@ public final class ClientDeliveries {
         String sha1;
         List<Route> routes = List.of();
         final Set<String> failedRoutes = new HashSet<>();
+        /** URLs of the routes that failed: the same endpoint under another route id has failed as well. */
+        final Set<String> failedUrls = new HashSet<>();
+        /** {@link #sends} when the owner was last asked for another route, or -1. */
+        int exhaustedAtSends = -1;
         Route current;
         Phase phase = Phase.OFFERED;
         int sends;
@@ -116,18 +120,22 @@ public final class ClientDeliveries {
         if (samePack && automatic
                 && (session.phase == Phase.OFFERED || session.phase == Phase.ACCEPTED
                 || session.phase == Phase.DOWNLOADED)
-                && session.current != null && session.sends > 0 && !session.failedRoutes.contains(session.current.id())) {
+                && session.current != null && session.sends > 0 && !failed(session, session.current)) {
             if (contains(routes, session.current.id())) {
-                // The same pack is already on its way on a route that is still valid.
+                // The same pack is already on its way on a route that is still valid. The list is kept all the
+                // same: a route that appeared since is what the client falls back on if this download fails.
+                session.routes = List.copyOf(routes);
+                session.packSize = packSize;
                 return new NoAction();
             }
             // A route can come back under another id for the same URL: a player's own address is confirmed
             // first, then the server's address turns out to be that very endpoint. The client is fetching the
             // same bytes from the same place, so the download in progress carries on under the route's new id.
-            Route renamed = sameUrl(routes, session.current, session.failedRoutes);
+            Route renamed = sameUrl(routes, session.current, session);
             if (renamed != null) {
                 session.current = renamed;
                 session.routes = List.copyOf(routes);
+                session.packSize = packSize;
                 return new NoAction();
             }
         }
@@ -273,6 +281,7 @@ public final class ClientDeliveries {
 
     private Decision routeFailed(UUID player, Session session, long nowMillis, String failure) {
         session.failedRoutes.add(session.current.id());
+        if (session.current.url() != null) session.failedUrls.add(session.current.url());
         return next(player, session, nowMillis, failure);
     }
 
@@ -282,7 +291,7 @@ public final class ClientDeliveries {
             return new Stop("delivery failed " + session.sends + " times", true);
         }
         for (Route route : session.routes) {
-            if (!session.failedRoutes.contains(route.id())) {
+            if (!failed(session, route)) {
                 session.sameRouteRetries = 0;
                 return send(session, route, nowMillis, reason);
             }
@@ -292,6 +301,7 @@ public final class ClientDeliveries {
         // connection or a client still settling after join.
         if (!session.askedForAlternate) {
             session.askedForAlternate = true;
+            session.exhaustedAtSends = session.sends;
             return new Exhausted(reason);
         }
         return retry(session, nowMillis, reason);
@@ -311,6 +321,9 @@ public final class ClientDeliveries {
     public synchronized Decision retryLast(UUID player, long nowMillis) {
         Session session = sessions.get(player);
         if (session == null || session.current == null) return new NoAction();
+        // The owner comes back some time after it was asked. If the pack went out again in between, on a route
+        // that turned up meanwhile, that is the delivery now, and this retry would be one send too many.
+        if (session.sends != session.exhaustedAtSends) return new NoAction();
         return retry(session, nowMillis, "no other route");
     }
 
@@ -338,12 +351,18 @@ public final class ClientDeliveries {
     }
 
     /** The first route with the URL of {@code current} that has not failed for this client, or null. */
-    private static Route sameUrl(List<Route> routes, Route current, Set<String> failedRoutes) {
+    private static Route sameUrl(List<Route> routes, Route current, Session session) {
         if (current.url() == null) return null;
         for (Route route : routes) {
-            if (current.url().equals(route.url()) && !failedRoutes.contains(route.id())) return route;
+            if (current.url().equals(route.url()) && !failed(session, route)) return route;
         }
         return null;
+    }
+
+    /** Whether this route, or another route to the same URL, has failed for this client. */
+    private static boolean failed(Session session, Route route) {
+        return session.failedRoutes.contains(route.id())
+                || route.url() != null && session.failedUrls.contains(route.url());
     }
 
     private Counters counter(Route route) {

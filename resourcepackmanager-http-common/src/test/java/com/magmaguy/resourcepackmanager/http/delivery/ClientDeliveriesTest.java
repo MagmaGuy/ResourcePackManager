@@ -135,15 +135,54 @@ class ClientDeliveriesTest {
         }
     }
 
+    /** A route that failed has failed whatever it is called: its URL is not sent again as if it were new. */
     @Test
-    void aUrlThatAlreadyFailedUnderItsNewIdIsNotTakenForTheDownloadInProgress() {
+    void aUrlThatFailedIsNotTriedAgainUnderAnotherRouteId() {
         Route byAddress = new Route("address:http://a", "player's address", SAME_PORT.url(), true);
-        assertEquals(SAME_PORT, assertInstanceOf(Send.class,
-                deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT, byAddress), true, 0)).route());
-        assertEquals(byAddress, assertInstanceOf(Send.class, status("FAILED_DOWNLOAD")).route());
+        assertInstanceOf(Send.class, deliveries.offer(player, SHA, SIZE, List.of(byAddress), true, 0));
+        assertInstanceOf(Exhausted.class, status("FAILED_DOWNLOAD"));
 
-        // The address route goes away; the only other name for its URL is the one that failed.
-        assertInstanceOf(Send.class, deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT, REMOTE), true, 2_000L));
+        // The server's own address is confirmed afterwards: the same URL under another id, and a second route.
+        Send next = assertInstanceOf(Send.class,
+                deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT, REMOTE), true, 1_000L));
+        assertEquals(REMOTE, next.route());
+
+        // Two names for one URL in the same list fail together too.
+        ClientDeliveries both = new ClientDeliveries();
+        assertEquals(SAME_PORT, assertInstanceOf(Send.class,
+                both.offer(player, SHA, SIZE, List.of(SAME_PORT, byAddress, REMOTE), true, 0)).route());
+        assertEquals(REMOTE, assertInstanceOf(Send.class, both.status(player, "Steve", "FAILED_DOWNLOAD", 100L)).route());
+    }
+
+    /** A route that turns up while a download is in progress is there to fall back on when that download fails. */
+    @Test
+    void aRouteAddedDuringADownloadIsUsedWhenThatDownloadFails() {
+        assertInstanceOf(Send.class, deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT), true, 0));
+        assertInstanceOf(NoAction.class, deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT, REMOTE), true, 100L));
+
+        assertEquals(REMOTE, assertInstanceOf(Send.class, status("FAILED_DOWNLOAD")).route());
+    }
+
+    /**
+     * Every route failed and the owner went to prepare another. Before it comes back to retry, a new offer sends the
+     * pack on a route that appeared meanwhile. The owner's retry is then about a delivery that has moved on.
+     */
+    @Test
+    void aRetryForAnExhaustedDeliveryIsDroppedOnceAnotherSendWentOut() {
+        for (String reached : new String[]{"OFFERED", "ACCEPTED", "SUCCESSFULLY_LOADED"}) {
+            ClientDeliveries fresh = new ClientDeliveries();
+            assertInstanceOf(Send.class, fresh.offer(player, SHA, SIZE, List.of(SAME_PORT), true, 0));
+            assertInstanceOf(Exhausted.class, fresh.status(player, "Steve", "FAILED_DOWNLOAD", 100L));
+            assertEquals(REMOTE, assertInstanceOf(Send.class,
+                    fresh.offer(player, SHA, SIZE, List.of(SAME_PORT, REMOTE), true, 1_000L)).route());
+            if (!reached.equals("OFFERED")) fresh.status(player, "Steve", "ACCEPTED", 1_100L);
+            if (reached.equals("SUCCESSFULLY_LOADED")) {
+                fresh.status(player, "Steve", "DOWNLOADED", 1_200L);
+                fresh.status(player, "Steve", "SUCCESSFULLY_LOADED", 1_300L);
+            }
+
+            assertInstanceOf(NoAction.class, fresh.retryLast(player, 2_000L), reached);
+        }
     }
 
     @Test
