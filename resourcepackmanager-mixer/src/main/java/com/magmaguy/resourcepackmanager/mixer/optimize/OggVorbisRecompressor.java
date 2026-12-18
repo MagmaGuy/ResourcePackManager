@@ -42,6 +42,11 @@ public final class OggVorbisRecompressor {
     private static final int MINIMUM_RATE = 40_000;
     private static final int MAXIMUM_RATE = 50_000;
     private static final int ENCODER_BLOCK = 1024;
+    /**
+     * Most decoded samples, all channels together, held for one track: 64 MiB as floats, a little under three
+     * minutes of 48 kHz stereo. A longer track is published as it came.
+     */
+    static final long MAX_DECODED_SAMPLES = 1L << 24;
     /** One track at a time: a minute of stereo audio is tens of megabytes as samples. */
     private static final Object LOCK = new Object();
 
@@ -58,19 +63,27 @@ public final class OggVorbisRecompressor {
      * @return a smaller stream of the same music, or {@code ogg} itself when it is left alone
      */
     public static byte[] recompress(byte[] ogg) {
+        return recompress(ogg, MAX_DECODED_SAMPLES);
+    }
+
+    static byte[] recompress(byte[] ogg, long maxSamples) {
         if (ogg == null || ogg.length < 4 || ogg[0] != 'O' || ogg[1] != 'g' || ogg[2] != 'g' || ogg[3] != 'S') return ogg;
-        if (plainlyOutOfScope(ogg)) return ogg;
+        if (plainlyOutOfScope(ogg, maxSamples)) return ogg;
         synchronized (LOCK) {
             try {
-                Audio audio = decode(ogg);
+                Audio audio = decode(ogg, maxSamples);
                 if (audio == null || audio.channels() != 2) return ogg;
                 if (audio.sampleRate() < MINIMUM_RATE || audio.sampleRate() > MAXIMUM_RATE) return ogg;
                 if (audio.samples() < MINIMUM_SECONDS * audio.sampleRate()) return ogg;
                 byte[] candidate = encode(audio);
                 if (candidate == null || candidate.length > ogg.length * REQUIRED_RATIO) return ogg;
-                Audio check = decode(candidate);
-                boolean sameShape = check != null && check.channels() == audio.channels()
-                        && check.sampleRate() == audio.sampleRate() && check.samples() == audio.samples();
+                int channels = audio.channels();
+                int sampleRate = audio.sampleRate();
+                int samples = audio.samples();
+                audio = null; // the check below decodes a second copy; never hold both
+                Audio check = decode(candidate, maxSamples);
+                boolean sameShape = check != null && check.channels() == channels
+                        && check.sampleRate() == sampleRate && check.samples() == samples;
                 return sameShape ? candidate : ogg;
             } catch (RuntimeException | OutOfMemoryError unusable) {
                 return ogg;
@@ -82,7 +95,7 @@ public final class OggVorbisRecompressor {
      * Reads the shape of the stream from its first and last pages, without decoding, to turn away the many short or
      * mono sounds of a pack quickly. Anything it cannot read this way is left for the full decode to judge.
      */
-    private static boolean plainlyOutOfScope(byte[] ogg) {
+    static boolean plainlyOutOfScope(byte[] ogg, long maxSamples) {
         // First page: 27 header bytes, the segment table, then the identification packet "\1vorbis".
         if (ogg.length < 58) return false;
         int packet = 27 + (ogg[26] & 0xFF);
@@ -94,6 +107,7 @@ public final class OggVorbisRecompressor {
         for (int at = ogg.length - 27; at >= 0; at--) {
             if (ogg[at] != 'O' || ogg[at + 1] != 'g' || ogg[at + 2] != 'g' || ogg[at + 3] != 'S') continue;
             long samples = littleEndian(ogg, at + 6, 8);
+            if (samples > 0 && samples > maxSamples / channels) return true;
             return samples > 0 && samples < MINIMUM_SECONDS * rate;
         }
         return false;
@@ -107,14 +121,18 @@ public final class OggVorbisRecompressor {
 
     /** The whole stream as samples, or {@code null} when it is not one plain Vorbis stream that decodes cleanly. */
     static Audio decode(byte[] ogg) {
+        return decode(ogg, MAX_DECODED_SAMPLES);
+    }
+
+    static Audio decode(byte[] ogg, long maxSamples) {
         try {
-            return decodeChecked(ogg);
+            return decodeChecked(ogg, maxSamples);
         } catch (RuntimeException malformed) {
             return null;
         }
     }
 
-    private static Audio decodeChecked(byte[] ogg) {
+    private static Audio decodeChecked(byte[] ogg, long maxSamples) {
         SyncState sync = new SyncState();
         StreamState stream = new StreamState();
         Page page = new Page();
@@ -173,7 +191,7 @@ public final class OggVorbisRecompressor {
                         System.arraycopy(window[0][channel], index[channel], chunk[channel], 0, available);
                     chunks.add(chunk);
                     samples += available;
-                    if (samples > Integer.MAX_VALUE - 8) return null;
+                    if (samples > Integer.MAX_VALUE - 8 || samples > maxSamples / info.channels) return null;
                     dsp.synthesis_read(available);
                 }
             }

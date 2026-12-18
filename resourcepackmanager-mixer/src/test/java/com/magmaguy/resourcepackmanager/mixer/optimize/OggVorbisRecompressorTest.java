@@ -7,6 +7,7 @@ import java.io.InputStream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -104,6 +105,32 @@ final class OggVorbisRecompressorTest {
         byte[] source = fixture("stereo48_tones.ogg");
 
         assertArrayEquals(OggVorbisRecompressor.recompress(source), OggVorbisRecompressor.recompress(source.clone()));
+    }
+
+    @Test
+    void aTrackLongerThanTheDecodeBudgetIsLeftAloneBeforeDecoding() throws Exception {
+        byte[] source = fixture("stereo48_tones.ogg");
+        long samples = 12L * 48000 * 2;
+
+        assertTrue(OggVorbisRecompressor.plainlyOutOfScope(source, samples - 1),
+                "its last page says it holds more samples than the budget");
+        assertSame(source, OggVorbisRecompressor.recompress(source, samples - 1));
+    }
+
+    @Test
+    void decodingStopsOnceTheBudgetIsReached() throws Exception {
+        byte[] source = fixture("stereo48_tones.ogg");
+
+        assertNull(OggVorbisRecompressor.decode(source, 12L * 48000 * 2 - 1));
+        assertNotNull(OggVorbisRecompressor.decode(source, 12L * 48000 * 2));
+    }
+
+    @Test
+    void theDefaultBudgetHoldsATrackOfAFewMinutesAndNoMore() {
+        assertTrue(OggVorbisRecompressor.MAX_DECODED_SAMPLES >= 2L * 48000 * 150,
+                "two and a half minutes of 48 kHz stereo must still be compressed");
+        assertTrue(OggVorbisRecompressor.MAX_DECODED_SAMPLES * Float.BYTES <= 64L * 1024 * 1024,
+                "one decoded copy stays within 64 MiB");
     }
 
     static byte[] fixture(String name) throws Exception {
