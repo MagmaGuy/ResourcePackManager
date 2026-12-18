@@ -417,7 +417,7 @@ public class Mix {
      */
     static String outputRevision(boolean optimizedJavaPack, boolean compressedSounds) {
         if (!optimizedJavaPack) return MIXER_OUTPUT_REVISION;
-        return MIXER_OUTPUT_REVISION + "+optimized-v2" + (compressedSounds ? "+sounds-v1" : "");
+        return MIXER_OUTPUT_REVISION + "+optimized-v3" + (compressedSounds ? "+sounds-v1" : "");
     }
 
     static String calculateInputFingerprint(List<File> inputs,
