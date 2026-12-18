@@ -487,6 +487,32 @@ public class AutoHost {
         hostRoutes.prepare(claimed);
     }
 
+    /** Waiting players a finished address check gives a route to. */
+    static List<UUID> playersToWake(PlayerHostRoutes.Entry checked, java.util.Collection<UUID> waiting,
+                                    Map<UUID, HostPort> hosts) {
+        if (checked == null || checked.trust() != PlayerHostRoutes.Trust.TRUSTED) return List.of();
+        List<UUID> woken = new ArrayList<>();
+        for (UUID id : waiting) {
+            if (checked.address().equals(hosts.get(id))) woken.add(id);
+        }
+        return woken;
+    }
+
+    /**
+     * A player who joined while their address was being checked found no route and waits in
+     * {@link #awaitingPack}. Once the check confirms the address, they are offered the pack on it.
+     */
+    private static void addressChecked(PlayerHostRoutes.Entry checked) {
+        if (ResourcePackManager.plugin == null || !ResourcePackManager.plugin.isEnabled()) return;
+        if (playersToWake(checked, awaitingPack, playerHosts).isEmpty()) return;
+        Bukkit.getScheduler().runTask(ResourcePackManager.plugin, () -> {
+            for (UUID id : playersToWake(checked, Set.copyOf(awaitingPack), playerHosts)) {
+                Player player = Bukkit.getPlayer(id);
+                if (player != null && player.isOnline() && awaitingPack.contains(id)) sendResourcePack(player);
+            }
+        });
+    }
+
     /**
      * {@code host:port} of the self-hosted route in use. It passed this server's own checks or
      * was set by the admin, so a player who names the same address needs no further check.
@@ -2174,6 +2200,7 @@ public class AutoHost {
                         new com.magmaguy.resourcepackmanager.http.delivery.LocalListeners(
                                 GamePortHosting::boundAddresses),
                         AutoHost::confirmedRouteAuthorities);
+                playerHostRoutes.setOnChecked(AutoHost::addressChecked);
             }
         } else {
             GamePortHosting.stop();
