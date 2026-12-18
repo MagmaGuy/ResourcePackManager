@@ -159,17 +159,34 @@ public final class ParallelZipWriter {
     public static void writeOptimized(List<Entry> entries, OutputStream out,
                                       BooleanSupplier cancellationRequested,
                                       SoundCompression sounds) throws IOException {
-        write(entries, out, cancellationRequested, true, sounds);
+        write(entries, out, cancellationRequested, true, sounds, true);
+    }
+
+    /**
+     * The layout of {@link #writeOptimized(List, OutputStream, BooleanSupplier)} for a tree whose PNG
+     * files were already recompressed by {@link com.magmaguy.resourcepackmanager.mixer.optimize.PngOptimizer}:
+     * every entry, PNG or not, is stored with its bytes unchanged. Decoding those PNGs a second time
+     * would only cost time, as the optimizer cannot shrink its own output.
+     */
+    public static void writeOptimizedAsIs(List<Entry> entries, OutputStream out,
+                                          BooleanSupplier cancellationRequested) throws IOException {
+        write(entries, out, cancellationRequested, true, null, false);
     }
 
     private static void write(List<Entry> entries, OutputStream out, BooleanSupplier cancellationRequested,
                               boolean optimized, SoundCompression sounds) throws IOException {
+        write(entries, out, cancellationRequested, optimized, sounds, true);
+    }
+
+    private static void write(List<Entry> entries, OutputStream out, BooleanSupplier cancellationRequested,
+                              boolean optimized, SoundCompression sounds, boolean recompressPng) throws IOException {
         checkCancelled(cancellationRequested);
         CountingOutputStream counting = new CountingOutputStream(out);
         List<CentralRecord> central = new ArrayList<>(entries.size());
 
         if (!entries.isEmpty()) {
-            compressAndSplice(entries, counting, central, cancellationRequested, optimized, sounds);
+            compressAndSplice(entries, counting, central, cancellationRequested, optimized, sounds,
+                    recompressPng);
         }
 
         checkCancelled(cancellationRequested);
@@ -185,7 +202,8 @@ public final class ParallelZipWriter {
     private static void compressAndSplice(List<Entry> entries, CountingOutputStream out,
                                           List<CentralRecord> central,
                                           BooleanSupplier cancellationRequested,
-                                          boolean optimized, SoundCompression sounds) throws IOException {
+                                          boolean optimized, SoundCompression sounds,
+                                          boolean recompressPng) throws IOException {
         try (CompressionOperation operation = new CompressionOperation(
                 Math.min(MAX_WORKERS, entries.size()))) {
             ArrayDeque<PendingCompression> inFlight =
@@ -203,7 +221,7 @@ public final class ParallelZipWriter {
                         break;
                     }
                     Future<Compressed> future = operation.submit(optimized && !plan.directToDisk()
-                            ? optimizedTask(entry, cancellationRequested, sounds)
+                            ? optimizedTask(entry, cancellationRequested, sounds, recompressPng)
                             : compressionTask(entry, plan, operation.tempDirectory(),
                                     cancellationRequested, optimized));
                     inFlight.add(new PendingCompression(future, plan.reservedBytes()));
@@ -250,11 +268,11 @@ public final class ParallelZipWriter {
      * the strongest level, and keep the raw bytes instead when deflating gains nothing.
      */
     private static Callable<Compressed> optimizedTask(Entry entry, BooleanSupplier cancellationRequested,
-                                                      SoundCompression sounds) {
+                                                      SoundCompression sounds, boolean recompressPng) {
         return () -> {
             checkCancelled(cancellationRequested);
             byte[] content = Files.readAllBytes(entry.file());
-            if (entry.name().regionMatches(true, entry.name().length() - 4, ".png", 0, 4)) {
+            if (recompressPng && entry.name().regionMatches(true, entry.name().length() - 4, ".png", 0, 4)) {
                 content = PngOptimizer.optimize(content);
                 checkCancelled(cancellationRequested);
             } else if (sounds != null && entry.name().regionMatches(true, entry.name().length() - 4, ".ogg", 0, 4)) {
