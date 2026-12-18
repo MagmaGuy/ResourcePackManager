@@ -202,6 +202,7 @@ public final class RspmVelocityPlugin {
                 },
                 config.javaPackDelivery());
         if (javaDelivery.enabled()) {
+            javaDelivery.setProxyProtocolListener(() -> VelocityListenerHook.proxyProtocol(proxy));
             String failure = VelocityListenerHook.attach(proxy, javaDelivery.service());
             javaDelivery.listenerHooked(failure == null, failure);
             javaDelivery.setOnBackendPackChanged(backend -> proxy.getAllPlayers().forEach(player ->

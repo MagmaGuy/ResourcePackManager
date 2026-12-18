@@ -24,6 +24,22 @@ final class VelocityListenerHook {
     private VelocityListenerHook() {
     }
 
+    /**
+     * Whether Velocity's listener uses the PROXY protocol ({@code haproxy-protocol} in
+     * velocity.toml). The setting is not part of the API; its accessor is reached by name and read
+     * each time, so {@code /velocity reload} counts. False when it cannot be read, in which case the
+     * decoder on the listener's connections tells pack hosting the same thing.
+     */
+    static boolean proxyProtocol(ProxyServer proxy) {
+        try {
+            Object configuration = proxy.getConfiguration();
+            Object enabled = configuration.getClass().getMethod("isProxyProtocol").invoke(configuration);
+            return Boolean.TRUE.equals(enabled);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unreadable) {
+            return false;
+        }
+    }
+
     /** @return null when attached, otherwise the reason it could not be */
     @SuppressWarnings("unchecked")
     static String attach(ProxyServer proxy, GamePortPackService service) {

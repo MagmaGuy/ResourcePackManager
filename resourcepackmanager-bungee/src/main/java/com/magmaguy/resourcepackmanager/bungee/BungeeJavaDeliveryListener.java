@@ -70,6 +70,7 @@ public final class BungeeJavaDeliveryListener implements Listener {
             }
         });
         delivery.service().setHttpConnectionListener(this::releaseFromLoginThrottle);
+        delivery.setProxyProtocolListener(this::proxyProtocol);
         attachTask = plugin.getProxy().getScheduler().schedule(plugin, this::attach, 1, 2, TimeUnit.SECONDS);
     }
 
@@ -167,6 +168,21 @@ public final class BungeeJavaDeliveryListener implements Listener {
             if (listener.getSocketAddress() instanceof InetSocketAddress address) return address.getPort();
         }
         return -1;
+    }
+
+    /**
+     * Whether the listener players connect to, the one {@link #listenerPort()} names, uses the PROXY
+     * protocol ({@code proxy_protocol} in config.yml).
+     */
+    boolean proxyProtocol() {
+        try {
+            for (ListenerInfo listener : plugin.getProxy().getConfig().getListeners()) {
+                if (listener.getSocketAddress() instanceof InetSocketAddress) return listener.isProxyProtocol();
+            }
+        } catch (RuntimeException | LinkageError unreadable) {
+            // An older or different build: the decoder on the listener's connections still tells.
+        }
+        return false;
     }
 
     @EventHandler

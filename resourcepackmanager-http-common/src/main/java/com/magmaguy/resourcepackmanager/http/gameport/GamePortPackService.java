@@ -89,6 +89,7 @@ public final class GamePortPackService implements AutoCloseable {
 
     private final Map<String, PackEntry> packs = new ConcurrentHashMap<>();
     private final Map<InetAddress, AtomicInteger> perAddress = new ConcurrentHashMap<>();
+    private final Set<Integer> proxyProtocolPorts = ConcurrentHashMap.newKeySet();
     private final Map<UUID, AtomicLong> activeByPlayer = new ConcurrentHashMap<>();
     /** By player, oldest first; guards {@link #playersByToken} too. */
     private final java.util.LinkedHashMap<UUID, Delivery> deliveries = new java.util.LinkedHashMap<>();
@@ -121,6 +122,22 @@ public final class GamePortPackService implements AutoCloseable {
                     return thread;
                 },
                 new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    /**
+     * Whether a connection accepted on this local port went through a PROXY-protocol decoder. Such
+     * a listener only accepts connections that start with a PROXY header, which a front-end in
+     * front of it adds; a request sent to it directly is refused by the platform's decoder.
+     */
+    public boolean proxyProtocolSeenOn(int port) {
+        return proxyProtocolPorts.contains(port);
+    }
+
+    /** Told by a sniffer whose connection has a PROXY-protocol decoder. */
+    void proxyProtocolSeen(java.net.SocketAddress local) {
+        if (local instanceof java.net.InetSocketAddress inet && proxyProtocolPorts.size() < 64) {
+            proxyProtocolPorts.add(inet.getPort());
+        }
     }
 
     /** A new handler for one accepted connection. */

@@ -290,7 +290,13 @@ public final class ProxyStatusRenderer {
         } else {
             line.accept("&7Serving on the proxy's port: &a" + javaDelivery.listenerPort());
         }
-        if (javaDelivery.publicCheck() == null) {
+        if (javaDelivery.proxyProtocol()) {
+            line.accept("&7Outside check: &enot checked directly &7(this proxy's port only accepts connections"
+                    + " through a front-end that adds the PROXY header, so a direct request cannot reach RSPM)");
+            line.accept("&7  Players are offered the pack on the address they joined with once that address");
+            line.accept("&7  passes its check (Player addresses below). An address that fails means the front-end");
+            line.accept("&7  there does not pass web (HTTP) requests on; those players get their backend's route.");
+        } else if (javaDelivery.publicCheck() == null) {
             line.accept("&7Outside check: &8(not run yet)");
         } else {
             String colour = switch (javaDelivery.publicCheck().outcome()) {

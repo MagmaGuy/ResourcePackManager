@@ -391,6 +391,109 @@ class JavaPackDeliveryTest {
         }
     }
 
+    // ------------------------------------------------------------------
+    // A listener that only accepts connections carrying a PROXY header
+    // ------------------------------------------------------------------
+
+    private static ProxyLogger recording(List<String> lines) {
+        return new ProxyLogger() {
+            @Override
+            public void info(String message) {
+                lines.add(message);
+            }
+
+            @Override
+            public void warn(String message) {
+                lines.add(message);
+            }
+
+            @Override
+            public void warn(String message, Throwable t) {
+                lines.add(message);
+            }
+        };
+    }
+
+    @Test
+    void aProxyProtocolListenerIsNotCheckedDirectlyFromOutside() throws Exception {
+        List<String> logged = new CopyOnWriteArrayList<>();
+        JavaPackDelivery behindFrontEnd = new JavaPackDelivery(recording(logged), (task, delay, interval) -> () -> { },
+                () -> List.copyOf(backends), () -> 0, List::of, tempDir.resolve("front").toFile(), KEY,
+                () -> proxyPort, () -> List.of((InetSocketAddress) listener.localAddress()), true);
+        try {
+            behindFrontEnd.setProxyProtocolListener(() -> true);
+            behindFrontEnd.listenerHooked(true, null);
+            java.util.concurrent.atomic.AtomicInteger asked = new java.util.concurrent.atomic.AtomicInteger();
+            behindFrontEnd.publicIpSource = () -> {
+                asked.incrementAndGet();
+                return java.util.Optional.of("127.0.0.1");
+            };
+            behindFrontEnd.publicPortProbe = url -> {
+                asked.incrementAndGet();
+                return new com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.ProbeResult(false, 0, 3,
+                        "FETCH_FAILED");
+            };
+            addBackend("lobby", writePack("a.zip", 1, 50_000));
+            behindFrontEnd.poll();
+            behindFrontEnd.poll();
+
+            assertEquals(0, asked.get(), "a direct request can only make the PROXY decoder throw");
+            JavaPackDelivery.Snapshot snapshot = behindFrontEnd.snapshot();
+            assertTrue(snapshot.proxyProtocol());
+            assertNull(snapshot.publicBase());
+            assertEquals(com.magmaguy.resourcepackmanager.http.delivery.RouteVerifier.Outcome.UNKNOWN,
+                    snapshot.publicCheck().outcome());
+            assertTrue(snapshot.publicCheck().detail().contains("PROXY header"), snapshot.publicCheck().detail());
+            assertEquals(com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.NOT_VERIFIED,
+                    behindFrontEnd.ownPortState(), "no address on the proxy's port serves every player");
+            List<String> said = logged.stream().filter(line -> line.contains("PROXY header")).toList();
+            assertEquals(1, said.size(), "said once: " + logged);
+            assertFalse(said.get(0).contains("filter or tunnel"), said.get(0));
+            assertTrue(logged.stream().noneMatch(line -> line.contains("does not carry HTTP")
+                    || line.contains("answers no web request")), logged.toString());
+        } finally {
+            behindFrontEnd.stop();
+        }
+    }
+
+    @Test
+    void aListenerSeenRequiringTheHeaderIsNotCheckedDirectlyEither() throws Exception {
+        // The platform's setting could not be read, but the listener's connections show the decoder.
+        Channel frontEnded = new ServerBootstrap().group(group).channel(NioServerSocketChannel.class)
+                .childHandler(new ChannelInitializer<Channel>() {
+                    @Override
+                    protected void initChannel(Channel channel) {
+                        channel.pipeline().addLast(new io.netty.handler.codec.haproxy.HAProxyMessageDecoder());
+                        channel.pipeline().addLast(new ChannelInboundHandlerAdapter());
+                    }
+                }).bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
+        try {
+            assertTrue(ServerChannelInjector.inject(frontEnded, delivery.service()));
+            proxyPort = ((InetSocketAddress) frontEnded.localAddress()).getPort();
+            java.util.concurrent.atomic.AtomicInteger asked = new java.util.concurrent.atomic.AtomicInteger();
+            delivery.publicIpSource = () -> {
+                asked.incrementAndGet();
+                return java.util.Optional.of("127.0.0.1");
+            };
+            delivery.publicPortProbe = url -> {
+                asked.incrementAndGet();
+                return new com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.ProbeResult(false, 0, 3,
+                        "FETCH_FAILED");
+            };
+            try (java.net.Socket player = new java.net.Socket("127.0.0.1", proxyPort)) {
+                player.getOutputStream().write("PROXY TCP4 203.0.113.7 198.51.100.2 51000 25565\r\n\u0010\u0000"
+                        .getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+                player.getOutputStream().flush();
+                waitFor(() -> delivery.service().proxyProtocolSeenOn(proxyPort));
+            }
+            delivery.poll();
+            assertEquals(0, asked.get());
+            assertTrue(delivery.snapshot().proxyProtocol());
+        } finally {
+            frontEnded.close().sync();
+        }
+    }
+
     @Test
     void etagParsingAcceptsOnlyOurOwnForm() {
         String sha = "0123456789abcdef0123456789abcdef01234567";

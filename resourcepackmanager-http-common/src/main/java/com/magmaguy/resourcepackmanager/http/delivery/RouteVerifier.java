@@ -97,6 +97,18 @@ public final class RouteVerifier {
      * @param urlForNonce builds the URL to request from a fresh one-time value
      */
     public Result verifyFromOutside(Function<String, String> urlForNonce, OutsideProbe probe) {
+        return verifyFromOutside(urlForNonce, probe, false);
+    }
+
+    /**
+     * As {@link #verifyFromOutside(Function, OutsideProbe)}, for an address that leads through a
+     * front-end to a listener that only accepts connections carrying a PROXY header.
+     *
+     * @param throughFrontEnd whether this server's listener requires the PROXY header, so that an
+     *                        outside request can only reach it through the front-end at the address
+     */
+    public Result verifyFromOutside(Function<String, String> urlForNonce, OutsideProbe probe,
+                                    boolean throughFrontEnd) {
         if (probe == null) return result(Outcome.UNKNOWN, "no outside check is available");
         String nonce = newNonce();
         CountDownLatch latch = new CountDownLatch(1);
@@ -110,7 +122,7 @@ public final class RouteVerifier {
                         + detail(failure.getMessage()));
             }
             boolean observed = await(latch);
-            return classify(answer, observed);
+            return classify(answer, observed, throughFrontEnd);
         } finally {
             pending.remove(nonce);
         }
@@ -145,6 +157,12 @@ public final class RouteVerifier {
 
     /** The decision itself, separated from I/O so every combination can be tested. */
     public static Result classify(MagmaguyRspClient.ProbeResult answer, boolean observedHere) {
+        return classify(answer, observedHere, false);
+    }
+
+    /** @param throughFrontEnd see {@link #verifyFromOutside(Function, OutsideProbe, boolean)} */
+    public static Result classify(MagmaguyRspClient.ProbeResult answer, boolean observedHere,
+                                  boolean throughFrontEnd) {
         if (answer == null) return result(Outcome.UNKNOWN, "the outside check returned nothing");
         String reason = answer.reasonOrNull();
         boolean ok = answer.reachable() && (answer.status() == 200 || answer.status() == 206);
@@ -162,8 +180,11 @@ public final class RouteVerifier {
                     "no answer from outside: the port is closed, filtered or not forwarded");
             case "CONNECT_FAILED" -> result(Outcome.BLOCKED,
                     "connection refused from outside: nothing listens on that address and port");
-            case "FETCH_FAILED" -> result(Outcome.BLOCKED,
-                    "the port opens from outside but answers no web request: a filter or tunnel in front of it"
+            case "FETCH_FAILED" -> result(Outcome.BLOCKED, throughFrontEnd
+                    ? "the front-end at this address accepts connections but passes no web request on; it may"
+                            + " forward only Minecraft traffic. This server's port only accepts connections that"
+                            + " carry the PROXY header the front-end adds, so downloads have to come through it too"
+                    : "the port opens from outside but answers no web request: a filter or tunnel in front of it"
                             + " may pass only Minecraft, or another proxy plugin takes the connections first");
             case "ENOTFOUND" -> result(Outcome.BLOCKED, "the host name does not resolve");
             case "PRIVATE_HOST_REJECTED" -> result(Outcome.BLOCKED, "the address is not a public one");

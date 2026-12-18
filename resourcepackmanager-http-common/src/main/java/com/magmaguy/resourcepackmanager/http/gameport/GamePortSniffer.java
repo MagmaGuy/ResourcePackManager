@@ -36,6 +36,13 @@ import java.util.concurrent.TimeUnit;
  * <p>An HTTP connection has every other handler removed and is answered
  * entirely here. File reads run on the service's own threads; the network
  * threads only write buffers that are already in memory.</p>
+ *
+ * <p>On a listener that uses the PROXY protocol the platform puts a PROXY-header
+ * decoder on each connection: Velocity and Paper after this handler, BungeeCord
+ * ahead of it. Either way this handler compares the bytes that follow the
+ * header, passes the decoded header on to the platform, and tells the service
+ * that the listener only accepts connections a front-end sends with a header.
+ * A connection without one is left to the platform's decoder to refuse.</p>
  */
 final class GamePortSniffer extends ChannelInboundHandlerAdapter {
 
@@ -43,12 +50,17 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
     private static final byte[] GET = "GET ".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] HEAD = "HEAD ".getBytes(StandardCharsets.US_ASCII);
     private static final String HAPROXY_DECODER = "HAProxyMessageDecoder";
+    private static final String HAPROXY_MESSAGE = "HAProxyMessage";
     /** The longest request head accepted, with its blank-line terminator. */
     private static final int REQUEST_CAPACITY = GamePortPackService.MAX_REQUEST_BYTES + 4;
 
     private final GamePortPackService service;
-    /** True once this instance was placed behind a PROXY-protocol decoder. */
-    private final boolean behindProxyProtocol;
+    /**
+     * True once a PROXY-protocol decoder is known to come before this handler. Every connection
+     * then arrives from the front-end's address, so the limit per address would hold every player
+     * behind that front-end to one address's share.
+     */
+    private boolean behindProxyProtocol;
     private boolean positionChecked;
     private boolean http;
     private boolean answered;
@@ -80,6 +92,22 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
     }
 
     @Override
+    public void channelActive(ChannelHandlerContext ctx) {
+        // The platform's initializer has run by now, so a PROXY-protocol decoder is in place if the listener has one.
+        boolean beforeSelf = true;
+        for (Map.Entry<String, ChannelHandler> handler : ctx.pipeline()) {
+            if (handler.getValue() == this) {
+                beforeSelf = false;
+            } else if (isProxyProtocolDecoder(handler.getValue())) {
+                service.proxyProtocolSeen(ctx.channel().localAddress());
+                if (beforeSelf) behindProxyProtocol = true;
+                break;
+            }
+        }
+        ctx.fireChannelActive();
+    }
+
+    @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
         if (http) {
             if (msg instanceof ByteBuf buffer) readHttp(ctx, buffer);
@@ -87,6 +115,12 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
             return;
         }
         if (!(msg instanceof ByteBuf buffer)) {
+            if (msg.getClass().getSimpleName().equals(HAPROXY_MESSAGE)) {
+                // A decoded PROXY header: the platform needs it for the player's address, and the
+                // bytes after it are the client's own.
+                behindProxyProtocol = true;
+                service.proxyProtocolSeen(ctx.channel().localAddress());
+            }
             ctx.fireChannelRead(msg);
             return;
         }
@@ -96,6 +130,7 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
             if (decoder != null) {
                 // The PROXY header comes first on this listener. Step behind its decoder so the
                 // first bytes this handler compares are the client's own.
+                service.proxyProtocolSeen(ctx.channel().localAddress());
                 ChannelPipeline pipeline = ctx.pipeline();
                 pipeline.remove(this);
                 pipeline.addAfter(decoder, NAME, new GamePortSniffer(service, true));
@@ -142,11 +177,16 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         for (Map.Entry<String, ChannelHandler> handler : ctx.pipeline()) {
             if (handler.getValue() == this) {
                 afterSelf = true;
-            } else if (afterSelf && handler.getValue().getClass().getSimpleName().equals(HAPROXY_DECODER)) {
+            } else if (afterSelf && isProxyProtocolDecoder(handler.getValue())) {
                 return handler.getKey();
             }
         }
         return null;
+    }
+
+    /** Netty's decoder, by name: the platform supplies the class and this module does not link against it. */
+    private static boolean isProxyProtocolDecoder(ChannelHandler handler) {
+        return handler.getClass().getSimpleName().equals(HAPROXY_DECODER);
     }
 
     private void takeOver(ChannelHandlerContext ctx) {

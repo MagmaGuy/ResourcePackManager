@@ -327,4 +327,58 @@ class PlayerHostRoutesTest {
                 "and a smaller fixed number of outside checks");
         assertTrue(connections.isEmpty());
     }
+
+    // ------------------------------------------------------------------
+    // A listener that only accepts connections carrying a PROXY header
+    // ------------------------------------------------------------------
+
+    @Test
+    void onAProxyProtocolListenerOurOwnListenerIsNeverRequestedDirectly() {
+        PlayerHostRoutes routes = loopbackRoutes();
+        routes.setProxyProtocolListener(() -> true);
+        HostPort ours = HostPort.parse("127.0.0.1", port);
+        routes.prepare(ours);
+        assertNull(routes.trustedBase(ours));
+        assertTrue(connections.isEmpty(), "a direct request would only make the PROXY decoder throw: " + connections);
+        PlayerHostRoutes.Entry entry = routes.snapshot().get(0);
+        assertEquals(PlayerHostRoutes.Trust.UNTRUSTED, entry.trust());
+        assertTrue(entry.detail().contains("PROXY header"), entry.detail());
+    }
+
+    @Test
+    void onAProxyProtocolListenerOurOwnPublicAddressIsLeftToTheOutsideCheck() {
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of(ip("8.8.8.8"))), List.of(), url -> {
+            assertTrue(verifier.observe(url.substring(url.lastIndexOf('-') + 1)));
+            return new ProbeResult(true, 200, 20, null);
+        }, null);
+        routes.setProxyProtocolListener(() -> true);
+        HostPort claim = HostPort.parse("8.8.8.8", port);
+        routes.prepare(claim);
+        assertTrue(connections.isEmpty(), "not requested directly: " + connections);
+        assertEquals(1, outsideUrls.size(), "the outside request goes through whatever adds the header");
+        assertEquals("http://8.8.8.8:" + port, routes.trustedBase(claim));
+    }
+
+    @Test
+    void aFrontEndThatPassesNoWebRequestIsNamedAsTheCause() {
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of()), List.of(),
+                url -> new ProbeResult(false, 0, 3, "FETCH_FAILED"), null);
+        routes.setProxyProtocolListener(() -> true);
+        HostPort claim = HostPort.parse("play.example.com", 25565);
+        routes.prepare(claim);
+        String detail = routes.snapshot().get(0).detail();
+        assertTrue(detail.contains("front-end"), detail);
+        assertTrue(detail.contains("PROXY header"), detail);
+        assertFalse(detail.contains("another proxy plugin"), "no other plugin is involved here: " + detail);
+    }
+
+    @Test
+    void withoutAProxyProtocolListenerTheWordingIsUnchanged() {
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of()), List.of(),
+                url -> new ProbeResult(false, 0, 3, "FETCH_FAILED"), null);
+        HostPort claim = HostPort.parse("play.example.com", 25565);
+        routes.prepare(claim);
+        String detail = routes.snapshot().get(0).detail();
+        assertFalse(detail.contains("PROXY header"), detail);
+    }
 }

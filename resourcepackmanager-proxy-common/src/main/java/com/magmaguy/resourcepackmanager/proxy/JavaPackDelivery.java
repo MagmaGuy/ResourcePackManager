@@ -68,6 +68,8 @@ public final class JavaPackDelivery {
     private static final long PRIMARY_RETRY_MILLIS = 2L * 60L * 1000L;
     private static final long MAX_FETCH_MILLIS = 10L * 60L * 1000L;
     private static final String PACK_ROUTE = "/rspm.zip";
+    static final String PROXY_PROTOCOL_DETAIL = "not checked directly: this proxy's port only accepts connections"
+            + " through a front-end that adds the PROXY header";
 
     /** The proxy's copy of one backend's pack and how the last fetch went. */
     public record BackendPack(String backend, String sha1, long size, long fetchedAtMillis, String lastOutcome,
@@ -78,7 +80,7 @@ public final class JavaPackDelivery {
     public record Snapshot(boolean enabled, boolean listenerHooked, int listenerPort, String hookFailure,
                            String publicBase, RouteVerifier.Result publicCheck, List<BackendPack> packs,
                            GamePortPackService.Stats transfers, List<PlayerHostRoutes.Entry> addresses,
-                           long offersSent) {
+                           long offersSent, boolean proxyProtocol) {
     }
 
     private static final class BackendState {
@@ -115,6 +117,9 @@ public final class JavaPackDelivery {
     private final Set<String> reportedAddresses = ConcurrentHashMap.newKeySet();
     private volatile Consumer<String> onBackendPackChanged = backend -> { };
     private volatile Consumer<HostPort> onAddressChecked = address -> { };
+    private volatile java.util.function.BooleanSupplier proxyProtocolSetting = () -> false;
+    /** Whether the last pass over the proxy's own port found it a PROXY-protocol listener. */
+    private volatile boolean portBehindFrontEnd;
     private volatile boolean listenerHooked;
     private volatile String hookFailure;
     private volatile String publicBase;
@@ -177,6 +182,8 @@ public final class JavaPackDelivery {
         this.hostRoutes = new PlayerHostRoutes(verifier, io, this::probeFromOutside,
                 new com.magmaguy.resourcepackmanager.http.delivery.LocalListeners(boundListeners),
                 this::confirmedAuthorities);
+        // On a PROXY-protocol listener a player's address is confirmed only through its front-end.
+        this.hostRoutes.setProxyProtocolListener(this::proxyProtocol);
         this.hostRoutes.setOnChecked(entry -> {
             // Said once per address: why players who typed it are not served on it.
             if (entry.trust() == PlayerHostRoutes.Trust.UNTRUSTED && reportedAddresses.size() < 64
@@ -224,6 +231,31 @@ public final class JavaPackDelivery {
      */
     public void setOnBackendPackChanged(Consumer<String> listener) {
         this.onBackendPackChanged = listener == null ? backend -> { } : listener;
+    }
+
+    /**
+     * Tells this proxy how to read whether its listener uses the PROXY protocol (Velocity's
+     * {@code haproxy-protocol}, BungeeCord's {@code proxy_protocol}). Read again before each check,
+     * so a reloaded setting counts. A listener whose connections show a PROXY-header decoder counts
+     * as one too, for a platform whose setting cannot be read.
+     */
+    public void setProxyProtocolListener(java.util.function.BooleanSupplier listener) {
+        this.proxyProtocolSetting = listener == null ? () -> false : listener;
+    }
+
+    /**
+     * Whether the proxy's port only accepts connections that a front-end sends with a PROXY header.
+     * A request sent to that port directly, as the outside check of the port would be, is refused by
+     * the platform's decoder, so such a check can never pass.
+     */
+    boolean proxyProtocol() {
+        boolean configured;
+        try {
+            configured = proxyProtocolSetting.getAsBoolean();
+        } catch (RuntimeException unreadable) {
+            configured = false;
+        }
+        return configured || service.proxyProtocolSeenOn(listenerPort.getAsInt());
     }
 
     /** Called with an address once its check finished, so offers that waited on it can be resent. */
@@ -309,7 +341,7 @@ public final class JavaPackDelivery {
                     state.lastOutcome, state.lastOutcomeAtMillis));
         }
         return new Snapshot(enabled(), listenerHooked, listenerPort.getAsInt(), hookFailure, publicBase,
-                publicCheck, packs, service.stats(), hostRoutes.snapshot(), offersSent);
+                publicCheck, packs, service.stats(), hostRoutes.snapshot(), offersSent, proxyProtocol());
     }
 
     // ------------------------------------------------------------------
@@ -562,6 +594,22 @@ public final class JavaPackDelivery {
 
     private void runPublicAddressCheck() {
         nextPublicCheckMillis = System.currentTimeMillis() + PRIMARY_RETRY_MILLIS;
+        if (proxyProtocol()) {
+            // A direct request cannot pass and only makes the platform's decoder log a failure.
+            publicBase = null;
+            publicCheck = new RouteVerifier.Result(RouteVerifier.Outcome.UNKNOWN, PROXY_PROTOCOL_DETAIL,
+                    System.currentTimeMillis());
+            if (!portBehindFrontEnd) {
+                portBehindFrontEnd = true;
+                logger.info("Proxy port check for Java pack delivery: not run. This proxy's listener uses the PROXY"
+                        + " protocol, so its port only accepts connections through a front-end that adds the PROXY"
+                        + " header, and a direct check from outside cannot pass. Players are offered the pack on the"
+                        + " address they joined with once that address passes its check; otherwise their backend's"
+                        + " route is used.");
+            }
+            return;
+        }
+        portBehindFrontEnd = false;
         Optional<String> ip;
         try {
             ip = publicIpSource.get();

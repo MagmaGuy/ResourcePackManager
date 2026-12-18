@@ -31,7 +31,10 @@ import java.util.function.Supplier;
  *       local-network name whose every address qualifies) that is one of this
  *       machine's own addresses on a port a listener of this process is bound
  *       to ({@link LocalListeners}). A request is sent to exactly that address
- *       and must be seen arriving.</li>
+ *       and must be seen arriving. On a listener that uses the PROXY protocol
+ *       nothing is sent: a public address goes to the outside check, whose
+ *       request comes through the same front-end a player's did, and any other
+ *       is not used.</li>
  *   <li><b>Public.</b> A public IP literal or a name shaped like a public DNS
  *       name is never contacted from here. The outside checker requests it from
  *       the Internet under its own restrictions, and the request must be seen
@@ -77,6 +80,7 @@ public final class PlayerHostRoutes {
     private final ArrayDeque<Long> checks = new ArrayDeque<>();
     private final ArrayDeque<Long> outsideChecks = new ArrayDeque<>();
     private volatile java.util.function.Consumer<Entry> onChecked;
+    private volatile java.util.function.BooleanSupplier proxyProtocolListener = () -> false;
 
     /**
      * @param outsideProbe       checks public addresses from the Internet; may be null
@@ -104,6 +108,24 @@ public final class PlayerHostRoutes {
     /** Sets a listener told the outcome of every finished check. Called on the I/O executor. */
     public void setOnChecked(java.util.function.Consumer<Entry> listener) {
         this.onChecked = listener;
+    }
+
+    /**
+     * Says whether this server's listener uses the PROXY protocol. Such a listener only accepts
+     * connections that a front-end sends with a PROXY header, so this server never sends a request
+     * to it directly: the platform's decoder would refuse it and log the failure. Addresses are
+     * then only confirmed by the outside check, whose request goes through the front-end.
+     */
+    public void setProxyProtocolListener(java.util.function.BooleanSupplier listener) {
+        this.proxyProtocolListener = listener == null ? () -> false : listener;
+    }
+
+    private boolean proxyProtocol() {
+        try {
+            return proxyProtocolListener.getAsBoolean();
+        } catch (RuntimeException unreadable) {
+            return false;
+        }
     }
 
     /** Whether a check of this address is still running. */
@@ -259,6 +281,12 @@ public final class PlayerHostRoutes {
             case REFUSE:
                 return entry(address, Trust.UNTRUSTED, plan.detail());
             case LOCAL:
+                if (proxyProtocol()) {
+                    if (plan.outsideAllowed()) return outside(address);
+                    return entry(address, Trust.UNTRUSTED, "this server's own listener, which only accepts"
+                            + " connections that carry a PROXY header from a front-end, so it is not requested"
+                            + " directly");
+                }
                 if (verifier.reachesThisServer(plan.ownListener(), GamePortPackService.VERIFY_PREFIX, transport,
                         SELF_CHECK_TIMEOUT_MILLIS)) {
                     return entry(address, Trust.TRUSTED, "a request to this server's own listener arrived");
@@ -285,7 +313,7 @@ public final class PlayerHostRoutes {
         }
         String base = address.httpBase();
         RouteVerifier.Result result = verifier.verifyFromOutside(
-                nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, outsideProbe);
+                nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, outsideProbe, proxyProtocol());
         return entry(address, result.outcome() == RouteVerifier.Outcome.VERIFIED ? Trust.TRUSTED : Trust.UNTRUSTED,
                 result.detail());
     }
