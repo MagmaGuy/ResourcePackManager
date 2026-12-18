@@ -342,7 +342,7 @@ public class AutoHost {
                     samePort ? GamePortHosting.deliveryUrl(currentSelfUrl, id) : currentSelfUrl, samePort));
         }
         String remoteId = rspUUID;
-        if (remoteId != null && sha1.equals(publishedSHA1)) {
+        if (REMOTE_PUBLICATION.holds(remoteId, sha1)) {
             routes.add(new ClientDeliveries.Route("remote", REMOTE_LABEL, MagmaguyRspClient.BASE_URL + remoteId, false));
         }
         return routes;
@@ -401,7 +401,7 @@ public class AutoHost {
                 && !run.remoteUploadRejected().get()
                 && pack != null && pack.length() <= MagmaguyRspClient.MAX_JAVA_UPLOAD_BYTES
                 && sha1 != null && sha1.equals(Mix.getFinalSHA1())
-                && !(rspUUID != null && sha1.equals(publishedSHA1));
+                && !REMOTE_PUBLICATION.holds(rspUUID, sha1);
     }
 
     /** The server as {@link PackDelivery} sees it. */
@@ -720,10 +720,10 @@ public class AutoHost {
     }
 
     /**
-     * SHA-1 of the pack this JVM last successfully published, used to recognise a reload that
-     * produced a byte-identical pack.
+     * The pack magmaguy.com is known to hold, tied to the session it was confirmed for. Also used to
+     * recognise a reload that produced a byte-identical pack.
      */
-    private static String publishedSHA1 = null;
+    private static final RemotePublication REMOTE_PUBLICATION = new RemotePublication();
 
     public static void initialize() {
         initialize(() -> false);
@@ -767,8 +767,7 @@ public class AutoHost {
                 && !networkModeActive
                 && !DefaultConfig.isSelfHostForce()
                 && selfHostedUrl == null
-                && publishedSHA1 != null
-                && publishedSHA1.equals(Mix.getFinalSHA1())) {
+                && REMOTE_PUBLICATION.holds(rspUUID, Mix.getFinalSHA1())) {
             RSPLogger.detail("Resource pack is unchanged and already hosted; skipping re-registration.");
             LifecycleRun currentRun = lifecycleRun;
             if (currentRun != null) broadcastResourcePackSync(currentRun);
@@ -867,6 +866,7 @@ public class AutoHost {
                         } catch (Exception e) {
                             if (run.active()) {
                                 rspUUID = null;
+                                REMOTE_PUBLICATION.forget();
                                 // With a self-hosted route in use, magmaguy.com was only the second
                                 // route; losing it must not restart hosting or resend the pack.
                                 if (selfHostedUrl == null) {
@@ -981,7 +981,7 @@ public class AutoHost {
             MagmaguyRspClient c = client;
             if (c == null || !run.active()) return false;
             String sha1 = Mix.getFinalSHA1();
-            if (rspUUID != null && sha1 != null && sha1.equals(publishedSHA1)) return true;
+            if (REMOTE_PUBLICATION.holds(rspUUID, sha1)) return true;
 
             Optional<String> initResult;
             try {
@@ -999,6 +999,9 @@ public class AutoHost {
                 RSPLogger.detail("No resource pack found on the server! Uploading resource pack to the server...");
                 return false;
             }
+            // A session opened or resumed here is not known to hold anything, whatever an earlier one was given:
+            // only the check or the upload below says so.
+            REMOTE_PUBLICATION.forget();
             rspUUID = initResult.get();
             DataConfig.setRspUUID(rspUUID);
 
@@ -1007,7 +1010,7 @@ public class AutoHost {
                 if (!run.active()) return false;
                 if (sha1Result.matched()) {
                     RSPLogger.detail("Remote server already has this resource pack!");
-                    publishedSHA1 = sha1;
+                    REMOTE_PUBLICATION.confirmed(rspUUID, sha1);
                     return true;
                 }
                 if (sha1Result.errorOrNull() != null) {
@@ -1406,12 +1409,15 @@ public class AutoHost {
 
     /** @return true when the upload succeeded and magmaguy.com now serves the current pack */
     private static boolean uploadFile(LifecycleRun run) {
-        if (!run.active() || client == null || rspUUID == null) return false;
+        // The session and the pack this upload is for: what gets confirmed below is exactly that pair.
+        String session = rspUUID;
+        String sha1 = Mix.getFinalSHA1();
+        if (!run.active() || client == null || session == null) return false;
         RSPLogger.detail("Uploading resource!");
 
         UploadResult result;
         try {
-            result = client.upload(rspUUID, Mix.getFinalResourcePack(), Mix.getFinalSHA1());
+            result = client.upload(session, Mix.getFinalResourcePack(), sha1);
         } catch (IOException e) {
             if (!run.active()) return false;
             Logger.warn("Failed to communicate with remote server during upload!");
@@ -1423,7 +1429,7 @@ public class AutoHost {
 
         if (result.success()) {
             RSPLogger.detail("Uploaded resource pack for automatic hosting! url: " + result.urlOrNull());
-            publishedSHA1 = Mix.getFinalSHA1();
+            REMOTE_PUBLICATION.confirmed(session, sha1);
             return true;
         }
         handleUploadError(run, result.errorOrNull());
@@ -1438,6 +1444,7 @@ public class AutoHost {
                 // Non-2xx — session may have expired. Reset UUID to trigger re-initialization.
                 // With a self-hosted route in use this was only the second route: drop it quietly.
                 rspUUID = null;
+                REMOTE_PUBLICATION.forget();
                 if (selfHostedUrl == null) done = false;
             }
         } catch (IOException e) {
@@ -1515,7 +1522,7 @@ public class AutoHost {
         // Cleared so that a re-enable does a full registration again. The skip in initialize()
         // assumes the keepAlive task below is still running; leaving this set across a shutdown
         // would skip re-registering and leave the host entry with nothing keeping it alive.
-        publishedSHA1 = null;
+        REMOTE_PUBLICATION.forget();
         announcedDelivery = false;
         if (keepAlive != null) keepAlive.cancel();
         if (relayUploadTask != null) {
@@ -1917,6 +1924,7 @@ public class AutoHost {
         String code = error.code();
         if (code != null && code.equals("SESSION_NOT_FOUND")) {
             rspUUID = null; // Trigger re-initialization on next keep-alive tick
+            REMOTE_PUBLICATION.forget();
         } else if ("FILE_TOO_LARGE".equals(code)) {
             // Retrying cannot make this pack fit. The caller still tries the
             // existing self-host fallback, which has no remote upload limit.
@@ -2239,7 +2247,7 @@ public class AutoHost {
     /** Whether magmaguy.com holds the current pack, as the main route or as the second one. */
     public static boolean isRemoteHoldingPack() {
         String sha1 = Mix.getFinalSHA1();
-        return rspUUID != null && sha1 != null && sha1.equals(publishedSHA1);
+        return REMOTE_PUBLICATION.holds(rspUUID, sha1);
     }
 
     public static String getRemoteAlternateNote() {
