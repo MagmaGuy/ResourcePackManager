@@ -1,0 +1,190 @@
+package com.magmaguy.resourcepackmanager.mixer.optimize;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Byte-identical textures shared between models: which copies go, and what is rewritten to point at the one kept. */
+final class DuplicateTexturesTest {
+    private static final byte[] SKIN = {(byte) 0x89, 'P', 'N', 'G', 1, 2, 3, 4, 5};
+    private static final byte[] OTHER = {(byte) 0x89, 'P', 'N', 'G', 9, 9, 9};
+    private final Map<String, byte[]> pack = new LinkedHashMap<>();
+
+    /** Two goblins whose models each carry their own copy of the same skin, both listed in the blocks atlas. */
+    private void twoGoblins() {
+        pack.put("assets/fmm/textures/entity/goblin_a/skin.png", SKIN);
+        pack.put("assets/fmm/textures/entity/goblin_b/skin.png", SKIN);
+        pack.put("assets/fmm/textures/entity/goblin_b/hat.png", OTHER);
+        text("assets/fmm/models/goblin_a/body.json", "{\"textures\":{\"0\":\"fmm:entity/goblin_a/skin\"},\"elements\":[]}");
+        text("assets/fmm/models/goblin_b/body.json",
+                "{\"textures\":{\"0\":\"fmm:entity/goblin_b/skin\",\"1\":\"fmm:entity/goblin_b/hat\"},\"elements\":[]}");
+        text("assets/minecraft/atlases/blocks.json", "{\"sources\":["
+                + "{\"type\":\"minecraft:single\",\"resource\":\"fmm:entity/goblin_a/skin\"},"
+                + "{\"type\":\"minecraft:single\",\"resource\":\"fmm:entity/goblin_b/hat\"},"
+                + "{\"type\":\"minecraft:single\",\"resource\":\"fmm:entity/goblin_b/skin\"}]}");
+    }
+
+    @Test
+    void secondCopyIsRemovedAndItsModelUsesTheFirst() throws Exception {
+        twoGoblins();
+
+        DuplicateTextures.Plan plan = plan();
+
+        assertEquals(Set.of("assets/fmm/textures/entity/goblin_b/skin.png"), plan.removed());
+        JsonObject model = json(plan.rewritten().get("assets/fmm/models/goblin_b/body.json"));
+        assertEquals("fmm:entity/goblin_a/skin", model.getAsJsonObject("textures").get("0").getAsString());
+        assertEquals("fmm:entity/goblin_b/hat", model.getAsJsonObject("textures").get("1").getAsString());
+        assertTrue(model.has("elements"), "the rest of the model is carried over");
+        assertFalse(plan.rewritten().containsKey("assets/fmm/models/goblin_a/body.json"), "the first copy's model is untouched");
+    }
+
+    @Test
+    void atlasListsTheKeptTextureOnce() throws Exception {
+        twoGoblins();
+
+        JsonArray sources = json(plan().rewritten().get("assets/minecraft/atlases/blocks.json")).getAsJsonArray("sources");
+
+        assertEquals(2, sources.size());
+        assertEquals("fmm:entity/goblin_a/skin", sources.get(0).getAsJsonObject().get("resource").getAsString());
+        assertEquals("fmm:entity/goblin_b/hat", sources.get(1).getAsJsonObject().get("resource").getAsString());
+    }
+
+    @Test
+    void atlasThatOnlyListedTheRemovedCopyNowListsTheKeptOne() throws Exception {
+        twoGoblins();
+        text("assets/minecraft/atlases/blocks.json",
+                "{\"sources\":[{\"type\":\"single\",\"resource\":\"fmm:entity/goblin_b/skin\"}]}");
+
+        JsonArray sources = json(plan().rewritten().get("assets/minecraft/atlases/blocks.json")).getAsJsonArray("sources");
+
+        assertEquals(1, sources.size());
+        assertEquals("fmm:entity/goblin_a/skin", sources.get(0).getAsJsonObject().get("resource").getAsString());
+    }
+
+    @Test
+    void copyNamedAnywhereElseIsKept() throws Exception {
+        twoGoblins();
+        text("assets/fmm/font/icons.json",
+                "{\"providers\":[{\"type\":\"bitmap\",\"file\":\"fmm:entity/goblin_b/skin.png\",\"chars\":[\"a\"]}]}");
+
+        DuplicateTextures.Plan plan = plan();
+
+        assertTrue(plan.removed().isEmpty(), "a font draws from this file by its path, which is not rewritten");
+        assertTrue(plan.rewritten().isEmpty());
+    }
+
+    @Test
+    void copyTheAtlasServesUnderAnotherNameIsKept() throws Exception {
+        twoGoblins();
+        text("assets/minecraft/atlases/blocks.json", "{\"sources\":[{\"type\":\"single\","
+                + "\"resource\":\"other:safe/copy\",\"sprite\":\"fmm:entity/goblin_b/skin\"}]}");
+
+        assertTrue(plan().removed().isEmpty());
+    }
+
+    @Test
+    void animatedVanillaAndUnusedCopiesAreKept() throws Exception {
+        twoGoblins();
+        // animated: its frame timing sits beside it
+        text("assets/fmm/textures/entity/goblin_b/skin.png.mcmeta", "{\"animation\":{}}");
+        // vanilla namespace: the client finds these by path
+        pack.put("assets/minecraft/textures/block/a.png", OTHER);
+        pack.put("assets/minecraft/textures/block/b.png", OTHER);
+        // no model names it, so how it is used is unknown
+        pack.put("assets/fmm/textures/entity/spare/hat.png", OTHER);
+
+        assertTrue(plan().removed().isEmpty());
+    }
+
+    @Test
+    void texturesFoundByConventionAreKept() throws Exception {
+        pack.put("assets/fmm/textures/entity/equipment/humanoid/a.png", SKIN);
+        pack.put("assets/fmm/textures/entity/equipment/humanoid/b.png", SKIN);
+        text("assets/fmm/models/x.json", "{\"textures\":{\"0\":\"fmm:entity/equipment/humanoid/b\"}}");
+
+        assertTrue(plan().removed().isEmpty(), "equipment layers are looked up by name, not through models");
+    }
+
+    @Test
+    void copyNoAtlasListsByNameIsKept() throws Exception {
+        twoGoblins();
+        pack.remove("assets/minecraft/atlases/blocks.json");
+
+        assertTrue(plan().removed().isEmpty(), "without a listing there is no telling which atlas it belongs to");
+    }
+
+    @Test
+    void copyInAFolderAnAtlasScansIsKeptWhenTheKeptTextureIsOutsideThatFolder() throws Exception {
+        twoGoblins();
+        text("assets/fmm/atlases/special.json",
+                "{\"sources\":[{\"type\":\"directory\",\"source\":\"entity/goblin_b\",\"prefix\":\"entity/goblin_b/\"}]}");
+
+        assertTrue(plan().removed().isEmpty(), "the model would then draw from a texture that atlas does not hold");
+    }
+
+    @Test
+    void folderScanCoveringBothCopiesChangesNothing() throws Exception {
+        twoGoblins();
+        text("assets/fmm/atlases/special.json",
+                "{\"sources\":[{\"type\":\"directory\",\"source\":\"entity\",\"prefix\":\"entity/\"}]}");
+
+        assertEquals(Set.of("assets/fmm/textures/entity/goblin_b/skin.png"), plan().removed());
+    }
+
+    @Test
+    void atlasSourceOfAKindThisDoesNotUnderstandStopsEverything() throws Exception {
+        twoGoblins();
+        text("assets/fmm/atlases/special.json",
+                "{\"sources\":[{\"type\":\"minecraft:unstitch\",\"resource\":\"fmm:sheet\",\"regions\":[]}]}");
+
+        assertTrue(plan().removed().isEmpty());
+    }
+
+    @Test
+    void firstNameInOrderIsTheOneKeptWhateverTheListingOrder() throws Exception {
+        twoGoblins();
+        Map<String, byte[]> reversed = new LinkedHashMap<>();
+        pack.entrySet().stream().sorted((a, b) -> b.getKey().compareTo(a.getKey())).forEach(e -> reversed.put(e.getKey(), e.getValue()));
+
+        DuplicateTextures.Plan forward = plan();
+        DuplicateTextures.Plan backward = DuplicateTextures.plan(reversed.keySet(), reversed::get);
+
+        assertEquals(forward.removed(), backward.removed());
+        assertEquals(new String(forward.rewritten().get("assets/fmm/models/goblin_b/body.json"), StandardCharsets.UTF_8),
+                new String(backward.rewritten().get("assets/fmm/models/goblin_b/body.json"), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void packWithoutDuplicatesChangesNothing() throws Exception {
+        pack.put("assets/fmm/textures/entity/a/skin.png", SKIN);
+        pack.put("assets/fmm/textures/entity/b/skin.png", OTHER);
+        text("assets/fmm/models/a.json", "{\"textures\":{\"0\":\"fmm:entity/a/skin\"}}");
+
+        DuplicateTextures.Plan plan = plan();
+
+        assertTrue(plan.removed().isEmpty());
+        assertTrue(plan.rewritten().isEmpty());
+    }
+
+    private DuplicateTextures.Plan plan() throws Exception {
+        return DuplicateTextures.plan(pack.keySet(), pack::get);
+    }
+
+    private void text(String name, String content) {
+        pack.put(name, content.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static JsonObject json(byte[] content) {
+        return JsonParser.parseString(new String(content, StandardCharsets.UTF_8)).getAsJsonObject();
+    }
+}

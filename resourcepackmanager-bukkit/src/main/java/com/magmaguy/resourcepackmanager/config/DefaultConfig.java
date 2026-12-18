@@ -163,8 +163,9 @@ public class DefaultConfig extends ConfigurationFile {
         optimizeResourcePack = ConfigurationEngine.setBoolean(
                 List.of(
                         "Makes the Java resource pack smaller to download without changing how anything looks or",
-                        "sounds. Textures are recompressed with every pixel kept, and the zip carries less",
-                        "bookkeeping per file. The Bedrock pack is not affected.",
+                        "sounds. Textures are recompressed with every pixel kept, a texture several models carry",
+                        "a copy of is included once, and the zip carries less bookkeeping per file. The Bedrock",
+                        "pack is not affected.",
                         "Changing this setting changes the pack once, so players download it one more time."),
                 fileConfiguration, "optimizeResourcePack", true);
         compressSounds = ConfigurationEngine.setBoolean(

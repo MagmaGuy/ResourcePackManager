@@ -1,5 +1,6 @@
 package com.magmaguy.resourcepackmanager.mixer.engine.internal;
 
+import com.magmaguy.resourcepackmanager.mixer.optimize.DuplicateTextures;
 import com.magmaguy.resourcepackmanager.mixer.optimize.SoundCompression;
 
 import java.io.BufferedOutputStream;
@@ -148,14 +149,65 @@ public final class ZipUtil {
         // BufferedOutputStream matters more than it looks: ZipOutputStream used to hand the
         // FileOutputStream 512-byte deflate chunks, so a 20 MB pack meant ~40k unbuffered
         // write syscalls. Buffering is pure overhead removal; it cannot change the bytes.
-        try (FileOutputStream fileOutputStream = new FileOutputStream(destZipFile);
-             OutputStream buffered = new BufferedOutputStream(fileOutputStream, 1 << 16)) {
-            OutputStream target = outputDigest == null
-                    ? buffered
-                    : new DigestOutputStream(buffered, outputDigest);
-            if (optimized) ParallelZipWriter.writeOptimized(entries, target, cancellationRequested, sounds);
-            else ParallelZipWriter.write(entries, target, cancellationRequested);
-            target.flush();
+        Path rewrites = null;
+        try {
+            if (optimized) {
+                rewrites = Files.createTempDirectory("rspm-rewrites-");
+                entries = shareDuplicateTextures(entries, rewrites);
+                checkCancelled(cancellationRequested);
+            }
+            try (FileOutputStream fileOutputStream = new FileOutputStream(destZipFile);
+                 OutputStream buffered = new BufferedOutputStream(fileOutputStream, 1 << 16)) {
+                OutputStream target = outputDigest == null
+                        ? buffered
+                        : new DigestOutputStream(buffered, outputDigest);
+                if (optimized) ParallelZipWriter.writeOptimized(entries, target, cancellationRequested, sounds);
+                else ParallelZipWriter.write(entries, target, cancellationRequested);
+                target.flush();
+            }
+        } finally {
+            if (rewrites != null) deleteRewrites(rewrites);
+        }
+    }
+
+    /**
+     * Publishes byte-identical textures once: the copies {@link DuplicateTextures} can safely drop are left out and
+     * the models and atlases that named them are written from rewritten copies under {@code rewrites}. The merged
+     * folder itself is not changed. If planning fails, every copy is published as before.
+     */
+    private static List<ParallelZipWriter.Entry> shareDuplicateTextures(List<ParallelZipWriter.Entry> entries,
+                                                                      Path rewrites) {
+        try {
+            java.util.Map<String, Path> files = new java.util.HashMap<>();
+            for (ParallelZipWriter.Entry entry : entries) files.put(entry.name(), entry.file());
+            DuplicateTextures.Plan plan = DuplicateTextures.plan(files.keySet(),
+                    name -> Files.readAllBytes(files.get(name)));
+            if (plan.removed().isEmpty() && plan.rewritten().isEmpty()) return entries;
+            List<ParallelZipWriter.Entry> shared = new ArrayList<>(entries.size());
+            int written = 0;
+            for (ParallelZipWriter.Entry entry : entries) {
+                if (plan.removed().contains(entry.name())) continue;
+                byte[] content = plan.rewritten().get(entry.name());
+                if (content == null) {
+                    shared.add(entry);
+                    continue;
+                }
+                Path file = rewrites.resolve(written++ + ".json");
+                Files.write(file, content);
+                shared.add(new ParallelZipWriter.Entry(entry.name(), file));
+            }
+            return shared;
+        } catch (IOException | RuntimeException failure) {
+            return entries;
+        }
+    }
+
+    private static void deleteRewrites(Path rewrites) {
+        try (java.util.stream.Stream<Path> files = Files.list(rewrites)) {
+            for (Path file : files.toList()) Files.deleteIfExists(file);
+            Files.deleteIfExists(rewrites);
+        } catch (IOException | RuntimeException ignored) {
+            // temp files; the system's temp cleanup takes what is left
         }
     }
 
