@@ -346,7 +346,7 @@ class PlayerHostRoutesTest {
     }
 
     @Test
-    void onAProxyProtocolListenerOurOwnPublicAddressIsLeftToTheOutsideCheck() {
+    void onAProxyProtocolListenerOurOwnAddressIsNeitherRequestedNorCheckedFromOutside() {
         PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of(ip("8.8.8.8"))), List.of(), url -> {
             assertTrue(verifier.observe(url.substring(url.lastIndexOf('-') + 1)));
             return new ProbeResult(true, 200, 20, null);
@@ -354,9 +354,11 @@ class PlayerHostRoutesTest {
         routes.setProxyProtocolListener(() -> true);
         HostPort claim = HostPort.parse("8.8.8.8", port);
         routes.prepare(claim);
+        // No player reaches this listener directly through the decoder, and an outside request
+        // to it would arrive without a header and be refused, so neither is sent.
         assertTrue(connections.isEmpty(), "not requested directly: " + connections);
-        assertEquals(1, outsideUrls.size(), "the outside request goes through whatever adds the header");
-        assertEquals("http://8.8.8.8:" + port, routes.trustedBase(claim));
+        assertTrue(outsideUrls.isEmpty(), "no outside check that cannot pass: " + outsideUrls);
+        assertEquals(null, routes.trustedBase(claim));
     }
 
     @Test

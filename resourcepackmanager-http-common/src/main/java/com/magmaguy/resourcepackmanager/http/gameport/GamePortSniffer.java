@@ -61,6 +61,14 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
      * behind that front-end to one address's share.
      */
     private boolean behindProxyProtocol;
+    /**
+     * The client's address from the decoded PROXY header, which only the platform's decoder can
+     * produce. Null without a header, or for one that names no client (UNKNOWN, LOCAL).
+     */
+    private InetAddress proxiedClient;
+    /** The address and limit a request was admitted under, so it is released under the same. */
+    private InetAddress limitedAddress;
+    private boolean limitedPerAddress;
     private boolean positionChecked;
     private boolean http;
     private boolean answered;
@@ -95,15 +103,20 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
     public void channelActive(ChannelHandlerContext ctx) {
         // The platform's initializer has run by now, so a PROXY-protocol decoder is in place if the listener has one.
         boolean beforeSelf = true;
+        boolean decoder = false;
         for (Map.Entry<String, ChannelHandler> handler : ctx.pipeline()) {
             if (handler.getValue() == this) {
                 beforeSelf = false;
             } else if (isProxyProtocolDecoder(handler.getValue())) {
+                decoder = true;
                 service.proxyProtocolSeen(ctx.channel().localAddress());
                 if (beforeSelf) behindProxyProtocol = true;
                 break;
             }
         }
+        // A connection without one means the listener no longer requires the header, as after a
+        // reload that switched the PROXY protocol off.
+        if (!decoder) service.proxyProtocolNotSeen(ctx.channel().localAddress());
         ctx.fireChannelActive();
     }
 
@@ -119,6 +132,7 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
                 // A decoded PROXY header: the platform needs it for the player's address, and the
                 // bytes after it are the client's own.
                 behindProxyProtocol = true;
+                proxiedClient = sourceAddress(msg);
                 service.proxyProtocolSeen(ctx.channel().localAddress());
             }
             ctx.fireChannelRead(msg);
@@ -184,6 +198,28 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         return null;
     }
 
+    /**
+     * The client address a decoded PROXY header names, read by name like the decoder. The header
+     * carries an IP literal, which is only parsed, never looked up; anything else gives null.
+     */
+    static InetAddress sourceAddress(Object message) {
+        try {
+            Object source = message.getClass().getMethod("sourceAddress").invoke(message);
+            if (!(source instanceof String literal) || literal.isEmpty() || literal.length() > 45) return null;
+            // An IPv6 literal has a colon; otherwise only digits and dots, so no name is ever resolved.
+            boolean ipv6 = literal.indexOf(':') >= 0;
+            for (int index = 0; index < literal.length(); index++) {
+                char character = literal.charAt(index);
+                boolean allowed = character == '.' || (character >= '0' && character <= '9')
+                        || (ipv6 && (character == ':' || Character.digit(character, 16) >= 0));
+                if (!allowed) return null;
+            }
+            return InetAddress.getByName(literal);
+        } catch (ReflectiveOperationException | RuntimeException | java.io.IOException | LinkageError unreadable) {
+            return null;
+        }
+    }
+
     /** Netty's decoder, by name: the platform supplies the class and this module does not link against it. */
     private static boolean isProxyProtocolDecoder(ChannelHandler handler) {
         return handler.getClass().getSimpleName().equals(HAPROXY_DECODER);
@@ -204,7 +240,11 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         SocketAddress address = ctx.channel().remoteAddress();
         remote = address instanceof InetSocketAddress inet ? inet.getAddress() : null;
         service.httpConnection(address);
-        admitted = service.admit(remote, !behindProxyProtocol);
+        // Behind a decoder every connection comes from the front-end, so the client the header names
+        // is the one limited. A header that names no client leaves only the overall limit.
+        limitedAddress = behindProxyProtocol ? proxiedClient : remote;
+        limitedPerAddress = !behindProxyProtocol || proxiedClient != null;
+        admitted = service.admit(limitedAddress, limitedPerAddress);
         if (!admitted) {
             respond(ctx, 503, "Service Unavailable", "Retry-After: 5\r\n");
             return;
@@ -455,7 +495,7 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         }
         if (admitted) {
             admitted = false;
-            service.release(remote, !behindProxyProtocol);
+            service.release(limitedAddress, limitedPerAddress);
         }
     }
 

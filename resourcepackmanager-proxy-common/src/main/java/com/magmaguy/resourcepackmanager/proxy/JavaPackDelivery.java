@@ -322,12 +322,8 @@ public final class JavaPackDelivery {
             String own = hostRoutes.trustedBase(claimed);
             if (own != null) bases.add(own);
             else pending = hostRoutes.isChecking(claimed);
-            RouteVerifier.Result check = publicCheck;
-            String shared = publicBase;
-            if (shared != null && check != null && check.outcome() == RouteVerifier.Outcome.VERIFIED
-                    && !bases.contains(shared)) {
-                bases.add(shared);
-            }
+            String shared = usablePublicBase();
+            if (shared != null && !bases.contains(shared)) bases.add(shared);
         }
         offersSent++;
         return new ProxyRouteMessage(player, System.currentTimeMillis(), sha1, bases, pending).encode(networkKey);
@@ -578,7 +574,10 @@ public final class JavaPackDelivery {
     private String usablePublicBase() {
         RouteVerifier.Result check = publicCheck;
         String base = publicBase;
-        return base != null && check != null && check.outcome() == RouteVerifier.Outcome.VERIFIED ? base : null;
+        if (base == null || check == null || check.outcome() != RouteVerifier.Outcome.VERIFIED) return null;
+        // A reload that turned the PROXY protocol on makes the passed address fail at the decoder
+        // before the next check is due.
+        return proxyProtocol() ? null : base;
     }
 
     /**

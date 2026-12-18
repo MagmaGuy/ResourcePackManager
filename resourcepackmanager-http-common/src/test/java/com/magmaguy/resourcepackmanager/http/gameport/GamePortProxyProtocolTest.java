@@ -199,6 +199,21 @@ class GamePortProxyProtocolTest {
                 channel::finishAndReleaseAll);
     }
 
+    @Test
+    void aDirectRequestWithoutTheHeaderIsNeverServedWhenTheDecoderComesFirst() {
+        Game game = new Game();
+        EmbeddedChannel channel = decoderBeforeSniffer(service, game);
+        org.junit.jupiter.api.Assertions.assertThrows(io.netty.handler.codec.DecoderException.class, () ->
+                channel.writeInbound(ascii("GET " + GamePortPackService.VERIFY_PREFIX + NONCE + " HTTP/1.1\r\n\r\n")));
+        assertFalse(answer(channel).startsWith("HTTP/"), "a listener that requires the header keeps requiring it");
+        assertTrue(observed.isEmpty());
+        try {
+            channel.finishAndReleaseAll();
+        } catch (io.netty.handler.codec.DecoderException expected) {
+            // The decoder may fail again on what it still holds, as on the other order.
+        }
+    }
+
     // ------------------------------------------------------------------
     // On a real listener
     // ------------------------------------------------------------------
@@ -265,6 +280,61 @@ class GamePortProxyProtocolTest {
             listener = null;
             group = null;
         }
+    }
+
+    @Test
+    void oneClientBehindTheFrontEndIsStillLimitedByItsOwnAddress() throws Exception {
+        for (boolean decoderFirst : new boolean[]{false, true}) {
+            int port = listen(decoderFirst);
+            List<Socket> held = new ArrayList<>();
+            int wanted = GamePortPackService.MAX_CONNECTIONS_PER_ADDRESS + 2;
+            try {
+                // One client, named by the header, opens more requests than its address may hold.
+                for (int index = 0; index < wanted; index++) {
+                    Socket socket = new Socket("127.0.0.1", port);
+                    socket.setSoTimeout(5000);
+                    socket.getOutputStream().write(("PROXY TCP4 203.0.113.9 198.51.100.2 " + (51000 + index)
+                            + " 25565\r\nGET /waiting").getBytes(StandardCharsets.US_ASCII));
+                    socket.getOutputStream().flush();
+                    held.add(socket);
+                }
+                waitFor(() -> service.stats().active() + service.stats().refused() >= wanted);
+                assertEquals(2, service.stats().refused(), "decoderFirst=" + decoderFirst);
+                assertEquals(GamePortPackService.MAX_CONNECTIONS_PER_ADDRESS, service.stats().active(),
+                        "decoderFirst=" + decoderFirst);
+            } finally {
+                for (Socket socket : held) socket.close();
+            }
+            stop();
+            service = new GamePortPackService(nonce -> pending.contains(nonce));
+            listener = null;
+            group = null;
+        }
+    }
+
+    @Test
+    void aListenerThatStopsRequiringTheHeaderIsNoLongerCountedAsOne() throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean decoder = new java.util.concurrent.atomic.AtomicBoolean(true);
+        group = new NioEventLoopGroup(2);
+        listener = new ServerBootstrap().group(group).channel(NioServerSocketChannel.class)
+                .childHandler(new ChannelInitializer<Channel>() {
+                    @Override
+                    protected void initChannel(Channel channel) {
+                        if (decoder.get()) channel.pipeline().addLast("haproxy-decoder", new HAProxyMessageDecoder());
+                        channel.pipeline().addLast("game", new Game());
+                    }
+                }).bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
+        assertTrue(ServerChannelInjector.inject(listener, service));
+        int port = ((InetSocketAddress) listener.localAddress()).getPort();
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            waitFor(() -> service.proxyProtocolSeenOn(port));
+        }
+        // The platform reloaded with the PROXY protocol switched off.
+        decoder.set(false);
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            waitFor(() -> !service.proxyProtocolSeenOn(port));
+        }
+        assertFalse(service.proxyProtocolSeenOn(port));
     }
 
     @Test

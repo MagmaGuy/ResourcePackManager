@@ -265,6 +265,37 @@ class JavaPackDeliveryTest {
     }
 
     @Test
+    void aPassedPortIsNotOfferedOnceThePlatformRequiresTheHeader() throws Exception {
+        UUID player = UUID.randomUUID();
+        HostPort unusable = HostPort.parse("127.0.0.1", 1);
+        delivery.playerConnecting(unusable);
+        waitFor(() -> !offer(player, unusable, "lobby").pending());
+        String publicBase = "http://127.0.0.1:" + proxyPort;
+        delivery.publicIpSource = () -> java.util.Optional.of("127.0.0.1");
+        delivery.publicPortProbe = url -> {
+            try {
+                return new com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.ProbeResult(true,
+                        download(url).statusCode(), 1, null);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new java.io.IOException(interrupted);
+            } catch (Exception failure) {
+                throw new java.io.IOException(failure);
+            }
+        };
+        addBackend("lobby", writePack("a.zip", 1, 50_000));
+        delivery.poll();
+        assertEquals(List.of(publicBase), offer(player, unusable, "lobby").baseUrls());
+
+        // A reload turns the PROXY protocol on before the next check is due: direct requests to
+        // the port now fail at the platform's decoder.
+        delivery.setProxyProtocolListener(() -> true);
+        assertTrue(offer(player, unusable, "lobby").baseUrls().isEmpty(), "the old route is no longer offered");
+        assertEquals(com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.NOT_VERIFIED,
+                delivery.ownPortState());
+    }
+
+    @Test
     void backendsAreToldWhetherTheProxyPortServesEveryPlayer() throws Exception {
         assertEquals(com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.UNKNOWN,
                 delivery.ownPortState(), "nothing is known before the check ran");

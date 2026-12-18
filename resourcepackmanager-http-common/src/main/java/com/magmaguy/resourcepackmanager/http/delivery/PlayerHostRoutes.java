@@ -32,9 +32,9 @@ import java.util.function.Supplier;
  *       machine's own addresses on a port a listener of this process is bound
  *       to ({@link LocalListeners}). A request is sent to exactly that address
  *       and must be seen arriving. On a listener that uses the PROXY protocol
- *       nothing is sent: a public address goes to the outside check, whose
- *       request comes through the same front-end a player's did, and any other
- *       is not used.</li>
+ *       it is not used: no player reaches that listener without the front-end,
+ *       and a request to it, from here or from outside, arrives without a
+ *       header and is refused.</li>
  *   <li><b>Public.</b> A public IP literal or a name shaped like a public DNS
  *       name is never contacted from here. The outside checker requests it from
  *       the Internet under its own restrictions, and the request must be seen
@@ -114,7 +114,8 @@ public final class PlayerHostRoutes {
      * Says whether this server's listener uses the PROXY protocol. Such a listener only accepts
      * connections that a front-end sends with a PROXY header, so this server never sends a request
      * to it directly: the platform's decoder would refuse it and log the failure. Addresses are
-     * then only confirmed by the outside check, whose request goes through the front-end.
+     * then only confirmed by the outside check, whose request goes through the front-end, and this
+     * server's own addresses are not used.
      */
     public void setProxyProtocolListener(java.util.function.BooleanSupplier listener) {
         this.proxyProtocolListener = listener == null ? () -> false : listener;
@@ -282,7 +283,8 @@ public final class PlayerHostRoutes {
                 return entry(address, Trust.UNTRUSTED, plan.detail());
             case LOCAL:
                 if (proxyProtocol()) {
-                    if (plan.outsideAllowed()) return outside(address);
+                    // No player arrives on this listener without the front-end, and a check sent to it
+                    // from outside would arrive without a header too, so neither can pass.
                     return entry(address, Trust.UNTRUSTED, "this server's own listener, which only accepts"
                             + " connections that carry a PROXY header from a front-end, so it is not requested"
                             + " directly");
