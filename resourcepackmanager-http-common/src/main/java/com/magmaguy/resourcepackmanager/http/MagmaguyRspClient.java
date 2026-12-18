@@ -63,23 +63,64 @@ public final class MagmaguyRspClient implements AutoCloseable {
     public static final long MAX_JAVA_UPLOAD_BYTES = 50_000L * 1024L;
     // Vanilla clients refuse to download a server pack above 250 MiB (DownloadedPackSource), whoever hosts it.
     private static final long CLIENT_MAX_PACK_BYTES = 250L * 1024L * 1024L;
-    private static volatile String requestBaseUrl = BASE_URL;
+    /**
+     * JVM property that sends this server's magmaguy.com requests (hosting and the outside checks) to
+     * a stand-in on the same machine, for test networks that magmaguy.com cannot reach. It is read
+     * once, when this class loads, and never from a config file, a command or a player. Only an
+     * {@code http} URL on a loopback address is accepted, so it cannot send the requests to another
+     * machine. Every client made while it is in effect logs a warning.
+     */
+    public static final String TEST_HOSTER_PROPERTY = "rspm.test.hosterBaseUrl";
+    private static final HosterOverride STARTUP_OVERRIDE =
+            HosterOverride.read(System.getProperty(TEST_HOSTER_PROPERTY));
+    private static volatile String requestBaseUrl = STARTUP_OVERRIDE.baseUrl();
+
+    /**
+     * What {@link #TEST_HOSTER_PROPERTY} held when this class loaded.
+     *
+     * @param baseUrl the base every request uses: {@link #BASE_URL} unless a valid override is set
+     * @param warning the line logged for each client, or null when the property is not set
+     */
+    record HosterOverride(String baseUrl, String warning) {
+        static HosterOverride read(String value) {
+            if (value == null || value.isBlank()) return new HosterOverride(BASE_URL, null);
+            String base;
+            try {
+                base = loopbackBase(URI.create(value.trim()));
+            } catch (IllegalArgumentException refused) {
+                return new HosterOverride(BASE_URL, "Ignored the JVM property " + TEST_HOSTER_PROPERTY + " ("
+                        + refused.getMessage() + "); requests go to " + BASE_URL + ".");
+            }
+            return new HosterOverride(base, "TEST OVERRIDE: requests meant for magmaguy.com (hosting and the"
+                    + " outside checks) go to " + base + " because the JVM property " + TEST_HOSTER_PROPERTY
+                    + " is set. Pack links and check results on this server are not real. Remove -D"
+                    + TEST_HOSTER_PROPERTY + " from the start command of a live server.");
+        }
+    }
+
+    /** The base URL for a loopback stand-in, ending in {@code /}; refuses anything else. */
+    static String loopbackBase(URI uri) {
+        if (uri == null || !"http".equalsIgnoreCase(uri.getScheme())) {
+            throw new IllegalArgumentException("test hosting URL must use http");
+        }
+        if (uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+            throw new IllegalArgumentException("test hosting URL must not carry credentials, a query or a fragment");
+        }
+        String host = uri.getHost();
+        if (!("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host)
+                || "::1".equals(host) || "[::1]".equals(host))) {
+            throw new IllegalArgumentException("test hosting URL must be loopback");
+        }
+        String value = uri.toString();
+        return value.endsWith("/") ? value : value + "/";
+    }
 
     /**
      * Scoped loopback-only endpoint override for hermetic integration tests.
      * Production code cannot redirect hosting traffic to a non-loopback host.
      */
     static AutoCloseable useLoopbackBaseUrlForTests(URI uri) {
-        if (uri == null || !"http".equalsIgnoreCase(uri.getScheme())) {
-            throw new IllegalArgumentException("test hosting URL must use http");
-        }
-        String host = uri.getHost();
-        if (!("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host)
-                || "::1".equals(host))) {
-            throw new IllegalArgumentException("test hosting URL must be loopback");
-        }
-        String value = uri.toString();
-        if (!value.endsWith("/")) value += "/";
+        String value = loopbackBase(uri);
         String previous = requestBaseUrl;
         requestBaseUrl = value;
         return () -> requestBaseUrl = previous;
@@ -117,6 +158,7 @@ public final class MagmaguyRspClient implements AutoCloseable {
      */
     public MagmaguyRspClient(Logger logger, int defaultSocketTimeoutSeconds, int uploadSocketTimeoutSeconds) {
         this.log = logger != null ? logger : Logger.getLogger(MagmaguyRspClient.class.getName());
+        if (STARTUP_OVERRIDE.warning() != null) this.log.warning(STARTUP_OVERRIDE.warning());
         this.httpClient = buildClient(defaultSocketTimeoutSeconds);
         this.abortableClients.add(httpClient);
         this.uploadSocketTimeoutSeconds = uploadSocketTimeoutSeconds;
