@@ -163,8 +163,8 @@ public final class RouteVerifier {
             case "CONNECT_FAILED" -> result(Outcome.BLOCKED,
                     "connection refused from outside: nothing listens on that address and port");
             case "FETCH_FAILED" -> result(Outcome.BLOCKED,
-                    "the port opens from outside but does not carry HTTP: a filter or tunnel in front of it"
-                            + " only passes Minecraft traffic");
+                    "the port opens from outside but answers no web request: a filter or tunnel in front of it"
+                            + " may pass only Minecraft, or another proxy plugin takes the connections first");
             case "ENOTFOUND" -> result(Outcome.BLOCKED, "the host name does not resolve");
             case "PRIVATE_HOST_REJECTED" -> result(Outcome.BLOCKED, "the address is not a public one");
             default -> result(Outcome.UNKNOWN, "the outside check could not run (" + reason + ")");

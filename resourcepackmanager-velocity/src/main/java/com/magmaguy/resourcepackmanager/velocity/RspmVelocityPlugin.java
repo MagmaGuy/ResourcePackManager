@@ -101,7 +101,10 @@ public final class RspmVelocityPlugin {
         // starts so a backend joining early is answered rather than ignored.
         // Velocity keeps its forwarding secret next to velocity.toml, i.e. the proxy root.
         keyGrantListener = new VelocityNetworkKeyGrantListener(
-                proxy, slf4j, effectiveKey, Path.of("forwarding.secret"));
+                proxy, slf4j, effectiveKey, Path.of("forwarding.secret"),
+                () -> javaDelivery == null
+                        ? com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.UNKNOWN
+                        : javaDelivery.ownPortState());
         keyGrantListener.register();
 
         MixerLogger mixerLogger = new MixerLogger() {

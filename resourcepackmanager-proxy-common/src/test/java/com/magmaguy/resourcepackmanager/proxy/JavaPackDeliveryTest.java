@@ -251,6 +251,8 @@ class JavaPackDeliveryTest {
         assertEquals(publicBase, delivery.snapshot().publicBase());
         assertEquals(com.magmaguy.resourcepackmanager.http.delivery.RouteVerifier.Outcome.VERIFIED,
                 delivery.snapshot().publicCheck().outcome());
+        assertEquals(com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.VERIFIED,
+                delivery.ownPortState());
         assertFalse(sentToLobby.isEmpty());
         assertTrue(sentToLobby.get(0).baseUrls().isEmpty(), "the first offer had no route yet");
         ProxyRouteMessage last = sentToLobby.get(sentToLobby.size() - 1);
@@ -260,6 +262,29 @@ class JavaPackDeliveryTest {
         int sent = sentToLobby.size();
         delivery.poll();
         assertEquals(sent, sentToLobby.size());
+    }
+
+    @Test
+    void backendsAreToldWhetherTheProxyPortServesEveryPlayer() throws Exception {
+        assertEquals(com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.UNKNOWN,
+                delivery.ownPortState(), "nothing is known before the check ran");
+        addBackend("lobby", writePack("a.zip", 1, 50_000));
+
+        // A filter in front of the port: the outside request never arrives.
+        delivery.publicIpSource = () -> java.util.Optional.of("127.0.0.1");
+        delivery.publicPortProbe = url -> new com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.ProbeResult(
+                false, 0, 3, "FETCH_FAILED");
+        delivery.poll();
+        assertEquals(com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.NOT_VERIFIED,
+                delivery.ownPortState());
+
+        JavaPackDelivery disabled = newDelivery(false);
+        try {
+            assertEquals(com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.UNKNOWN,
+                    disabled.ownPortState(), "with delivery off the proxy port serves nobody's pack");
+        } finally {
+            disabled.stop();
+        }
     }
 
     @Test

@@ -68,7 +68,10 @@ public final class RspmBungeePlugin extends Plugin {
 
         // Hands the key to backends that ask for it. Registered before anything else
         // starts so a backend joining early is answered rather than ignored.
-        new BungeeNetworkKeyGrantListener(this, getLogger(), effectiveKey).register();
+        new BungeeNetworkKeyGrantListener(this, getLogger(), effectiveKey,
+                () -> javaDelivery == null
+                        ? com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.UNKNOWN
+                        : javaDelivery.ownPortState()).register();
 
         MixerLogger mixerLogger = new MixerLogger() {
             @Override

@@ -82,6 +82,13 @@ public final class NetworkKeyProvisioning implements PluginMessageListener {
             }
             return;
         }
+        if (payload.startsWith(com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.PREFIX + ":")) {
+            // The address the proxy reaches this backend on. Checked with the network key like the offer.
+            if (player != null) {
+                com.magmaguy.resourcepackmanager.autohost.AutoHost.acceptProxyAddress(player, payload);
+            }
+            return;
+        }
         if (!payload.startsWith(GRANT + ":")) return;
 
         String body = payload.substring(GRANT.length() + 1).trim();

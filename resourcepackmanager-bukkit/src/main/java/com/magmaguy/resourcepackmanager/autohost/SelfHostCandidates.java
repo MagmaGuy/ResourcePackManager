@@ -1,0 +1,37 @@
+package com.magmaguy.resourcepackmanager.autohost;
+
+import com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * The hosts this server's pack link is checked on, best first.
+ *
+ * <p>Auto-detection reports the address this server's outgoing traffic leaves from. On rented
+ * hosts the address players and the proxy use to reach the server can be a different one, and a
+ * proxy's server list holds that one. Every host returned here still has to pass the outside
+ * check before it is used, so a wrong one costs a failed check and nothing more.</p>
+ */
+final class SelfHostCandidates {
+
+    private SelfHostCandidates() {
+    }
+
+    /**
+     * @param configuredHost {@code selfHostExternalHost}; when set it is the only host, as the admin asked
+     * @param detectedHost   the auto-detected public address, or null
+     * @param proxyListed    the host the proxy's server list gives for this backend, or null
+     */
+    static List<String> hosts(String configuredHost, String detectedHost, String proxyListed) {
+        if (configuredHost != null && !configuredHost.isBlank()) return List.of(configuredHost.trim());
+        List<String> hosts = new ArrayList<>();
+        if (detectedHost != null && !AutoHost.isNonRoutableHost(detectedHost)) hosts.add(detectedHost.trim());
+        String listed = BackendAddressMessage.selfHostCandidate(proxyListed);
+        if (listed != null && hosts.stream().noneMatch(host -> host.toLowerCase(Locale.ROOT).equals(listed))) {
+            hosts.add(listed);
+        }
+        return List.copyOf(hosts);
+    }
+}

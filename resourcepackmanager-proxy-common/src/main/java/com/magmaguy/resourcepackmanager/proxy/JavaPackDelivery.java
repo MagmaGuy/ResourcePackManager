@@ -1,6 +1,7 @@
 package com.magmaguy.resourcepackmanager.proxy;
 
 import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
+import com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage;
 import com.magmaguy.resourcepackmanager.http.delivery.HostPort;
 import com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes;
 import com.magmaguy.resourcepackmanager.http.delivery.ProxyRouteMessage;
@@ -525,6 +526,20 @@ public final class JavaPackDelivery {
             String usableAfter = usablePublicBase();
             if (!java.util.Objects.equals(usableBefore, usableAfter)) offersChangedForEveryBackend();
         }
+    }
+
+    /**
+     * What the check of this proxy's own port found, as backends are told it: they suggest
+     * fixing their own route only when the proxy's port cannot serve their players.
+     */
+    public BackendAddressMessage.ProxyPort ownPortState() {
+        RouteVerifier.Result check = publicCheck;
+        if (!enabled() || !listenerHooked || check == null) {
+            return BackendAddressMessage.ProxyPort.UNKNOWN;
+        }
+        return usablePublicBase() != null
+                ? BackendAddressMessage.ProxyPort.VERIFIED
+                : BackendAddressMessage.ProxyPort.NOT_VERIFIED;
     }
 
     /** The address on this proxy's own port every player can be given, or null. */

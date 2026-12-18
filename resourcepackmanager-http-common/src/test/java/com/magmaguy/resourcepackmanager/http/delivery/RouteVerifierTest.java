@@ -42,6 +42,15 @@ class RouteVerifierTest {
     }
 
     @Test
+    void aPortThatOpensButAnswersNoWebRequestNamesEveryLikelyCause() {
+        String detail = RouteVerifier.classify(new ProbeResult(false, 0, 3, "FETCH_FAILED"), false).detail();
+        // Not only a filter: another proxy plugin that takes connections first looks the same from outside.
+        assertTrue(detail.contains("filter or tunnel"), detail);
+        assertTrue(detail.contains("another proxy plugin"), detail);
+        assertFalse(detail.contains("only passes Minecraft"), "the outside check cannot tell which: " + detail);
+    }
+
+    @Test
     void aClosedPortIsBlockedAndAnUnavailableProbeIsUnknown() {
         assertEquals(Outcome.BLOCKED, RouteVerifier.classify(new ProbeResult(false, 0, 5000, "CONNECT_TIMEOUT"), false).outcome());
         assertEquals(Outcome.BLOCKED, RouteVerifier.classify(new ProbeResult(false, 0, 3, "CONNECT_FAILED"), false).outcome());

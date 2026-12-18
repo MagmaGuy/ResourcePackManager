@@ -1,5 +1,6 @@
 package com.magmaguy.resourcepackmanager.bungee;
 
+import com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage;
 import net.md_5.bungee.api.config.ServerInfo;
 import net.md_5.bungee.api.connection.Server;
 import net.md_5.bungee.api.event.ServerConnectedEvent;
@@ -38,10 +39,15 @@ public final class BungeeNetworkKeyGrantListener implements Listener {
     private final Logger logger;
     private final String networkKey;
 
-    public BungeeNetworkKeyGrantListener(Plugin plugin, Logger logger, String networkKey) {
+    /** What the check of the proxy's own port found, told to each backend with its address. */
+    private final java.util.function.Supplier<BackendAddressMessage.ProxyPort> proxyPortState;
+
+    public BungeeNetworkKeyGrantListener(Plugin plugin, Logger logger, String networkKey,
+                                         java.util.function.Supplier<BackendAddressMessage.ProxyPort> proxyPortState) {
         this.plugin = plugin;
         this.logger = logger;
         this.networkKey = networkKey;
+        this.proxyPortState = proxyPortState;
     }
 
     /** Registers the channel and this listener. */
@@ -61,6 +67,15 @@ public final class BungeeNetworkKeyGrantListener implements Listener {
         // Sent on every connect rather than once per backend: a keyed backend discards it,
         // and a grant that was rejected earlier gets retried once the operator fixes the cause.
         backend.sendData(CHANNEL, (GRANT + ":" + networkKey).getBytes(StandardCharsets.UTF_8));
+        // Then the address this proxy reaches the backend on, from config.yml. The backend may try it as
+        // its own public address; signed with the key it now holds, and after it on the wire.
+        if (info != null && info.getSocketAddress() instanceof java.net.InetSocketAddress address
+                && event.getPlayer() != null) {
+            BackendAddressMessage.ProxyPort state = proxyPortState == null ? null : proxyPortState.get();
+            String message = new BackendAddressMessage(event.getPlayer().getUniqueId(), System.currentTimeMillis(),
+                    address.getHostString(), state).encode(networkKey);
+            backend.sendData(CHANNEL, message.getBytes(StandardCharsets.UTF_8));
+        }
         // Announced once per backend so the log stays readable; the send itself is per connect.
         if (announced.add(name)) {
             logger.info("[RSPM] Offered the network key to backend '" + name + "' (unsigned).");

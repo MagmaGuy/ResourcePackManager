@@ -1,6 +1,7 @@
 package com.magmaguy.resourcepackmanager.velocity;
 
 import com.magmaguy.resourcepackmanager.http.NetworkKeyGrantSignature;
+import com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage;
 import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.proxy.ServerConnection;
 import com.velocitypowered.api.proxy.messages.MinecraftChannelIdentifier;
@@ -32,11 +33,16 @@ public final class VelocityNetworkKeyGrantListener {
     /** HMAC of the key under the forwarding secret, or null on legacy forwarding. */
     private final String signature;
 
+    /** What the check of the proxy's own port found, told to each backend with its address. */
+    private final java.util.function.Supplier<BackendAddressMessage.ProxyPort> proxyPortState;
+
     public VelocityNetworkKeyGrantListener(ProxyServer proxy, Logger slf4j, String networkKey,
-                                           Path forwardingSecretFile) {
+                                           Path forwardingSecretFile,
+                                           java.util.function.Supplier<BackendAddressMessage.ProxyPort> proxyPortState) {
         this.proxy = proxy;
         this.slf4j = slf4j;
         this.networkKey = networkKey;
+        this.proxyPortState = proxyPortState;
         String secret = NetworkKeyGrantSignature.readProxyForwardingSecret(forwardingSecretFile);
         this.signature = NetworkKeyGrantSignature.sign(secret, networkKey);
     }
@@ -82,6 +88,13 @@ public final class VelocityNetworkKeyGrantListener {
                 ? GRANT + ":" + networkKey
                 : GRANT + ":" + networkKey + ":" + signature;
         backend.sendPluginMessage(CHANNEL, payload.getBytes(StandardCharsets.UTF_8));
+        // Then the address this proxy reaches the backend on, from velocity.toml. The backend may try it
+        // as its own public address; signed with the key it now holds, and after it on the wire.
+        String host = backend.getServerInfo().getAddress().getHostString();
+        BackendAddressMessage.ProxyPort state = proxyPortState == null ? null : proxyPortState.get();
+        String address = new BackendAddressMessage(backend.getPlayer().getUniqueId(), System.currentTimeMillis(),
+                host, state).encode(networkKey);
+        backend.sendPluginMessage(CHANNEL, address.getBytes(StandardCharsets.UTF_8));
         // Debug, not info: this now fires on every connect, and an operator does not need
         // a log line per player. The backend states plainly when it actually adopts a key.
         slf4j.debug("[RSPM] Sent the network key to backend '{}'{}.", name,

@@ -302,8 +302,11 @@ public final class ProxyStatusRenderer {
                     + ": " + colour + javaDelivery.publicCheck().outcome() + " &7(" + javaDelivery.publicCheck().detail() + ")");
             if (javaDelivery.publicCheck().outcome() == com.magmaguy.resourcepackmanager.http.delivery.RouteVerifier.Outcome.BLOCKED) {
                 line.accept("&7  Players are still served on an address confirmed for them. If none is, their");
-                line.accept("&7  backend uses its own route. To fix it for everyone, whatever sits in front of");
-                line.accept("&7  the proxy port has to let web (HTTP) traffic through.");
+                line.accept("&7  backend uses its own route. To fix it for everyone, web (HTTP) requests to the");
+                line.accept("&7  proxy port have to reach RSPM: a filter or tunnel in front of the port, or another");
+                line.accept("&7  proxy plugin that takes connections first, can stop them.");
+                line.accept("&7  Or let each backend serve its own pack: set selfHostExternalHost on the backend");
+                line.accept("&7  to its public IP and open its self-host port (/rspm status there says how).");
             }
         }
         if (javaDelivery.packs().isEmpty()) {
