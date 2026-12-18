@@ -148,6 +148,11 @@ public final class GamePortPackService implements AutoCloseable {
         }
     }
 
+    /** Forgets every listener seen requiring the header, after the platform reloaded its settings. */
+    public void forgetProxyProtocolSeen() {
+        proxyProtocolAddresses.clear();
+    }
+
     /** Told by a sniffer whose connection has no PROXY-protocol decoder. */
     void proxyProtocolNotSeen(java.net.SocketAddress local) {
         if (local instanceof java.net.InetSocketAddress inet) proxyProtocolAddresses.remove(inet);

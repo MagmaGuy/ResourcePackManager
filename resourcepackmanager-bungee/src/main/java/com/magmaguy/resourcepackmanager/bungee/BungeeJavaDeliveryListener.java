@@ -14,6 +14,7 @@ import net.md_5.bungee.api.event.ServerConnectedEvent;
 import net.md_5.bungee.api.plugin.Listener;
 import net.md_5.bungee.api.plugin.Plugin;
 import net.md_5.bungee.api.scheduler.ScheduledTask;
+import net.md_5.bungee.api.event.ProxyReloadEvent;
 import net.md_5.bungee.event.EventHandler;
 import net.md_5.bungee.event.EventPriority;
 
@@ -71,7 +72,28 @@ public final class BungeeJavaDeliveryListener implements Listener {
         });
         delivery.service().setHttpConnectionListener(this::releaseFromLoginThrottle);
         delivery.setProxyProtocolListener(this::proxyProtocol);
+        scheduleAttach();
+    }
+
+    private synchronized void scheduleAttach() {
+        if (attachTask != null) attachTask.cancel();
+        attachAttempts = 0;
         attachTask = plugin.getProxy().getScheduler().schedule(plugin, this::attach, 1, 2, TimeUnit.SECONDS);
+    }
+
+    /**
+     * {@code greload} closes every listener and binds new ones, which carry no pack hosting, and can
+     * switch {@code proxy_protocol} on or off. Pack hosting attaches to the new listeners, and until
+     * it has, status says the proxy's port is not served.
+     */
+    @EventHandler
+    public void onProxyReload(ProxyReloadEvent event) {
+        synchronized (attached) {
+            attached.removeIf(listener -> !listener.isOpen());
+        }
+        if (boundAddresses().isEmpty()) delivery.listenerHooked(false, null);
+        delivery.proxySettingsReloaded();
+        scheduleAttach();
     }
 
     /**
@@ -104,7 +126,8 @@ public final class BungeeJavaDeliveryListener implements Listener {
         }
     }
 
-    private void attach() {
+    // Synchronized with scheduleAttach, so an attempt never cancels the task a reload just started.
+    private synchronized void attach() {
         GamePortPackService service = delivery.service();
         String failure = null;
         try {
@@ -118,10 +141,7 @@ public final class BungeeJavaDeliveryListener implements Listener {
         } catch (ReflectiveOperationException | RuntimeException unreadable) {
             failure = "could not attach to the proxy's listeners (" + unreadable.getClass().getSimpleName() + ")";
         }
-        boolean done;
-        synchronized (attached) {
-            done = !attached.isEmpty();
-        }
+        boolean done = !boundAddresses().isEmpty();
         if (done) {
             delivery.listenerHooked(true, null);
             attachTask.cancel();

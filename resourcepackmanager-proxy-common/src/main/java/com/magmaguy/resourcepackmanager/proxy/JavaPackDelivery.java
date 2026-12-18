@@ -258,6 +258,16 @@ public final class JavaPackDelivery {
         return configured || service.proxyProtocolSeenOn(listenerPort.getAsInt());
     }
 
+    /**
+     * The platform reloaded its configuration, which can switch the PROXY protocol on or off. What
+     * was seen on the listener before no longer counts, and the proxy's own port is checked again
+     * on the next poll instead of after the usual wait.
+     */
+    public void proxySettingsReloaded() {
+        service.forgetProxyProtocolSeen();
+        nextPublicCheckMillis = 0L;
+    }
+
     /** Called with an address once its check finished, so offers that waited on it can be resent. */
     public void setOnAddressChecked(Consumer<HostPort> listener) {
         this.onAddressChecked = listener == null ? address -> { } : listener;

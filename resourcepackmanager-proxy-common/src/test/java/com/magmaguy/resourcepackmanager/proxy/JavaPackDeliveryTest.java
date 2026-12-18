@@ -520,6 +520,13 @@ class JavaPackDeliveryTest {
             delivery.poll();
             assertEquals(0, asked.get());
             assertTrue(delivery.snapshot().proxyProtocol());
+
+            // The platform reloads with the PROXY protocol switched off. Nothing that was seen before
+            // counts, and the port is checked on the next poll instead of minutes later.
+            delivery.proxySettingsReloaded();
+            assertFalse(delivery.snapshot().proxyProtocol(), "no stale PROXY state after a reload");
+            delivery.poll();
+            assertTrue(asked.get() > 0, "the proxy's port is checked again right after the reload");
         } finally {
             frontEnded.close().sync();
         }

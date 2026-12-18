@@ -15,6 +15,7 @@ import com.magmaguy.resourcepackmanager.proxy.RspmProxyConfig;
 import com.magmaguy.resourcepackmanager.proxy.ProxyPluginUpdateCoordinator;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
+import com.velocitypowered.api.event.proxy.ProxyReloadEvent;
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
 import com.velocitypowered.api.plugin.Dependency;
 import com.velocitypowered.api.plugin.Plugin;
@@ -59,6 +60,12 @@ public final class RspmVelocityPlugin {
         this.proxy = proxy;
         this.slf4j = slf4j;
         this.dataDir = dataDir;
+    }
+
+    /** {@code /velocity reload} can switch {@code haproxy-protocol} on or off. */
+    @Subscribe
+    public void onProxyReload(ProxyReloadEvent event) {
+        if (javaDelivery != null) javaDelivery.proxySettingsReloaded();
     }
 
     @Subscribe
