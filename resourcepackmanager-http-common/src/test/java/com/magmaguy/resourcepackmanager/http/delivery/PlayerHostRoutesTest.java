@@ -529,4 +529,86 @@ class PlayerHostRoutesTest {
         routes.prepare(HostPort.parse("new.example.com", 25565));
         assertEquals(1, told.size());
     }
+
+    /** Routes whose checks wait in {@code queued} and whose outside requests always arrive here. */
+    private PlayerHostRoutes queuedRoutes(List<Runnable> queued) {
+        RouteVerifier.OutsideProbe arrives = url -> {
+            assertTrue(verifier.observe(url.substring(url.lastIndexOf('-') + 1)));
+            return new ProbeResult(true, 200, 20, null);
+        };
+        return new PlayerHostRoutes(verifier, queued::add, arrives, listeners("0.0.0.0", Set.of()), List::of,
+                recording, name -> {
+                    throw new UnknownHostException(name);
+                });
+    }
+
+    @Test
+    void aCheckRunningWhenThePortStopsBeingServedCountsForNothingUntilItIsServedAgain() {
+        List<Runnable> queued = new ArrayList<>();
+        PlayerHostRoutes routes = queuedRoutes(queued);
+        java.util.concurrent.atomic.AtomicBoolean served = new java.util.concurrent.atomic.AtomicBoolean(true);
+        routes.setPortServed(served::get);
+        List<PlayerHostRoutes.Entry> told = new ArrayList<>();
+        routes.setOnChecked(told::add);
+        HostPort address = HostPort.parse("play.example.com", 25565);
+        routes.prepare(address);
+        assertTrue(routes.isChecking(address));
+
+        // The listener closes (BungeeCord's greload, before it says it reloaded) while the check is out.
+        served.set(false);
+        routes.portUnserved(false);
+        queued.remove(0).run();
+        assertTrue(told.isEmpty(), "a check that may have reached a port without pack hosting records nothing");
+        assertTrue(queued.isEmpty());
+        assertFalse(routes.isChecking(address), "and leaves no check marked as running");
+
+        served.set(true);
+        routes.portServedAgain();
+        assertEquals(1, queued.size(), "checked once the port is served again");
+        queued.remove(0).run();
+        assertEquals("http://play.example.com:25565", routes.trustedBase(address));
+        assertEquals(1, told.size());
+    }
+
+    @Test
+    void aCheckThatEndsAfterThePortIsServedAgainIsRunAgainAtOnce() {
+        List<Runnable> queued = new ArrayList<>();
+        PlayerHostRoutes routes = queuedRoutes(queued);
+        java.util.concurrent.atomic.AtomicBoolean served = new java.util.concurrent.atomic.AtomicBoolean(true);
+        routes.setPortServed(served::get);
+        List<PlayerHostRoutes.Entry> told = new ArrayList<>();
+        routes.setOnChecked(told::add);
+        HostPort address = HostPort.parse("play.example.com", 25565);
+        routes.prepare(address);
+
+        // The port goes and comes back while the check is still out; nothing was waiting yet.
+        served.set(false);
+        routes.portUnserved(false);
+        served.set(true);
+        routes.portServedAgain();
+        assertEquals(1, queued.size());
+        queued.remove(0).run();
+        assertEquals(1, queued.size(), "its own in-progress mark does not stop the check that replaces it");
+        assertTrue(told.isEmpty());
+        queued.remove(0).run();
+        assertEquals("http://play.example.com:25565", routes.trustedBase(address));
+        assertEquals(1, told.size());
+    }
+
+    @Test
+    void addressesWaitingForAPortThatWillNotBeServedAreDropped() {
+        List<Runnable> queued = new ArrayList<>();
+        PlayerHostRoutes routes = queuedRoutes(queued);
+        java.util.concurrent.atomic.AtomicBoolean served = new java.util.concurrent.atomic.AtomicBoolean(true);
+        routes.setPortServed(served::get);
+        routes.prepare(HostPort.parse("play.example.com", 25565));
+        served.set(false);
+        routes.portUnserved(false);
+        queued.remove(0).run();
+        // Pack hosting could not be attached again.
+        routes.portUnserved(true);
+        served.set(true);
+        routes.portServedAgain();
+        assertTrue(queued.isEmpty(), "a later re-attach does not check addresses from long before");
+    }
 }

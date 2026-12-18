@@ -220,12 +220,17 @@ public final class JavaPackDelivery {
     public void listenerHooked(boolean hooked, String failure) {
         this.listenerHooked = hooked;
         this.hookFailure = failure;
-        if (!hooked && failure != null) {
-            logger.warn("Java resource packs cannot be served on the proxy's port: " + failure
-                    + ". Backends keep using their own delivery routes.");
+        if (!hooked) {
+            // A join-address check running now may have reached the port without pack hosting.
+            hostRoutes.portUnserved(failure != null);
+            if (failure != null) {
+                logger.warn("Java resource packs cannot be served on the proxy's port: " + failure
+                        + ". Backends keep using their own delivery routes.");
+            }
+            return;
         }
         // Set before, so a check that ends now either sees the port served or is in this round.
-        if (hooked) hostRoutes.portServedAgain();
+        hostRoutes.portServedAgain();
     }
 
     /**
@@ -270,6 +275,10 @@ public final class JavaPackDelivery {
     public void proxySettingsReloaded() {
         synchronized (portCheckStore) {
             reloads.incrementAndGet();
+            // What the last check found was under the old settings, which may name another port.
+            // Until the next poll checks again, status says the check has not run.
+            publicCheck = null;
+            publicBase = null;
         }
         service.forgetProxyProtocolSeen();
         // Join addresses confirmed under the old settings may no longer lead here.

@@ -41,7 +41,15 @@ import java.util.concurrent.TimeUnit;
  */
 public final class BungeeJavaDeliveryListener implements Listener {
 
-    private static final int MAX_ATTACH_ATTEMPTS = 30;
+    /**
+     * Attempts close together first: a listener {@code greload} just bound takes connections before
+     * pack hosting is on it, and a web request that arrives then reaches BungeeCord's login handler.
+     */
+    private static final long FAST_ATTACH_MILLIS = 10L;
+    private static final int FAST_ATTACH_ATTEMPTS = 300;
+    /** Then further apart, as at startup, where listeners bind once every plugin has enabled. */
+    private static final long SLOW_ATTACH_MILLIS = 2_000L;
+    private static final int SLOW_ATTACH_ATTEMPTS = 30;
 
     private final Plugin plugin;
     private final JavaPackDelivery delivery;
@@ -81,7 +89,8 @@ public final class BungeeJavaDeliveryListener implements Listener {
         if (attachTask != null) attachTask.cancel();
         attachAttempts = 0;
         hookedReported = false;
-        attachTask = plugin.getProxy().getScheduler().schedule(plugin, this::attach, 1, 2, TimeUnit.SECONDS);
+        attachTask = plugin.getProxy().getScheduler().schedule(plugin, this::attach, 0, FAST_ATTACH_MILLIS,
+                TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -139,6 +148,7 @@ public final class BungeeJavaDeliveryListener implements Listener {
                     synchronized (attached) {
                         attached.add(listener);
                     }
+                    listener.closeFuture().addListener(closed -> listenerClosed());
                 }
             }
         } catch (ReflectiveOperationException | RuntimeException unreadable) {
@@ -153,7 +163,7 @@ public final class BungeeJavaDeliveryListener implements Listener {
         }
         if (served >= configuredListeners()) {
             attachTask.cancel();
-        } else if (failure != null || ++attachAttempts >= MAX_ATTACH_ATTEMPTS) {
+        } else if (failure != null || ++attachAttempts >= FAST_ATTACH_ATTEMPTS + SLOW_ATTACH_ATTEMPTS) {
             if (served == 0) {
                 delivery.listenerHooked(false, failure != null ? failure : "the proxy opened no listener to attach to");
             } else if (failure != null) {
@@ -161,6 +171,24 @@ public final class BungeeJavaDeliveryListener implements Listener {
                         + configuredListeners() + " listeners and stopped attaching to the others: " + failure + ".");
             }
             attachTask.cancel();
+        } else if (attachAttempts == FAST_ATTACH_ATTEMPTS) {
+            attachTask.cancel();
+            attachTask = plugin.getProxy().getScheduler().schedule(plugin, this::attach, SLOW_ATTACH_MILLIS,
+                    SLOW_ATTACH_MILLIS, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /**
+     * A listener pack hosting is on closed. {@code greload} closes every listener and binds new ones
+     * before it fires {@link ProxyReloadEvent}, so the port is marked not served here, as it closes:
+     * a join-address check that reaches it before pack hosting is back does not count. Runs on the
+     * listener's event loop; {@link #attach()} never waits on one, so sharing its lock is safe.
+     */
+    private synchronized void listenerClosed() {
+        try {
+            if (boundAddresses().isEmpty()) delivery.listenerHooked(false, null);
+        } catch (RuntimeException shuttingDown) {
+            // The proxy is stopping; nothing is served after this anyway.
         }
     }
 

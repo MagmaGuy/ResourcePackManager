@@ -147,7 +147,8 @@ public final class PlayerHostRoutes {
      * for a moment (BungeeCord binds new listeners, which carry no pack hosting until it attaches
      * again), and a check run then would fail for that reason alone. A check a reload made stale
      * is therefore run again only while the port is served; otherwise its address waits for
-     * {@link #portServedAgain()}.
+     * {@link #portServedAgain()}. Read while this object's lock is held, so the supplier must
+     * neither block nor take a lock.
      */
     public void setPortServed(java.util.function.BooleanSupplier served) {
         this.portServed = served == null ? () -> true : served;
@@ -159,6 +160,20 @@ public final class PlayerHostRoutes {
         } catch (RuntimeException unreadable) {
             return true;
         }
+    }
+
+    /**
+     * This server's port stopped serving pack requests, as when its listener closes. A check
+     * running now may have reached it without pack hosting, so its result is not recorded and the
+     * address is checked again once the port is served.
+     *
+     * @param givenUp true when the port will not be served again without a restart or reload:
+     *                addresses waiting for it are dropped, and their players use their backend's
+     *                route as they do already
+     */
+    public synchronized void portUnserved(boolean givenUp) {
+        generation++;
+        if (givenUp) waiting.clear();
     }
 
     /** This server's port serves pack requests again: addresses a reload left waiting are checked. */
@@ -190,7 +205,8 @@ public final class PlayerHostRoutes {
         if (address == null) return;
         long now = System.currentTimeMillis();
         long startedIn;
-        Entry refused;
+        Entry refused = null;
+        Entry placeholder = null;
         synchronized (this) {
             Entry known = entries.get(address.authority());
             if (known != null && known.trust() == Trust.CHECKING && now - known.atMillis() < WINDOW_MILLIS) return;
@@ -198,15 +214,19 @@ public final class PlayerHostRoutes {
             // refusing the check itself, so it is tried again sooner than a confirmed address is.
             long recheckAfter = known != null && known.trust() == Trust.UNTRUSTED ? RETRY_MILLIS : WINDOW_MILLIS;
             if (known != null && now - known.atMillis() < recheckAfter) return;
+            // A confirmed address keeps serving while it is checked again.
+            boolean refreshing = known != null && known.trust() == Trust.TRUSTED
+                    && now - known.atMillis() < TRUST_MILLIS;
             if (budget(checks, MAX_CHECKS_PER_WINDOW, now)) {
-                refused = null;
-                // A confirmed address keeps serving while it is checked again.
-                boolean refreshing = known != null && known.trust() == Trust.TRUSTED
-                        && now - known.atMillis() < TRUST_MILLIS;
-                if (!refreshing) put(new Entry(address, Trust.CHECKING, "check in progress", now));
+                if (!refreshing) {
+                    placeholder = new Entry(address, Trust.CHECKING, "check in progress", now);
+                    put(placeholder);
+                }
             } else {
-                if (!report) return;
-                refused = new Entry(address, Trust.UNTRUSTED, "checks are used up for now", now);
+                // Without a check its confirmation still stands, and nothing waits on it.
+                if (!report || refreshing) return;
+                refused = new Entry(address, Trust.UNTRUSTED, "not checked, because too many addresses were"
+                        + " checked in the last few minutes; it is checked when a player joins on it later", now);
                 put(refused);
             }
             startedIn = generation;
@@ -215,8 +235,9 @@ public final class PlayerHostRoutes {
             tell(refused);
             return;
         }
+        Entry ownPlaceholder = placeholder;
         try {
-            io.execute(() -> check(address, startedIn));
+            io.execute(() -> check(address, startedIn, ownPlaceholder));
         } catch (RejectedExecutionException shuttingDown) {
             synchronized (this) {
                 entries.remove(address.authority());
@@ -328,7 +349,8 @@ public final class PlayerHostRoutes {
         }
     }
 
-    private void check(HostPort address, long startedIn) {
+    /** @param placeholder the "check in progress" entry this check put, or null when it put none */
+    private void check(HostPort address, long startedIn, Entry placeholder) {
         Entry outcome;
         try {
             outcome = carryOut(address, plan(address));
@@ -340,6 +362,10 @@ public final class PlayerHostRoutes {
         synchronized (this) {
             // Settings changed while it ran (a proxy reload): its answer may no longer hold.
             stale = startedIn != generation;
+            if (stale && placeholder != null && entries.get(address.authority()) == placeholder) {
+                // Its own "in progress" mark would keep the check it is replaced by from starting.
+                entries.remove(address.authority());
+            }
             if (!stale) {
                 put(outcome);
             } else if (!portServed()) {

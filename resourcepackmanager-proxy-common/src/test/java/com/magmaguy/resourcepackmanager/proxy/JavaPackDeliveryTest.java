@@ -618,4 +618,33 @@ class JavaPackDeliveryTest {
             }
         }
     }
+
+    @Test
+    void aReloadForgetsWhatThePortCheckFoundUntilItRunsAgain() throws Exception {
+        delivery.publicIpSource = () -> java.util.Optional.of("127.0.0.1");
+        delivery.publicPortProbe = url -> {
+            try {
+                return new com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.ProbeResult(true,
+                        download(url).statusCode(), 1, null);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new java.io.IOException(interrupted);
+            } catch (Exception failure) {
+                throw new java.io.IOException(failure);
+            }
+        };
+        addBackend("lobby", writePack("a.zip", 1, 50_000));
+        delivery.poll();
+        assertEquals(com.magmaguy.resourcepackmanager.http.delivery.RouteVerifier.Outcome.VERIFIED,
+                delivery.snapshot().publicCheck().outcome());
+
+        // The result was under the old settings, which may have named another port.
+        delivery.proxySettingsReloaded();
+        assertNull(delivery.snapshot().publicCheck(), "status says the check has not run yet");
+        assertNull(delivery.snapshot().publicBase());
+
+        delivery.poll();
+        assertEquals(com.magmaguy.resourcepackmanager.http.delivery.RouteVerifier.Outcome.VERIFIED,
+                delivery.snapshot().publicCheck().outcome());
+    }
 }
