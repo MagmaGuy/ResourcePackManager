@@ -1,5 +1,7 @@
 package com.magmaguy.resourcepackmanager.mixer.engine.internal;
 
+import com.magmaguy.resourcepackmanager.mixer.optimize.SoundCompression;
+
 import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -93,6 +95,13 @@ public final class ZipUtil {
     public static ZipResult zipJavaResourcePackWithSha1(File directory, String targetZipPath,
                                                         BooleanSupplier cancellationRequested,
                                                         boolean optimized) {
+        return zipJavaResourcePackWithSha1(directory, targetZipPath, cancellationRequested, optimized, null);
+    }
+
+    /** @param sounds compresses OGG entries of an optimized archive, or {@code null} to publish them as they are */
+    public static ZipResult zipJavaResourcePackWithSha1(File directory, String targetZipPath,
+                                                        BooleanSupplier cancellationRequested,
+                                                        boolean optimized, SoundCompression sounds) {
         if (!directory.exists()) {
             return new ZipResult(false, null);
         }
@@ -101,7 +110,7 @@ public final class ZipUtil {
         try {
             Files.deleteIfExists(temporary);
             MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
-            zipInternal(directory, temporary.toString(), sha1, cancellationRequested, optimized);
+            zipInternal(directory, temporary.toString(), sha1, cancellationRequested, optimized, sounds);
             checkCancelled(cancellationRequested);
             publishAtomically(temporary, target);
             return new ZipResult(true, sha1.digest());
@@ -126,7 +135,7 @@ public final class ZipUtil {
     private static void zipInternal(File file, String destZipFile,
                                     MessageDigest outputDigest,
                                     BooleanSupplier cancellationRequested,
-                                    boolean optimized) throws IOException {
+                                    boolean optimized, SoundCompression sounds) throws IOException {
         checkCancelled(cancellationRequested);
         List<ParallelZipWriter.Entry> entries =
                 collectZipContents(file, cancellationRequested);
@@ -144,7 +153,7 @@ public final class ZipUtil {
             OutputStream target = outputDigest == null
                     ? buffered
                     : new DigestOutputStream(buffered, outputDigest);
-            if (optimized) ParallelZipWriter.writeOptimized(entries, target, cancellationRequested);
+            if (optimized) ParallelZipWriter.writeOptimized(entries, target, cancellationRequested, sounds);
             else ParallelZipWriter.write(entries, target, cancellationRequested);
             target.flush();
         }

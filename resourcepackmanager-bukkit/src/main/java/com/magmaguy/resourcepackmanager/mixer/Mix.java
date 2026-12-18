@@ -247,7 +247,9 @@ public class Mix {
                 bedrockExcludedFiles,
                 conversionContext.isBedrockSoundConversionEnabled(),
                 bedrockSoundExcludedFiles,
-                DefaultConfig.isOptimizeResourcePack()
+                DefaultConfig.isOptimizeResourcePack(),
+                DefaultConfig.isCompressSounds(),
+                new File(dataFolder, "cache" + File.separator + "sounds")
         );
         if (!bedrockExcludedFiles.isEmpty())
             Logger.info("Bedrock conversion leaves out " + bedrockExcludedFiles.stream().map(File::getName)
@@ -401,18 +403,21 @@ public class Mix {
      */
     static String calculateInputFingerprint(List<File> inputs,
                                             BooleanSupplier cancellationRequested) {
-        return calculateInputFingerprint(inputs, outputRevision(DefaultConfig.isOptimizeResourcePack()),
+        return calculateInputFingerprint(inputs,
+                outputRevision(DefaultConfig.isOptimizeResourcePack(), DefaultConfig.isCompressSounds()),
                 cancellationRequested);
     }
 
     /**
      * The revision that goes into the fingerprint. The optimized archive has different bytes from
      * the plain one, so the setting is part of it; with the setting off the revision is the plain
-     * one, and such a server keeps the fingerprint it already has. Bump the suffix whenever the
-     * optimizer can produce different bytes from the same pack.
+     * one, and such a server keeps the fingerprint it already has. Sound compression is a step of
+     * the optimized archive and counts only with it. Bump a suffix whenever its step can produce
+     * different bytes from the same pack.
      */
-    static String outputRevision(boolean optimizedJavaPack) {
-        return optimizedJavaPack ? MIXER_OUTPUT_REVISION + "+optimized-v1" : MIXER_OUTPUT_REVISION;
+    static String outputRevision(boolean optimizedJavaPack, boolean compressedSounds) {
+        if (!optimizedJavaPack) return MIXER_OUTPUT_REVISION;
+        return MIXER_OUTPUT_REVISION + "+optimized-v1" + (compressedSounds ? "+sounds-v1" : "");
     }
 
     static String calculateInputFingerprint(List<File> inputs,

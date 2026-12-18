@@ -41,6 +41,8 @@ public class DefaultConfig extends ConfigurationFile {
     @Getter
     private static boolean optimizeResourcePack = true;
     @Getter
+    private static boolean compressSounds = true;
+    @Getter
     private static boolean bedrockConversionEnabled = true;
     @Getter
     private static boolean geyserExtensionAutoInstall = true;
@@ -165,6 +167,15 @@ public class DefaultConfig extends ConfigurationFile {
                         "bookkeeping per file. The Bedrock pack is not affected.",
                         "Changing this setting changes the pack once, so players download it one more time."),
                 fileConfiguration, "optimizeResourcePack", true);
+        compressSounds = ConfigurationEngine.setBoolean(
+                List.of(
+                        "Re-encodes long soundtracks in the Java resource pack at a lower quality, which makes the",
+                        "download smaller. In a blind listening test the result could not be told from the original.",
+                        "Only stereo tracks of ten seconds or longer are touched, and only when that saves a tenth or",
+                        "more of the file. Sound effects and the Bedrock pack are left as they are.",
+                        "Needs optimizeResourcePack. Changing this setting changes the pack once, so players download",
+                        "it one more time."),
+                fileConfiguration, "compressSounds", true);
 
         bedrockConversionEnabled = ConfigurationEngine.setBoolean(
                 List.of("Enables automatic conversion of the merged Java resource pack to a Bedrock resource pack for GeyserMC."),

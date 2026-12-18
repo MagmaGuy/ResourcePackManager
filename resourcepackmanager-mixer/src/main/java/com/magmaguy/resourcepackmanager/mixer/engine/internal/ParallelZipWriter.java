@@ -1,6 +1,7 @@
 package com.magmaguy.resourcepackmanager.mixer.engine.internal;
 
 import com.magmaguy.resourcepackmanager.mixer.optimize.PngOptimizer;
+import com.magmaguy.resourcepackmanager.mixer.optimize.SoundCompression;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -64,6 +65,9 @@ import java.util.zip.Deflater;
  * stored uncompressed when deflating does not shrink them, which is the usual case for PNG and
  * OGG. PNG entries first go through {@link PngOptimizer}, which keeps every pixel. Each of these
  * depends only on the entry's own bytes, so unchanged inputs still produce an unchanged archive.</p>
+ *
+ * <p>Given a {@link SoundCompression}, OGG entries go through it as well. That step is lossy: long
+ * soundtracks are re-encoded at a lower quality. It is just as repeatable.</p>
  *
  * <h2>Cancellation</h2>
  * <p>{@link CancellationException} propagates from both the splice loop and the worker tasks, so a
@@ -138,7 +142,7 @@ public final class ParallelZipWriter {
      */
     public static void write(List<Entry> entries, OutputStream out,
                              BooleanSupplier cancellationRequested) throws IOException {
-        write(entries, out, cancellationRequested, false);
+        write(entries, out, cancellationRequested, false, null);
     }
 
     /**
@@ -148,17 +152,24 @@ public final class ParallelZipWriter {
      */
     public static void writeOptimized(List<Entry> entries, OutputStream out,
                                       BooleanSupplier cancellationRequested) throws IOException {
-        write(entries, out, cancellationRequested, true);
+        write(entries, out, cancellationRequested, true, null);
     }
 
-    private static void write(List<Entry> entries, OutputStream out,
-                              BooleanSupplier cancellationRequested, boolean optimized) throws IOException {
+    /** As {@link #writeOptimized(List, OutputStream, BooleanSupplier)}, with OGG entries compressed by {@code sounds}. */
+    public static void writeOptimized(List<Entry> entries, OutputStream out,
+                                      BooleanSupplier cancellationRequested,
+                                      SoundCompression sounds) throws IOException {
+        write(entries, out, cancellationRequested, true, sounds);
+    }
+
+    private static void write(List<Entry> entries, OutputStream out, BooleanSupplier cancellationRequested,
+                              boolean optimized, SoundCompression sounds) throws IOException {
         checkCancelled(cancellationRequested);
         CountingOutputStream counting = new CountingOutputStream(out);
         List<CentralRecord> central = new ArrayList<>(entries.size());
 
         if (!entries.isEmpty()) {
-            compressAndSplice(entries, counting, central, cancellationRequested, optimized);
+            compressAndSplice(entries, counting, central, cancellationRequested, optimized, sounds);
         }
 
         checkCancelled(cancellationRequested);
@@ -174,7 +185,7 @@ public final class ParallelZipWriter {
     private static void compressAndSplice(List<Entry> entries, CountingOutputStream out,
                                           List<CentralRecord> central,
                                           BooleanSupplier cancellationRequested,
-                                          boolean optimized) throws IOException {
+                                          boolean optimized, SoundCompression sounds) throws IOException {
         try (CompressionOperation operation = new CompressionOperation(
                 Math.min(MAX_WORKERS, entries.size()))) {
             ArrayDeque<PendingCompression> inFlight =
@@ -192,7 +203,7 @@ public final class ParallelZipWriter {
                         break;
                     }
                     Future<Compressed> future = operation.submit(optimized && !plan.directToDisk()
-                            ? optimizedTask(entry, cancellationRequested)
+                            ? optimizedTask(entry, cancellationRequested, sounds)
                             : compressionTask(entry, plan, operation.tempDirectory(),
                                     cancellationRequested, optimized));
                     inFlight.add(new PendingCompression(future, plan.reservedBytes()));
@@ -238,12 +249,16 @@ public final class ParallelZipWriter {
      * The optimized path for an entry small enough to hold in memory: recompress a PNG, deflate at
      * the strongest level, and keep the raw bytes instead when deflating gains nothing.
      */
-    private static Callable<Compressed> optimizedTask(Entry entry, BooleanSupplier cancellationRequested) {
+    private static Callable<Compressed> optimizedTask(Entry entry, BooleanSupplier cancellationRequested,
+                                                      SoundCompression sounds) {
         return () -> {
             checkCancelled(cancellationRequested);
             byte[] content = Files.readAllBytes(entry.file());
             if (entry.name().regionMatches(true, entry.name().length() - 4, ".png", 0, 4)) {
                 content = PngOptimizer.optimize(content);
+                checkCancelled(cancellationRequested);
+            } else if (sounds != null && entry.name().regionMatches(true, entry.name().length() - 4, ".ogg", 0, 4)) {
+                content = sounds.apply(content);
                 checkCancelled(cancellationRequested);
             }
             CRC32 crc = new CRC32();

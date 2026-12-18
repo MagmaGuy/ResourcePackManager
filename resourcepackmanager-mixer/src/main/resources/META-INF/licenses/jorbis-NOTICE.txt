@@ -1,0 +1,7 @@
+ResourcePackManager includes JOrbis 0.0.17 (org.jcraft:jorbis), a pure Java Ogg Vorbis decoder by JCraft, Inc.,
+relocated to com.magmaguy.resourcepackmanager.jcraft. It is used unmodified to decode soundtracks before they are
+re-encoded.
+
+JOrbis is distributed under the GNU Lesser General Public License, version 2.1 or later:
+  http://www.jcraft.com/jorbis/
+  https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html

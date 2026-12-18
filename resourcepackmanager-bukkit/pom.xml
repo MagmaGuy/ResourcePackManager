@@ -132,6 +132,14 @@
                                     <pattern>org.bstats</pattern>
                                     <shadedPattern>com.magmaguy.resourcepackmanager.bstats</shadedPattern>
                                 </relocation>
+                                <relocation>
+                                    <pattern>org.xiph</pattern>
+                                    <shadedPattern>com.magmaguy.resourcepackmanager.xiph</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>com.jcraft</pattern>
+                                    <shadedPattern>com.magmaguy.resourcepackmanager.jcraft</shadedPattern>
+                                </relocation>
                                 <!-- Relocate the shaded MagmaCore so its static singleton (and
                                      config-folder resolution via MagmaCore.getInstance().getRequestingPlugin())
                                      is isolated per plugin. Without this, every plugin that ships MagmaCore

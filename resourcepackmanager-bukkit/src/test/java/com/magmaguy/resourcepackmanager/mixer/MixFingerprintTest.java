@@ -37,11 +37,19 @@ class MixFingerprintTest {
         Files.write(input, new byte[]{1, 2, 3, 4});
 
         String optimized = Mix.calculateInputFingerprint(
-                List.of(input.toFile()), Mix.outputRevision(true), () -> false);
+                List.of(input.toFile()), Mix.outputRevision(true, false), () -> false);
         String plain = Mix.calculateInputFingerprint(
-                List.of(input.toFile()), Mix.outputRevision(false), () -> false);
+                List.of(input.toFile()), Mix.outputRevision(false, false), () -> false);
 
         assertNotEquals(optimized, plain,
                 "The optimized and the plain archive have different bytes, so neither may be reused for the other");
+    }
+
+    @Test
+    void switchingSoundCompressionInvalidatesAnOptimizedMixOnly() {
+        assertNotEquals(Mix.outputRevision(true, true), Mix.outputRevision(true, false),
+                "Compressed sounds change the optimized archive");
+        assertEquals(Mix.outputRevision(false, true), Mix.outputRevision(false, false),
+                "Sound compression is a step of the optimized archive, so it changes nothing without it");
     }
 }

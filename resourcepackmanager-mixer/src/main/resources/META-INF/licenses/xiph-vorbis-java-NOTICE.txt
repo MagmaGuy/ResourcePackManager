@@ -1,0 +1,14 @@
+org.xiph.libogg and org.xiph.libvorbis are the Java port of libogg 1.1.3 and libvorbis 1.1.2 published by
+the Xiph.Org Foundation as vorbis-java 1.0.0-beta:
+
+  https://downloads.xiph.org/releases/vorbis-java/vorbis-java-1.0.0-beta.zip
+  SHA-256 dd89c3782b4d97cb89af3caef6050d9c7997e520db4972107e0a4eb7b5af273d
+
+They are distributed under the BSD-style licence in xiph-vorbis-java-COPYING.txt.
+
+Changes made for ResourcePackManager:
+- org.xiph.libshout and the example encoder are not included.
+- The one System.exit call (vorbis_block, floor fit) throws IllegalStateException instead.
+- Console prints on error paths were removed.
+- Boxed-number constructors (new Float(x), new Double(x)), deprecated for removal in current JDKs, were
+  replaced by Float.valueOf(x) and Double.valueOf(x).

@@ -4,6 +4,7 @@ import com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryClea
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.Cancellation;
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.Sha1;
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.ZipUtil;
+import com.magmaguy.resourcepackmanager.mixer.optimize.SoundCompression;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -147,9 +148,14 @@ public final class MixEngine {
                     throw new IOException("Previously verified Java archive changed during Bedrock rebuild");
                 sha1Bytes = java.util.HexFormat.of().parseHex(sha1Hex);
             } else {
+                SoundCompression sounds = input.optimizeJavaPack() && input.compressSounds()
+                        ? new SoundCompression(input.soundCacheDir() == null ? null : input.soundCacheDir().toPath())
+                        : null;
                 ZipUtil.ZipResult zipResult = ZipUtil.zipJavaResourcePackWithSha1(
                         mergedDir, mergedZip.getAbsolutePath(), cancellationRequested,
-                        input.optimizeJavaPack());
+                        input.optimizeJavaPack(), sounds);
+                // Sounds no pack has shipped for a month no longer need their stored result.
+                if (sounds != null && zipResult.success()) sounds.removeUnused(java.time.Duration.ofDays(30));
                 checkCancelled();
                 if (!zipResult.success())
                     throw new IOException("Failed to zip merged resource pack into " + mergedZip.getAbsolutePath());
