@@ -27,6 +27,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class BlocksAtlasSanitizerTest {
 
+    /**
+     * The mixer reclaims its staging folders on a background thread. JUnit removes the temporary
+     * folder as soon as a test returns, and the two deleting the same tree at once made these tests
+     * fail now and then.
+     */
+    @org.junit.jupiter.api.AfterEach
+    void letTheStagingCleanerFinish() throws InterruptedException {
+        org.junit.jupiter.api.Assertions.assertTrue(
+                com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner.awaitIdle(10_000),
+                "Mixer staging cleanup did not finish");
+    }
+
     @Test
     void everyDirectoryUsesOnlyPackTexturesAndUnsafeSpritesUseSafeAliases(@TempDir Path tempDir) throws Exception {
         Map<String, byte[]> entries = new LinkedHashMap<>();

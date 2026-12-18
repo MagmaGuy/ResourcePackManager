@@ -39,6 +39,9 @@ public final class AsyncDirectoryCleaner {
 
     private static final AtomicInteger TRASH_COUNTER = new AtomicInteger();
 
+    /** Deletes handed off and not yet finished. */
+    private static final AtomicInteger PENDING = new AtomicInteger();
+
     private AsyncDirectoryCleaner() {
     }
 
@@ -107,13 +110,39 @@ public final class AsyncDirectoryCleaner {
     }
 
     private static boolean submit(File trash) {
+        PENDING.incrementAndGet();
         try {
-            CLEANER.execute(() -> recursivelyDelete(trash));
+            CLEANER.execute(() -> {
+                try {
+                    recursivelyDelete(trash);
+                } finally {
+                    PENDING.decrementAndGet();
+                }
+            });
             return true;
         } catch (RejectedExecutionException shuttingDown) {
-            recursivelyDelete(trash);
+            try {
+                recursivelyDelete(trash);
+            } finally {
+                PENDING.decrementAndGet();
+            }
             return true;
         }
+    }
+
+    /**
+     * Waits until every delete handed off so far has finished. For tests, whose temporary folders
+     * JUnit removes as soon as a test returns; the plugin never waits for the cleaner.
+     *
+     * @return whether the cleaner finished within the time given
+     */
+    public static boolean awaitIdle(long timeoutMillis) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (PENDING.get() > 0) {
+            if (System.nanoTime() >= deadline) return false;
+            Thread.sleep(10);
+        }
+        return true;
     }
 
     private static void recursivelyDelete(File file) {

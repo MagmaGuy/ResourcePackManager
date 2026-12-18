@@ -24,6 +24,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * one pack's item either way.
  */
 final class BedrockExcludedPacksTest {
+
+    /**
+     * The mixer reclaims its staging folders on a background thread. JUnit removes the temporary
+     * folder as soon as a test returns, and the two deleting the same tree at once made these tests
+     * fail now and then.
+     */
+    @org.junit.jupiter.api.AfterEach
+    void letTheStagingCleanerFinish() throws InterruptedException {
+        org.junit.jupiter.api.Assertions.assertTrue(
+                com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner.awaitIdle(10_000),
+                "Mixer staging cleanup did not finish");
+    }
     private static final MixerLogger SILENT = new MixerLogger() {
         public void info(String message) { }
         public void warn(String message) { }
