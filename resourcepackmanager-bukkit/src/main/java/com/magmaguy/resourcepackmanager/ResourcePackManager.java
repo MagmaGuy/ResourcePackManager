@@ -107,6 +107,8 @@ public class ResourcePackManager extends JavaPlugin {
         new DefaultConfig();
         new CompatiblePluginConfig();
 
+        registerDeliveryListeners();
+
         NightbreakPluginBootstrap.startInitialization(this,
                 new PluginInitializationConfig("ResourcePackManager", null, 10),
                 NIGHTBREAK_PLUGIN_SPEC,
@@ -132,6 +134,24 @@ public class ResourcePackManager extends JavaPlugin {
                     }
                 });
         Mix.publishVerifiedExistingMixAsync();
+    }
+
+    /**
+     * The listeners pack delivery depends on: joins, quits and each client's reports on the pack it was sent.
+     * They are registered before the saved pack is published at the end of {@link #onEnable}, which happens while
+     * MagmaCore still waits for other plugins. Registered later, as they were, a failed download reported in
+     * that gap was never heard: the delivery stayed "offered", the publication repeated once start-up finished
+     * found it under way and sent nothing, and the player was left without the pack. /rspm reload unregisters
+     * every listener of this plugin in {@link #onDisable}, so each enable registers them once.
+     */
+    private void registerDeliveryListeners() {
+        if (!DefaultConfig.isAutoHost() && !DefaultConfig.isSelfHostForce()) return;
+        Bukkit.getPluginManager().registerEvents(new PlayerManager(), this);
+        // Paper tells a plugin which address a player connected to; Spigot only does at login.
+        if (!com.magmaguy.easyminecraftgoals.network.ServerNetworkAccess.exposesVirtualHost()) {
+            Bukkit.getPluginManager().registerEvents(
+                    new com.magmaguy.resourcepackmanager.playermanager.LoginHostListener(), this);
+        }
     }
 
     @Override
@@ -198,14 +218,7 @@ public class ResourcePackManager extends JavaPlugin {
         ThirdPartyResourcePack.startResourcePackChangeWatchdog();
 
         initializationContext.step("Event Listeners");
-        if (DefaultConfig.isAutoHost() || DefaultConfig.isSelfHostForce()) {
-            Bukkit.getPluginManager().registerEvents(new PlayerManager(), this);
-            // Paper tells a plugin which address a player connected to; Spigot only does at login.
-            if (!com.magmaguy.easyminecraftgoals.network.ServerNetworkAccess.exposesVirtualHost()) {
-                Bukkit.getPluginManager().registerEvents(
-                        new com.magmaguy.resourcepackmanager.playermanager.LoginHostListener(), this);
-            }
-        }
+        // The pack delivery listeners are registered in onEnable, before the saved pack is published.
         Bukkit.getPluginManager().registerEvents(new ItemsAdderWarningListener(), this);
         // Self-gates on the proxy-missing-RSPM + Bedrock condition, so it is
         // cheap to register unconditionally and stays silent otherwise.

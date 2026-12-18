@@ -1,0 +1,51 @@
+package com.magmaguy.resourcepackmanager;
+
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * The saved pack is published at the end of {@code onEnable}, while MagmaCore still waits for other plugins. A
+ * client's report on that pack is only acted on if the delivery listeners are registered by then; a delivery whose
+ * failure nobody heard is never retried (PackDeliveryTest shows both halves). No test server can enable the plugin
+ * here, so this reads the order from the source.
+ */
+final class DeliveryListenerOrderTest {
+    private static final Path SOURCE = Path.of("src", "main", "java", "com", "magmaguy", "resourcepackmanager",
+            "ResourcePackManager.java");
+
+    @Test
+    void deliveryListenersAreRegisteredBeforeTheSavedPackIsPublished() throws Exception {
+        String source = Files.readString(SOURCE, StandardCharsets.UTF_8);
+        String enable = source.substring(source.indexOf("public void onEnable()"), source.indexOf("public void onLoad()"));
+
+        int register = enable.indexOf("registerDeliveryListeners();");
+        int configuration = enable.indexOf("new DefaultConfig();");
+        int initialization = enable.indexOf("NightbreakPluginBootstrap.startInitialization(");
+        int publication = enable.indexOf("Mix.publishVerifiedExistingMixAsync();");
+
+        assertTrue(configuration >= 0 && register > configuration, "the listeners need the configuration");
+        assertTrue(initialization > register, "before MagmaCore starts waiting for other plugins");
+        assertTrue(publication > register, "before the saved pack is published");
+    }
+
+    @Test
+    void deliveryListenersAreRegisteredInOnePlace() throws Exception {
+        String source = Files.readString(SOURCE, StandardCharsets.UTF_8);
+
+        assertEquals(1, count(source, "new PlayerManager()"));
+        assertEquals(1, count(source, "LoginHostListener()"));
+        assertEquals(2, count(source, "registerDeliveryListeners()"), "its declaration and its one call");
+    }
+
+    private static int count(String text, String part) {
+        int count = 0;
+        for (int at = text.indexOf(part); at >= 0; at = text.indexOf(part, at + 1)) count++;
+        return count;
+    }
+}

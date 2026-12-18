@@ -286,6 +286,46 @@ class PackDeliveryTest {
     }
 
     // ------------------------------------------------------------------
+    // Start-up: the saved pack is published before the rest of the plugin is ready
+    // ------------------------------------------------------------------
+
+    /**
+     * The saved pack goes out early and its download fails while start-up is still going on. The client's report
+     * is what recovers the player; the same pack published again at the end of start-up adds nothing to a
+     * delivery under way. So the report must be heard, which is why the status listener is registered before the
+     * saved pack is published (ResourcePackManager.onEnable; DeliveryListenerOrderTest pins that order).
+     */
+    @Test
+    void aDownloadThatFailsDuringStartUpIsRecoveredByItsReportNotByTheRepeatedPublication() {
+        server.selfSha = A;
+        join(p); // the early publication
+        delivery.status(p, "ACCEPTED");
+
+        // Heard: the only route is retried after the resend delay.
+        delivery.status(p, "FAILED_DOWNLOAD");
+        server.advance(PackDelivery.RESEND_DELAY_TICKS);
+        assertEquals(List.of("self", "self"), server.sentTo(p));
+        load(p);
+
+        // Start-up finishes and publishes the unchanged pack once more.
+        delivery.packChanged();
+        delivery.routesChangedForAll();
+        assertEquals(2, server.sentTo(p).size(), "a loaded pack is not sent again");
+    }
+
+    /** The other half: a report nobody heard leaves the delivery offered, and no later publication retries it. */
+    @Test
+    void aFailureNobodyHeardIsNotRetriedByTheRepeatedPublication() {
+        server.selfSha = A;
+        join(p); // the early publication; its failed download is never reported to the delivery
+
+        delivery.packChanged();
+        delivery.routesChangedForAll();
+        server.advance(PackDelivery.RESEND_DELAY_TICKS * 4);
+        assertEquals(List.of("self"), server.sentTo(p));
+    }
+
+    // ------------------------------------------------------------------
 
     private void join(UUID player) {
         server.online.add(player);
