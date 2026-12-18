@@ -45,8 +45,10 @@ import java.util.regex.Pattern;
  *
  * <p>A name the copy and the texture that stays both answer to must mean that texture in every atlas. A source can
  * serve one texture under another's name: a {@code single} source with a {@code sprite}, or a folder scan whose
- * prefix is not its folder. When any name of a group is served that way, sharing could point a model at other
- * pixels, so the whole group stays as it is.</p>
+ * prefix is not its folder. Such a source ties two names together: the one it gives out, which sharing could point
+ * at other pixels, and the texture it reads, whose removal would take the given name away. When a group holds either
+ * end of such a tie, the whole group stays as it is. Folder scans read overlays too, so textures only an overlay
+ * holds count.</p>
  */
 public final class DuplicateTextures {
     private static final Pattern TEXTURE = Pattern.compile("assets/([^/]+)/textures/(.+)\\.png");
@@ -137,8 +139,12 @@ public final class DuplicateTextures {
         // 2. What the atlases do. An unknown kind of source ends the step; folder scans and listings are noted.
         Set<String> listedByName = new HashSet<>();
         List<String> scannedFolders = new ArrayList<>();
-        // Sprite names some source gives to a texture other than the one of that name.
+        // Sprite names some source gives to a texture other than the one of that name, and the textures such a
+        // source reads. A folder scan reads every texture in its folder, the ones only an overlay holds included.
         Set<String> servedAsAnother = new HashSet<>();
+        Set<String> servedUnderAnotherName = new HashSet<>();
+        Set<String> everyTextureId = new TreeSet<>(textureIds);
+        everyTextureId.addAll(overlaid);
         for (String name : names) {
             if (!ATLAS.matcher(name).matches()) continue;
             byte[] content = readBounded(reader, name, maxFileBytes);
@@ -151,18 +157,24 @@ public final class DuplicateTextures {
                 if (type.startsWith("minecraft:")) type = type.substring(10);
                 if (type.equals("single")) {
                     if (isPlainSingle(source)) listedByName.add(source.get("resource").getAsString());
-                    else if (string(source.get("sprite")) != null) servedAsAnother.add(withNamespace(string(source.get("sprite"))));
+                    else if (string(source.get("sprite")) != null) {
+                        servedAsAnother.add(withNamespace(string(source.get("sprite"))));
+                        if (string(source.get("resource")) != null)
+                            servedUnderAnotherName.add(withNamespace(string(source.get("resource"))));
+                    }
                 } else if (type.equals("directory") && string(source.get("source")) != null) {
                     String folder = string(source.get("source")) + "/";
                     scannedFolders.add(folder);
                     String prefix = string(source.get("prefix"));
                     if (prefix == null) prefix = "";
                     if (!prefix.equals(folder)) {
-                        for (String id : textureIds) {
+                        for (String id : everyTextureId) {
                             int colon = id.indexOf(':');
                             if (!id.startsWith(folder, colon + 1)) continue;
                             String sprite = id.substring(0, colon + 1) + prefix + id.substring(colon + 1 + folder.length());
-                            if (!sprite.equals(id)) servedAsAnother.add(sprite);
+                            if (sprite.equals(id)) continue;
+                            servedAsAnother.add(sprite);
+                            servedUnderAnotherName.add(id);
                         }
                     }
                 } else {
@@ -179,7 +191,8 @@ public final class DuplicateTextures {
         }
         Set<String> aliasedGroups = new HashSet<>();
         for (Map.Entry<String, String> copy : keptByCopy.entrySet()) {
-            if (servedAsAnother.contains(copy.getKey()) || servedAsAnother.contains(copy.getValue()))
+            if (servedAsAnother.contains(copy.getKey()) || servedAsAnother.contains(copy.getValue())
+                    || servedUnderAnotherName.contains(copy.getKey()) || servedUnderAnotherName.contains(copy.getValue()))
                 aliasedGroups.add(copy.getValue());
         }
         keptByCopy.values().removeIf(aliasedGroups::contains);
