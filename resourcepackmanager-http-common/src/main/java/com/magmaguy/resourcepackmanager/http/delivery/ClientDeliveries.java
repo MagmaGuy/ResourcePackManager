@@ -116,10 +116,20 @@ public final class ClientDeliveries {
         if (samePack && automatic
                 && (session.phase == Phase.OFFERED || session.phase == Phase.ACCEPTED
                 || session.phase == Phase.DOWNLOADED)
-                && session.current != null && session.sends > 0 && !session.failedRoutes.contains(session.current.id())
-                && contains(routes, session.current.id())) {
-            // The same pack is already on its way on a route that is still valid.
-            return new NoAction();
+                && session.current != null && session.sends > 0 && !session.failedRoutes.contains(session.current.id())) {
+            if (contains(routes, session.current.id())) {
+                // The same pack is already on its way on a route that is still valid.
+                return new NoAction();
+            }
+            // A route can come back under another id for the same URL: a player's own address is confirmed
+            // first, then the server's address turns out to be that very endpoint. The client is fetching the
+            // same bytes from the same place, so the download in progress carries on under the route's new id.
+            Route renamed = sameUrl(routes, session.current, session.failedRoutes);
+            if (renamed != null) {
+                session.current = renamed;
+                session.routes = List.copyOf(routes);
+                return new NoAction();
+            }
         }
         if (!samePack) {
             session = new Session();
@@ -325,6 +335,15 @@ public final class ClientDeliveries {
     private static boolean contains(List<Route> routes, String id) {
         for (Route route : routes) if (route.id().equals(id)) return true;
         return false;
+    }
+
+    /** The first route with the URL of {@code current} that has not failed for this client, or null. */
+    private static Route sameUrl(List<Route> routes, Route current, Set<String> failedRoutes) {
+        if (current.url() == null) return null;
+        for (Route route : routes) {
+            if (current.url().equals(route.url()) && !failedRoutes.contains(route.id())) return route;
+        }
+        return null;
     }
 
     private Counters counter(Route route) {

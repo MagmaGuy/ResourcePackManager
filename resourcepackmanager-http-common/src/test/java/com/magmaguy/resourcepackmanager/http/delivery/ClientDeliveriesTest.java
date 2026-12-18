@@ -112,6 +112,40 @@ class ClientDeliveriesTest {
         assertInstanceOf(Send.class, deliveries.offer(player, "c".repeat(40), SIZE, List.of(SAME_PORT), true, 300L));
     }
 
+    /**
+     * A player's own address is confirmed first and the pack goes out on it. Then the server's own address is
+     * confirmed, it is the very same endpoint, and the route comes back under another id. That is the download
+     * already in progress: nothing is sent again, whatever the client has reported so far, and a failure
+     * afterwards moves on to another route instead of the same URL once more.
+     */
+    @Test
+    void theSameUrlUnderAnotherRouteIdIsTheDownloadInProgress() {
+        Route byAddress = new Route("address:http://a", "player's address", SAME_PORT.url(), true);
+        for (String reached : new String[]{"OFFERED", "ACCEPTED", "DOWNLOADED"}) {
+            ClientDeliveries fresh = new ClientDeliveries();
+            assertInstanceOf(Send.class, fresh.offer(player, SHA, SIZE, List.of(byAddress), true, 0), reached);
+            if (!reached.equals("OFFERED")) fresh.status(player, "Steve", "ACCEPTED", 10L);
+            if (reached.equals("DOWNLOADED")) fresh.status(player, "Steve", "DOWNLOADED", 20L);
+
+            assertInstanceOf(NoAction.class,
+                    fresh.offer(player, SHA, SIZE, List.of(SAME_PORT, REMOTE), true, 100L), reached);
+
+            Send next = assertInstanceOf(Send.class, fresh.status(player, "Steve", "FAILED_DOWNLOAD", 200L), reached);
+            assertEquals(REMOTE, next.route(), reached);
+        }
+    }
+
+    @Test
+    void aUrlThatAlreadyFailedUnderItsNewIdIsNotTakenForTheDownloadInProgress() {
+        Route byAddress = new Route("address:http://a", "player's address", SAME_PORT.url(), true);
+        assertEquals(SAME_PORT, assertInstanceOf(Send.class,
+                deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT, byAddress), true, 0)).route());
+        assertEquals(byAddress, assertInstanceOf(Send.class, status("FAILED_DOWNLOAD")).route());
+
+        // The address route goes away; the only other name for its URL is the one that failed.
+        assertInstanceOf(Send.class, deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT, REMOTE), true, 2_000L));
+    }
+
     @Test
     void aRouteThatDisappearedIsReplacedForADownloadInProgress() {
         deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT, REMOTE), true, 0);
