@@ -151,6 +151,8 @@ public final class BungeeJavaDeliveryListener implements Listener {
                     listener.closeFuture().addListener(closed -> listenerClosed());
                 }
             }
+        } catch (java.util.ConcurrentModificationException binding) {
+            // BungeeCord added a listener while its set was being read; the next attempt reads it again.
         } catch (ReflectiveOperationException | RuntimeException unreadable) {
             failure = "could not attach to the proxy's listeners (" + unreadable.getClass().getSimpleName() + ")";
         }
@@ -186,7 +188,11 @@ public final class BungeeJavaDeliveryListener implements Listener {
      */
     private synchronized void listenerClosed() {
         try {
-            if (boundAddresses().isEmpty()) delivery.listenerHooked(false, null);
+            if (boundAddresses().isEmpty()) {
+                // A listener attached later in this round says again that the port is served.
+                hookedReported = false;
+                delivery.listenerHooked(false, null);
+            }
         } catch (RuntimeException shuttingDown) {
             // The proxy is stopping; nothing is served after this anyway.
         }

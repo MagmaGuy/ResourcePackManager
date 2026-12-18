@@ -85,7 +85,10 @@ public final class PlayerHostRoutes {
     private final PinnedTransport transport;
     private final LocalNameResolver resolver;
     private final Map<String, Entry> entries = new LinkedHashMap<>(16, 0.75f, true);
-    /** Raised by {@link #forgetAll()}; a check started before it does not record its result. */
+    /**
+     * Raised by {@link #forgetAll()} and {@link #portUnserved(boolean)}; a check started before it
+     * does not record its result.
+     */
     private long generation;
     private final ArrayDeque<Long> checks = new ArrayDeque<>();
     private final ArrayDeque<Long> outsideChecks = new ArrayDeque<>();
@@ -238,9 +241,12 @@ public final class PlayerHostRoutes {
         Entry ownPlaceholder = placeholder;
         try {
             io.execute(() -> check(address, startedIn, ownPlaceholder));
-        } catch (RejectedExecutionException shuttingDown) {
+        } catch (RejectedExecutionException shuttingDownOrFull) {
+            // Only its own mark goes: a confirmed address being checked again stays confirmed.
             synchronized (this) {
-                entries.remove(address.authority());
+                if (ownPlaceholder != null && entries.get(address.authority()) == ownPlaceholder) {
+                    entries.remove(address.authority());
+                }
             }
         }
     }
