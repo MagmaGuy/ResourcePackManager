@@ -47,6 +47,14 @@ class BaseItemResolverFreeMinecraftModelsBoneTest {
                 "a bone nothing declares must not also map under the ten generic fallback items");
     }
 
+    /** After FreeMinecraftModels 2.19.4 a model's bones share {@code items/bones/<model>.json}. */
+    @Test
+    void aModelsSharedBoneDefinitionMapsOnlyUnderTheBoneCarrier() throws Exception {
+        assertEquals(List.of(BONE_CARRIER), resolve(freeMinecraftModels("bones/em_ghoul"), Map.of(), List.of()));
+        assertEquals(List.of(BONE_CARRIER), resolve(freeMinecraftModels("bones/em_knight_sword"), Map.of(), List.of()),
+                "a model called sword is not a sword either");
+    }
+
     @Test
     void aBoneNamedLikeAToolMapsOnlyUnderTheBoneCarrier() throws Exception {
         assertEquals(List.of(BONE_CARRIER), resolve(freeMinecraftModels("em_knight/sword_arm"), Map.of(), List.of()),

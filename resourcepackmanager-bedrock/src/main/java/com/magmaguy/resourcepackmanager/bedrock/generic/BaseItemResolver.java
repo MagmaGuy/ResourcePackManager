@@ -148,11 +148,14 @@ public final class BaseItemResolver {
     }
 
     /**
-     * Whether this is the items definition FreeMinecraftModels writes for one bone of a model,
-     * {@code assets/freeminecraftmodels/items/<model>/<bone>.json}. Its other definitions are
+     * Whether this is an items definition FreeMinecraftModels writes for the bones of a model:
+     * {@code assets/freeminecraftmodels/items/bones/<model>.json}, which holds every bone of the
+     * model as a case selected by the item's custom model data string, or up to FreeMinecraftModels
+     * 2.19.4 one {@code items/<model>/<bone>.json} per bone. Its other definitions are
      * display models ({@code display/<id>}), particle sprites ({@code particle/<key>/<index>})
      * and items at the namespace root such as {@code christmas_hat}; those can sit on other
-     * base items and keep their guesses.
+     * base items and keep their guesses. FreeMinecraftModels relies on every other subfolder
+     * counting as bones, so a new kind of definition that is not one needs its own exception here.
      *
      * <p>A bone only ever shows on {@link #FMM_BONE_CARRIER}: MagmaCore's packet armor stand and
      * packet item display both carry it there, and Bedrock viewers get the armor stand. The
