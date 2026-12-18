@@ -31,6 +31,19 @@ class AutoHostRoutingTest {
     }
 
     @Test
+    void theMinecraftPortServesPacksOnlyWhereAutomaticSelfHostingIsAllowed() {
+        // (samePortHosting, networkModeActive, selfHostEnabled, selfHostForce)
+        assertTrue(AutoHost.shouldHostOnGamePort(true, false, true, false));
+        assertFalse(AutoHost.shouldHostOnGamePort(true, false, false, false),
+                "selfHostEnabled: false opts out of every self-hosted route, the Minecraft port included");
+        assertFalse(AutoHost.shouldHostOnGamePort(true, false, true, true),
+                "forced self-hosting uses its one fixed address and checks no player addresses");
+        assertFalse(AutoHost.shouldHostOnGamePort(true, false, false, true));
+        assertFalse(AutoHost.shouldHostOnGamePort(false, false, true, false));
+        assertFalse(AutoHost.shouldHostOnGamePort(true, true, true, false), "behind a proxy the proxy does this");
+    }
+
+    @Test
     void teardownClosesTheServerOnlyOutsideNetworkMode() {
         assertTrue(AutoHost.shouldCloseServerOnTeardown(false),
                 "Standalone teardown must release the speculative HTTP listener");

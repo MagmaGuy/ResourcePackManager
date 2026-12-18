@@ -857,6 +857,21 @@ public class AutoHost {
     }
 
     /**
+     * Whether the Minecraft port answers pack downloads: the listener hook, the pack published on it, and the
+     * checks of the addresses players connected to.
+     */
+    static boolean shouldHostOnGamePort(boolean samePortHosting, boolean networkModeActive,
+                                        boolean selfHostEnabled, boolean selfHostForce) {
+        // selfHostEnabled: false opts out of self-hosting altogether; selfHostForce uses its one fixed address.
+        return samePortHosting && !networkModeActive && selfHostEnabled && !selfHostForce;
+    }
+
+    private static boolean gamePortHostingAllowed() {
+        return shouldHostOnGamePort(DefaultConfig.isSamePortHosting(), NetworkMode.isActive(),
+                DefaultConfig.isSelfHostEnabled(), DefaultConfig.isSelfHostForce());
+    }
+
+    /**
      * Whether {@link #tearDownSelfHost()} may close the HTTP server. Standalone
      * it must (release the port); in network mode it must not — the same server
      * is the proxy-facing backend endpoint for {@code /bedrock.zip} and
@@ -1156,7 +1171,7 @@ public class AutoHost {
 
     /** Whether this server may answer pack downloads on its Minecraft port. */
     private static boolean samePortHostingUsable() {
-        return DefaultConfig.isSamePortHosting() && !NetworkMode.isActive() && GamePortHosting.active();
+        return gamePortHostingAllowed() && GamePortHosting.active();
     }
 
     /** The address this server's own listener answers on, for the inside check. */
@@ -2141,11 +2156,12 @@ public class AutoHost {
 
     /**
      * Starts what per-player delivery needs for the plugin's lifetime: the hook on the Minecraft
-     * port (standalone servers with samePortHosting on) and the check for stalled downloads.
+     * port (see {@link #shouldHostOnGamePort}) and the check for stalled downloads. Without the hook nothing is
+     * published on the port and no player address is checked: both need {@link GamePortHosting#active()}.
      */
     private static void startDeliveryServices() {
         if (ResourcePackManager.plugin == null) return;
-        if (DefaultConfig.isSamePortHosting() && !NetworkMode.isActive()) {
+        if (gamePortHostingAllowed()) {
             GamePortHosting.start(ROUTE_VERIFIER);
             if (playerHostRoutes == null) {
                 playerHostRoutes = new PlayerHostRoutes(ROUTE_VERIFIER,
