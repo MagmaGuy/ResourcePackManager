@@ -198,7 +198,7 @@ public class StatusCommand extends AdvancedCommand {
             activeUrl = selfUrl;
         } else if (rspUuid != null) {
             activePath = "&aREMOTE (magmaguy.com)";
-            activeUrl = MagmaguyRspClient.BASE_URL + rspUuid;
+            activeUrl = MagmaguyRspClient.hostedPackUrl(rspUuid);
         } else {
             activePath = "&c(none — hosting disabled or failed)";
             activeUrl = null;

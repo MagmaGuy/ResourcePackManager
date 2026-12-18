@@ -51,7 +51,36 @@ class ProxyStatusRendererTest {
 
     private static PlayerHostRoutes.Entry entry(String host, int port, PlayerHostRoutes.Trust trust, String detail,
                                                 long at) {
-        return new PlayerHostRoutes.Entry(new HostPort(host, port), trust, detail, at);
+        // An address turned down here was checked unless a test says otherwise.
+        return new PlayerHostRoutes.Entry(new HostPort(host, port), trust, detail, at,
+                trust == PlayerHostRoutes.Trust.UNTRUSTED);
+    }
+
+    private static PlayerHostRoutes.Entry notChecked(String host, String detail, long at) {
+        return new PlayerHostRoutes.Entry(new HostPort(host, 25565), PlayerHostRoutes.Trust.UNTRUSTED, detail, at, false);
+    }
+
+    @Test
+    void addressesTurnedDownWithoutACheckAreCountedButDoNotBlameTheFrontEnd() {
+        String text = String.join("\n", render(withAddresses(true,
+                notChecked("10.0.0.5", "a private address", 5L),
+                notChecked("play.example.net", "a public address; outside checks are used up for now", 6L))));
+        assertTrue(text.contains("Join addresses not checked: 2"), text);
+        assertFalse(text.contains("Join addresses that failed"), text);
+        assertFalse(text.contains("Fix: have the front-end"), "nothing was checked, so nothing is blamed: " + text);
+    }
+
+    @Test
+    void unCheckedAddressesDoNotPushAFailedOneOutOfTheList() {
+        List<PlayerHostRoutes.Entry> entries = new ArrayList<>();
+        entries.add(entry("real.example.net", 25565, PlayerHostRoutes.Trust.UNTRUSTED, "front-end passes no web request", 1L));
+        for (int index = 0; index < 5; index++) {
+            entries.add(notChecked("junk" + index + ".example.net", "not a usable address", 10L + index));
+        }
+        String text = String.join("\n", render(withAddresses(true, entries.toArray(PlayerHostRoutes.Entry[]::new))));
+        assertTrue(text.contains("real.example.net:25565"), text);
+        assertFalse(text.contains("junk0.example.net"), text);
+        assertTrue(text.contains("Join addresses not checked: 5"), text);
     }
 
     @Test

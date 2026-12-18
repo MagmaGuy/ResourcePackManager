@@ -349,10 +349,16 @@ public final class ProxyStatusRenderer {
      */
     private void renderFailedJoinAddresses(Consumer<String> line) {
         List<com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes.Entry> failed = new ArrayList<>();
+        int notChecked = 0;
         for (var entry : javaDelivery.addresses()) {
-            if (entry.trust() == com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes.Trust.UNTRUSTED) {
-                failed.add(entry);
-            }
+            if (entry.trust() != com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes.Trust.UNTRUSTED) continue;
+            // Only an address a request was actually sent to says anything about the front-end.
+            if (entry.checked()) failed.add(entry);
+            else notChecked++;
+        }
+        if (notChecked > 0) {
+            line.accept("&7Join addresses not checked: " + notChecked + " &8(not usable or not public, this proxy's"
+                    + " own address, or outside checks used up for now)");
         }
         if (failed.isEmpty()) return;
         failed.sort((a, b) -> Long.compare(b.atMillis(), a.atMillis()));

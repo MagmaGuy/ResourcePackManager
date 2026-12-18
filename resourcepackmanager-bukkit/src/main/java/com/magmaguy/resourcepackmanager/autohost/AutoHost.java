@@ -350,7 +350,7 @@ public class AutoHost {
         }
         String remoteId = rspUUID;
         if (REMOTE_PUBLICATION.holds(remoteId, sha1)) {
-            routes.add(new ClientDeliveries.Route("remote", REMOTE_LABEL, MagmaguyRspClient.BASE_URL + remoteId, false));
+            routes.add(new ClientDeliveries.Route("remote", REMOTE_LABEL, MagmaguyRspClient.hostedPackUrl(remoteId), false));
         }
         return routes;
     }
@@ -1130,7 +1130,7 @@ public class AutoHost {
 
         if (registerRemote(run)) {
             if (!run.active()) return;
-            announceDelivery(run, "automatic hosting", MagmaguyRspClient.BASE_URL + rspUUID);
+            announceDelivery(run, "automatic hosting", MagmaguyRspClient.hostedPackUrl(rspUUID));
             done = true;
             // The self-host check above failed. Where retries apply, the next one runs while magmaguy.com serves
             // players. Startup runs again when magmaguy.com drops the session; each time the schedule starts fresh.

@@ -89,7 +89,12 @@ public final class GamePortPackService implements AutoCloseable {
 
     private final Map<String, PackEntry> packs = new ConcurrentHashMap<>();
     private final Map<InetAddress, AtomicInteger> perAddress = new ConcurrentHashMap<>();
-    private final Set<Integer> proxyProtocolPorts = ConcurrentHashMap.newKeySet();
+    /**
+     * Local addresses (interface and port) whose connections went through a PROXY-protocol decoder.
+     * Kept per address, not per port, so two listeners on one port with different settings do not
+     * undo each other.
+     */
+    private final Set<java.net.InetSocketAddress> proxyProtocolAddresses = ConcurrentHashMap.newKeySet();
     private final Map<UUID, AtomicLong> activeByPlayer = new ConcurrentHashMap<>();
     /** By player, oldest first; guards {@link #playersByToken} too. */
     private final java.util.LinkedHashMap<UUID, Delivery> deliveries = new java.util.LinkedHashMap<>();
@@ -130,19 +135,22 @@ public final class GamePortPackService implements AutoCloseable {
      * front of it adds; a request sent to it directly is refused by the platform's decoder.
      */
     public boolean proxyProtocolSeenOn(int port) {
-        return proxyProtocolPorts.contains(port);
+        for (java.net.InetSocketAddress address : proxyProtocolAddresses) {
+            if (address.getPort() == port) return true;
+        }
+        return false;
     }
 
     /** Told by a sniffer whose connection has a PROXY-protocol decoder. */
     void proxyProtocolSeen(java.net.SocketAddress local) {
-        if (local instanceof java.net.InetSocketAddress inet && proxyProtocolPorts.size() < 64) {
-            proxyProtocolPorts.add(inet.getPort());
+        if (local instanceof java.net.InetSocketAddress inet && proxyProtocolAddresses.size() < 64) {
+            proxyProtocolAddresses.add(inet);
         }
     }
 
     /** Told by a sniffer whose connection has no PROXY-protocol decoder. */
     void proxyProtocolNotSeen(java.net.SocketAddress local) {
-        if (local instanceof java.net.InetSocketAddress inet) proxyProtocolPorts.remove(inet.getPort());
+        if (local instanceof java.net.InetSocketAddress inet) proxyProtocolAddresses.remove(inet);
     }
 
     /** A new handler for one accepted connection. */
@@ -354,6 +362,11 @@ public final class GamePortPackService implements AutoCloseable {
             }
         }
         return true;
+    }
+
+    /** How many client addresses hold a per-address count right now. */
+    int addressesLimited() {
+        return perAddress.size();
     }
 
     void release(InetAddress address, boolean perAddressLimit) {

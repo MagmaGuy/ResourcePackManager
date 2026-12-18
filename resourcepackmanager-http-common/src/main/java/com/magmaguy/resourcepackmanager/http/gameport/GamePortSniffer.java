@@ -206,15 +206,9 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         try {
             Object source = message.getClass().getMethod("sourceAddress").invoke(message);
             if (!(source instanceof String literal) || literal.isEmpty() || literal.length() > 45) return null;
-            // An IPv6 literal has a colon; otherwise only digits and dots, so no name is ever resolved.
-            boolean ipv6 = literal.indexOf(':') >= 0;
-            for (int index = 0; index < literal.length(); index++) {
-                char character = literal.charAt(index);
-                boolean allowed = character == '.' || (character >= '0' && character <= '9')
-                        || (ipv6 && (character == ':' || Character.digit(character, 16) >= 0));
-                if (!allowed) return null;
-            }
-            return InetAddress.getByName(literal);
+            // Netty's own parser: null for anything that is not an address literal, never a lookup.
+            byte[] bytes = io.netty.util.NetUtil.createByteArrayFromIpAddressString(literal);
+            return bytes == null ? null : InetAddress.getByAddress(bytes);
         } catch (ReflectiveOperationException | RuntimeException | java.io.IOException | LinkageError unreadable) {
             return null;
         }

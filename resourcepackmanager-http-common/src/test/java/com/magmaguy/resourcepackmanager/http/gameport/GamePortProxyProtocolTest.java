@@ -358,4 +358,85 @@ class GamePortProxyProtocolTest {
         while (!condition.getAsBoolean() && System.currentTimeMillis() < until) Thread.sleep(20);
         assertTrue(condition.getAsBoolean(), "condition not reached in time");
     }
+
+    /** Stands in for a decoded header whose source address is whatever a test gives. */
+    public static final class FakeHeader {
+        private final String source;
+
+        FakeHeader(String source) {
+            this.source = source;
+        }
+
+        public String sourceAddress() {
+            return source;
+        }
+    }
+
+    @Test
+    void aHeaderSourceIsOnlyEverParsedAsAnAddress() throws Exception {
+        assertEquals(java.net.InetAddress.getByName("203.0.113.7"),
+                GamePortSniffer.sourceAddress(new FakeHeader("203.0.113.7")));
+        assertEquals(java.net.InetAddress.getByName("2001:db8::1"),
+                GamePortSniffer.sourceAddress(new FakeHeader("2001:db8::1")));
+        // Strings that are not address literals would be looked up by InetAddress.getByName.
+        for (String notAnAddress : new String[]{"999.1.1.1", "1..2", ".", "localhost", "example.com", "", null}) {
+            assertEquals(null, GamePortSniffer.sourceAddress(new FakeHeader(notAnAddress)), String.valueOf(notAnAddress));
+        }
+    }
+
+    @Test
+    void twoListenersOnOnePortDoNotUndoEachOther() {
+        InetSocketAddress fronted = new InetSocketAddress("198.51.100.2", 25565);
+        InetSocketAddress direct = new InetSocketAddress("192.0.2.9", 25565);
+        service.proxyProtocolSeen(fronted);
+        service.proxyProtocolNotSeen(direct);
+        assertTrue(service.proxyProtocolSeenOn(25565), "the listener behind the front-end still requires the header");
+        service.proxyProtocolNotSeen(fronted);
+        assertFalse(service.proxyProtocolSeenOn(25565));
+    }
+
+    @Test
+    void aHeaderThatNamesNoClientKeepsOnlyTheOverallLimit() throws Exception {
+        for (boolean decoderFirst : new boolean[]{false, true}) {
+            int port = listen(decoderFirst);
+            List<Socket> held = new ArrayList<>();
+            int wanted = GamePortPackService.MAX_CONNECTIONS_PER_ADDRESS + 2;
+            try {
+                for (int index = 0; index < wanted; index++) {
+                    Socket socket = new Socket("127.0.0.1", port);
+                    socket.setSoTimeout(5000);
+                    socket.getOutputStream().write("PROXY UNKNOWN\r\nGET /waiting".getBytes(StandardCharsets.US_ASCII));
+                    socket.getOutputStream().flush();
+                    held.add(socket);
+                }
+                waitFor(() -> service.stats().active() + service.stats().refused() >= wanted);
+                assertEquals(0, service.stats().refused(), "decoderFirst=" + decoderFirst);
+            } finally {
+                for (Socket socket : held) socket.close();
+            }
+            waitFor(() -> service.stats().active() == 0);
+            stop();
+            service = new GamePortPackService(nonce -> pending.contains(nonce));
+            listener = null;
+            group = null;
+        }
+    }
+
+    @Test
+    void everyAdmittedRequestIsReleasedUnderItsOwnKey() throws Exception {
+        int port = listen(true);
+        List<Socket> held = new ArrayList<>();
+        for (int index = 0; index < 4; index++) {
+            Socket socket = new Socket("127.0.0.1", port);
+            socket.getOutputStream().write(("PROXY TCP4 203.0.113." + (index % 2 + 1)
+                    + " 198.51.100.2 51000 25565\r\nGET /waiting").getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().flush();
+            held.add(socket);
+        }
+        waitFor(() -> service.stats().active() == 4);
+        assertEquals(2, service.addressesLimited(), "one count per client the headers named");
+        for (Socket socket : held) socket.close();
+        waitFor(() -> service.stats().active() == 0);
+        waitFor(() -> service.addressesLimited() == 0);
+    }
 }

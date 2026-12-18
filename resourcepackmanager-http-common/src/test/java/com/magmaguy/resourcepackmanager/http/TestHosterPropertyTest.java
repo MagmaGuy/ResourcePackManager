@@ -44,7 +44,6 @@ class TestHosterPropertyTest {
         assertTrue(override.warning().contains(MagmaguyRspClient.TEST_HOSTER_PROPERTY), override.warning());
         assertTrue(override.warning().contains("live server"), override.warning());
 
-        assertEquals("http://localhost:80/rsp/", MagmaguyRspClient.HosterOverride.read("http://localhost:80/rsp/").baseUrl());
         assertEquals("http://[::1]:9000/", MagmaguyRspClient.HosterOverride.read("http://[::1]:9000").baseUrl());
     }
 
@@ -55,6 +54,7 @@ class TestHosterPropertyTest {
                 "http://192.168.1.20/",               // a private address that is not this machine
                 "http://magmaguy.com.evil.example/",  // a name
                 "http://localhost.evil.example/",     // a name that starts like loopback
+                "http://localhost:80/rsp/",           // a name, resolved through the hosts file
                 "http://127.0.0.1.nip.io/",           // a name that embeds a loopback address
                 "https://127.0.0.1:4567/",            // not plain http
                 "ftp://127.0.0.1/",
@@ -190,5 +190,16 @@ class TestHosterPropertyTest {
             }
         });
         return logger;
+    }
+
+    @Test
+    void hostedPackLinksUseTheSameBaseAsEveryRequest() throws Exception {
+        assertEquals(MagmaguyRspClient.BASE_URL + "abc", MagmaguyRspClient.hostedPackUrl("abc"));
+        try (AutoCloseable ignored = MagmaguyRspClient.useLoopbackBaseUrlForTests(
+                java.net.URI.create("http://127.0.0.1:4567/rsp/"))) {
+            // A player's remote link must lead to the stand-in too, or a test mixes fake and real hosting.
+            assertEquals("http://127.0.0.1:4567/rsp/abc", MagmaguyRspClient.hostedPackUrl("abc"));
+        }
+        assertEquals(MagmaguyRspClient.BASE_URL + "abc", MagmaguyRspClient.hostedPackUrl("abc"));
     }
 }

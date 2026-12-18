@@ -60,7 +60,15 @@ public final class PlayerHostRoutes {
 
     public enum Trust {CHECKING, TRUSTED, UNTRUSTED}
 
-    public record Entry(HostPort address, Trust trust, String detail, long atMillis) {
+    /**
+     * @param checked true when a request was actually sent to the address and did not prove it,
+     *                false when the address was turned down without one (not usable, not public,
+     *                no outside checks left, or this server's own listener)
+     */
+    public record Entry(HostPort address, Trust trust, String detail, long atMillis, boolean checked) {
+        public Entry(HostPort address, Trust trust, String detail, long atMillis) {
+            this(address, trust, detail, atMillis, false);
+        }
     }
 
     /** Looks a local-network name up. Only ever given names that are not public DNS names. */
@@ -294,8 +302,9 @@ public final class PlayerHostRoutes {
                     return entry(address, Trust.TRUSTED, "a request to this server's own listener arrived");
                 }
                 if (!plan.outsideAllowed()) {
-                    return entry(address, Trust.UNTRUSTED,
-                            "a request to this server's own listener was not answered as a pack request");
+                    return new Entry(address, Trust.UNTRUSTED,
+                            "a request to this server's own listener was not answered as a pack request",
+                            System.currentTimeMillis(), true);
                 }
                 return outside(address);
             case OUTSIDE:
@@ -316,8 +325,9 @@ public final class PlayerHostRoutes {
         String base = address.httpBase();
         RouteVerifier.Result result = verifier.verifyFromOutside(
                 nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, outsideProbe, proxyProtocol());
-        return entry(address, result.outcome() == RouteVerifier.Outcome.VERIFIED ? Trust.TRUSTED : Trust.UNTRUSTED,
-                result.detail());
+        boolean verified = result.outcome() == RouteVerifier.Outcome.VERIFIED;
+        return new Entry(address, verified ? Trust.TRUSTED : Trust.UNTRUSTED, result.detail(),
+                System.currentTimeMillis(), !verified);
     }
 
     private synchronized boolean outsideBudget() {

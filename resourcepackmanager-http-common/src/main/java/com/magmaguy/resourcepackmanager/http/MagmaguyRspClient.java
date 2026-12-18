@@ -67,7 +67,7 @@ public final class MagmaguyRspClient implements AutoCloseable {
      * JVM property that sends this server's magmaguy.com requests (hosting and the outside checks) to
      * a stand-in on the same machine, for test networks that magmaguy.com cannot reach. It is read
      * once, when this class loads, and never from a config file, a command or a player. Only an
-     * {@code http} URL on a loopback address is accepted, so it cannot send the requests to another
+     * {@code http} URL on a loopback address literal is accepted, so it cannot send the requests to another
      * machine. Every client made while it is in effect logs a warning.
      */
     public static final String TEST_HOSTER_PROPERTY = "rspm.test.hosterBaseUrl";
@@ -107,8 +107,8 @@ public final class MagmaguyRspClient implements AutoCloseable {
             throw new IllegalArgumentException("test hosting URL must not carry credentials, a query or a fragment");
         }
         String host = uri.getHost();
-        if (!("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host)
-                || "::1".equals(host) || "[::1]".equals(host))) {
+        // Address literals only: a name, even localhost, would be resolved through the hosts file.
+        if (!("127.0.0.1".equals(host) || "::1".equals(host) || "[::1]".equals(host))) {
             throw new IllegalArgumentException("test hosting URL must be loopback");
         }
         String value = uri.toString();
@@ -128,6 +128,11 @@ public final class MagmaguyRspClient implements AutoCloseable {
 
     private static String requestBaseUrl() {
         return requestBaseUrl;
+    }
+
+    /** The link players download a pack hosted under {@code id} from, on the same base every request uses. */
+    public static String hostedPackUrl(String id) {
+        return requestBaseUrl() + id;
     }
 
     private final Logger log;
