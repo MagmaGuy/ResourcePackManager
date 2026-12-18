@@ -151,8 +151,8 @@ public final class BungeeJavaDeliveryListener implements Listener {
                     listener.closeFuture().addListener(closed -> listenerClosed());
                 }
             }
-        } catch (java.util.ConcurrentModificationException binding) {
-            // BungeeCord added a listener while its set was being read; the next attempt reads it again.
+        } catch (ListenersChanging binding) {
+            // The next attempt reads the set again.
         } catch (ReflectiveOperationException | RuntimeException unreadable) {
             failure = "could not attach to the proxy's listeners (" + unreadable.getClass().getSimpleName() + ")";
         }
@@ -226,11 +226,26 @@ public final class BungeeJavaDeliveryListener implements Listener {
                     || type.getActualTypeArguments()[0] != Channel.class) continue;
             field.setAccessible(true);
             Object value = field.get(proxy);
-            if (value instanceof Collection<?> collection) {
-                for (Object element : new ArrayList<>(collection)) {
-                    if (element instanceof io.netty.channel.ServerChannel channel) channels.add(channel);
-                }
-            }
+            if (value instanceof Collection<?> collection) channels.addAll(serverChannelsIn(collection));
+        }
+        return channels;
+    }
+
+    /**
+     * The listening channels in one of the proxy's channel collections, without its UDP query channels.
+     *
+     * @throws ListenersChanging when the proxy changed the collection while it was read
+     */
+    static List<Channel> serverChannelsIn(Collection<?> collection) {
+        Object[] snapshot;
+        try {
+            snapshot = collection.toArray();
+        } catch (RuntimeException changing) {
+            throw new ListenersChanging(changing);
+        }
+        List<Channel> channels = new ArrayList<>();
+        for (Object element : snapshot) {
+            if (element instanceof io.netty.channel.ServerChannel channel) channels.add(channel);
         }
         return channels;
     }
@@ -305,6 +320,18 @@ public final class BungeeJavaDeliveryListener implements Listener {
     private void offer(ProxiedPlayer player, Server server) {
         String offer = delivery.offerFor(player.getUniqueId(), claimedAddress(player), server.getInfo().getName());
         if (offer != null) server.sendData(BungeeNetworkKeyGrantListener.CHANNEL, offer.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * BungeeCord keeps its listeners in a plain {@code HashSet}, which its bind callback adds to and
+     * {@code stopListeners} clears on other threads. A read that overlaps either can fail, on current
+     * Java with {@code ArrayIndexOutOfBoundsException} rather than a concurrent-modification error,
+     * and says nothing about whether the listeners can be attached to.
+     */
+    static final class ListenersChanging extends RuntimeException {
+        ListenersChanging(RuntimeException cause) {
+            super("the proxy's listener set changed while it was read", cause, false, false);
+        }
     }
 
     private static HostPort claimedAddress(ProxiedPlayer player) {

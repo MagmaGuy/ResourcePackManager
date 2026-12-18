@@ -241,7 +241,7 @@ public final class PlayerHostRoutes {
         Entry ownPlaceholder = placeholder;
         try {
             io.execute(() -> check(address, startedIn, ownPlaceholder));
-        } catch (RejectedExecutionException shuttingDownOrFull) {
+        } catch (RejectedExecutionException shuttingDown) {
             // Only its own mark goes: a confirmed address being checked again stays confirmed.
             synchronized (this) {
                 if (ownPlaceholder != null && entries.get(address.authority()) == ownPlaceholder) {
