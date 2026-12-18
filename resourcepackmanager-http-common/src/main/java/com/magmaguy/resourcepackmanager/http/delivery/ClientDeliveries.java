@@ -303,16 +303,16 @@ public final class ClientDeliveries {
             enter(session, Phase.GAVE_UP, nowMillis);
             return new Stop("delivery failed " + session.sends + " times", true);
         }
-        Route planned = session.pendingRoute;
+        // The route as it is listed at this moment: it can have come back under another id, or with another URL.
+        Route planned = listedNow(session, session.pendingRoute);
         Route usable = firstUsable(session);
         if (session.pendingRetry) {
-            if (usable != null && !usable.id().equals(planned.id())) {
-                session.sameRouteRetries = 0;
+            if (usable != null && (planned == null || !usable.id().equals(planned.id()))) {
                 return send(session, usable, nowMillis, reason);
             }
-            if (listed(session, planned)) return send(session, planned, nowMillis, reason);
+            if (planned != null) return send(session, planned, nowMillis, reason);
         } else {
-            if (listed(session, planned) && !failed(session, planned)) return send(session, planned, nowMillis, reason);
+            if (planned != null && !failed(session, planned)) return send(session, planned, nowMillis, reason);
             if (usable != null) return send(session, usable, nowMillis, reason);
         }
         // What was decided is no longer possible: decide again, now. A retry that did not go out was counted
@@ -321,7 +321,7 @@ public final class ClientDeliveries {
         Choice choice = choose(session, reason);
         return switch (choice.kind()) {
             case ROUTE -> {
-                session.sameRouteRetries = choice.retry() ? session.sameRouteRetries + 1 : 0;
+                if (choice.retry()) session.sameRouteRetries++;
                 yield send(session, choice.route(), nowMillis, reason);
             }
             case EXHAUST -> exhaust(session, reason, nowMillis);
@@ -435,7 +435,6 @@ public final class ClientDeliveries {
                 if (!offer) return new NoAction();
                 Route usable = firstUsable(session);
                 if (usable == null || session.sends >= MAX_SENDS) return new NoAction();
-                session.sameRouteRetries = 0;
                 return send(session, usable, nowMillis, "route withdrawn");
             }
             case RELOAD_FAILED -> {
@@ -445,12 +444,11 @@ public final class ClientDeliveries {
                 if (session.sends >= MAX_SENDS) return new NoAction();
                 Route usable = firstUsable(session);
                 if (usable != null) {
-                    session.sameRouteRetries = 0;
                     session.owedRetry = null;
                     return pending(session, usable, false, "new route", nowMillis);
                 }
                 // No route it has not tried, but the route its retry is owed on may be back.
-                Route back = owedRetryRoute(session);
+                Route back = listedNow(session, session.owedRetry);
                 if (back == null || session.sameRouteRetries >= MAX_SAME_ROUTE_RETRIES) return new NoAction();
                 session.owedRetry = null;
                 session.sameRouteRetries++;
@@ -485,7 +483,7 @@ public final class ClientDeliveries {
         Choice choice = choose(session, reason);
         return switch (choice.kind()) {
             case ROUTE -> {
-                session.sameRouteRetries = choice.retry() ? session.sameRouteRetries + 1 : 0;
+                if (choice.retry()) session.sameRouteRetries++;
                 yield pending(session, choice.route(), choice.retry(), reason, nowMillis);
             }
             case EXHAUST -> exhaust(session, reason, nowMillis);
@@ -507,7 +505,9 @@ public final class ClientDeliveries {
         if (usable != null) return new Choice(ChoiceKind.ROUTE, usable, false, null);
         if (!session.askedForAlternate) return new Choice(ChoiceKind.EXHAUST, null, false, null);
         if (session.current != null && session.sameRouteRetries < MAX_SAME_ROUTE_RETRIES) {
-            if (listed(session, session.current)) return new Choice(ChoiceKind.ROUTE, session.current, true, null);
+            // The route to retry, as it is listed now: under its id, or under another id for the same URL.
+            Route again = listedNow(session, session.current);
+            if (again != null) return new Choice(ChoiceKind.ROUTE, again, true, null);
             // A retry is left, and the route to retry is not there at the moment. That is no reason to give up:
             // the server's own address is away for as long as it takes to verify an unchanged pack again.
             return new Choice(ChoiceKind.WAIT, session.current, true, null);
@@ -548,6 +548,9 @@ public final class ClientDeliveries {
     }
 
     private Decision send(Session session, Route route, long nowMillis, String reason) {
+        // The retries counted so far belong to the route last sent on. They start again only when another route
+        // actually carries a send: a route that was decided on and gone before its send renews nothing.
+        if (session.current == null || !sameRoute(session.current, route)) session.sameRouteRetries = 0;
         session.current = route;
         session.sends++;
         session.pendingRoute = null;
@@ -585,14 +588,20 @@ public final class ClientDeliveries {
         return null;
     }
 
-    /** The route a retry is owed on, as it is listed now: by its id, or under another id for the same URL. */
-    private static Route owedRetryRoute(Session session) {
-        Route owed = session.owedRetry;
-        if (owed == null) return null;
-        for (Route route : session.routes) {
-            if (route.id().equals(owed.id()) || owed.url() != null && owed.url().equals(route.url())) return route;
-        }
+    /**
+     * This route as the session's list has it now: the entry with its id, which can carry another URL since, or
+     * failing that an entry for the same URL under another id. Null while the route is away.
+     */
+    private static Route listedNow(Session session, Route route) {
+        if (route == null) return null;
+        for (Route candidate : session.routes) if (candidate.id().equals(route.id())) return candidate;
+        if (route.url() == null) return null;
+        for (Route candidate : session.routes) if (route.url().equals(candidate.url())) return candidate;
         return null;
+    }
+
+    private static boolean sameRoute(Route a, Route b) {
+        return a.id().equals(b.id()) || a.url() != null && a.url().equals(b.url());
     }
 
     /** The first route with the URL of {@code current} that has not failed for this client, or null. */

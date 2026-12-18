@@ -311,6 +311,88 @@ class ClientDeliveriesTest {
                 "the retry went out; another refresh sends nothing");
     }
 
+    /**
+     * The route the retry was decided for is back before the retry is due, under another id: the player's own
+     * address was confirmed first, then the server's address turned out to be that endpoint. Nothing refreshes the
+     * delivery after that, so the retry has to find the route by its URL when it is dispatched.
+     */
+    @Test
+    void aRetryFindsItsRouteUnderAnotherIdWhenItIsDue() {
+        Route byAddress = new Route("address:http://a", "player's address", SAME_PORT.url(), true);
+        deliveries.offer(player, SHA, SIZE, List.of(byAddress), true, 0);
+        Exhausted exhausted = assertInstanceOf(Exhausted.class,
+                deliveries.status(player, "Steve", "FAILED_DOWNLOAD", SHA, null, 100));
+        Pending retry = assertInstanceOf(Pending.class,
+                deliveries.resume(player, exhausted.attempt(), SHA, List.of(byAddress), 200));
+
+        assertInstanceOf(NoAction.class, deliveries.refresh(player, SHA, SIZE, List.of(SAME_PORT), 250));
+        Send send = assertInstanceOf(Send.class,
+                deliveries.dispatch(player, retry.attempt(), SHA, List.of(SAME_PORT), 300));
+
+        assertEquals(SAME_PORT, send.route());
+        assertEquals(2, send.sendNumber());
+    }
+
+    /** The same when the owner comes back after the route was renamed. */
+    @Test
+    void theOwnersRetryFindsTheRouteUnderAnotherId() {
+        Route byAddress = new Route("address:http://a", "player's address", SAME_PORT.url(), true);
+        deliveries.offer(player, SHA, SIZE, List.of(byAddress), true, 0);
+        Exhausted exhausted = assertInstanceOf(Exhausted.class,
+                deliveries.status(player, "Steve", "FAILED_DOWNLOAD", SHA, null, 100));
+
+        Pending retry = assertInstanceOf(Pending.class,
+                deliveries.resume(player, exhausted.attempt(), SHA, List.of(SAME_PORT), 200));
+
+        assertEquals(SAME_PORT, assertInstanceOf(Send.class,
+                deliveries.dispatch(player, retry.attempt(), SHA, List.of(SAME_PORT), 300)).route());
+    }
+
+    /** A route registered again under its id may have a new URL: the retry goes to the route as it is listed now. */
+    @Test
+    void aRetryIsSentToTheRouteAsItIsListedNow() {
+        Route first = new Route("remote", "magmaguy.com", "https://magmaguy.com/rsp/first", false);
+        Route second = new Route("remote", "magmaguy.com", "https://magmaguy.com/rsp/second", false);
+        deliveries.offer(player, SHA, SIZE, List.of(first), true, 0);
+        Exhausted exhausted = assertInstanceOf(Exhausted.class,
+                deliveries.status(player, "Steve", "FAILED_DOWNLOAD", SHA, null, 100));
+        Pending retry = assertInstanceOf(Pending.class,
+                deliveries.resume(player, exhausted.attempt(), SHA, List.of(first), 200));
+
+        Send send = assertInstanceOf(Send.class,
+                deliveries.dispatch(player, retry.attempt(), SHA, List.of(second), 300));
+
+        assertEquals(second, send.route());
+    }
+
+    /**
+     * Another route shows up and is gone again before anything is sent on it, time after time. That renews
+     * nothing: the route that failed still gets only the retries one route is allowed.
+     */
+    @Test
+    void aRouteThatNeverCarriedASendDoesNotRenewTheRetriesOfTheOneThatFailed() {
+        deliveries.offer(player, SHA, SIZE, ONLY_A, true, 0);
+        Exhausted exhausted = assertInstanceOf(Exhausted.class,
+                deliveries.status(player, "Steve", "FAILED_DOWNLOAD", SHA, null, 0));
+        deliveries.resume(player, exhausted.attempt(), SHA, ONLY_A, 0);
+        int sendsOnA = 1;
+        Decision last = null;
+        for (int round = 0; round < 12; round++) {
+            // B is there when the next step is decided, and gone when it is carried out.
+            deliveries.refresh(player, SHA, SIZE, A_AND_B, 0);
+            Decision dispatched = deliveries.dispatch(player, deliveries.attempt(player), SHA, ONLY_A, 0);
+            if (!(dispatched instanceof Send send)) {
+                last = dispatched;
+                break;
+            }
+            assertEquals(A, send.route());
+            sendsOnA++;
+            last = deliveries.status(player, "Steve", "FAILED_DOWNLOAD", SHA, A_AND_B, 0);
+            if (last instanceof Stop) break;
+        }
+        assertEquals(1 + ClientDeliveries.MAX_SAME_ROUTE_RETRIES, sendsOnA);
+    }
+
     /** The same when the route is away at the moment the owner comes back without an alternate. */
     @Test
     void anOwnerThatComesBackWhileTheRouteIsAwayLeavesTheRetryOwed() {
