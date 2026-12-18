@@ -391,6 +391,47 @@ final class DuplicateTexturesTest {
     }
 
     @Test
+    void sharingOnePairLeavesEveryOtherListingWhereItWas() throws Exception {
+        // The client takes the last source that names a sprite. demo:x is listed, then given demo:y's pixels, then
+        // listed again as itself; that last listing has to survive the sharing of demo:a and demo:b.
+        pack.put("assets/demo/textures/a.png", SKIN);
+        pack.put("assets/demo/textures/b.png", SKIN);
+        pack.put("assets/demo/textures/x.png", OTHER);
+        pack.put("assets/demo/textures/y.png", new byte[]{(byte) 0x89, 'P', 'N', 'G', 7, 7});
+        text("assets/demo/models/item.json", "{\"textures\":{\"0\":\"demo:b\"}}");
+        String others = "{\"type\":\"single\",\"resource\":\"demo:x\"},"
+                + "{\"type\":\"single\",\"resource\":\"demo:y\",\"sprite\":\"demo:x\"},"
+                + "{\"type\":\"single\",\"resource\":\"demo:x\",\"sprite\":\"demo:x\"}";
+        text("assets/minecraft/atlases/blocks.json",
+                "{\"sources\":[{\"type\":\"single\",\"resource\":\"demo:b\"}," + others + "]}");
+
+        DuplicateTextures.Plan plan = plan();
+
+        assertEquals(Set.of("assets/demo/textures/b.png"), plan.removed());
+        assertEquals(JsonParser.parseString("{\"sources\":[{\"type\":\"single\",\"resource\":\"demo:a\"}," + others + "]}"),
+                json(plan.rewritten().get("assets/minecraft/atlases/blocks.json")));
+    }
+
+    @Test
+    void aCopyInAFolderTheClientScansByItselfIsKeptWhenTheKeptTextureIsOutsideIt() throws Exception {
+        // Every client stitches textures/item and textures/block without being told. Only clients that load the
+        // overlay see its atlas, so for the others demo:a would be in no atlas at all.
+        for (String folder : new String[]{"item", "block", "entity/chest"}) {
+            pack.clear();
+            pack.put("assets/demo/textures/a.png", SKIN);
+            pack.put("assets/demo/textures/" + folder + "/b.png", SKIN);
+            text("assets/demo/models/thing.json", "{\"textures\":{\"layer0\":\"demo:" + folder + "/b\"}}");
+            text("newer_clients/assets/minecraft/atlases/items.json",
+                    "{\"sources\":[{\"type\":\"single\",\"resource\":\"demo:" + folder + "/b\"}]}");
+
+            DuplicateTextures.Plan plan = plan();
+
+            assertTrue(plan.removed().isEmpty(), folder + ": " + plan.removed());
+            assertTrue(plan.rewritten().isEmpty(), folder + ": " + plan.rewritten().keySet());
+        }
+    }
+
+    @Test
     void anAliasElsewhereLeavesOtherPairsShared() throws Exception {
         twoGoblins();
         pack.put("assets/demo/textures/c.png", new byte[]{(byte) 0x89, 'P', 'N', 'G', 7});

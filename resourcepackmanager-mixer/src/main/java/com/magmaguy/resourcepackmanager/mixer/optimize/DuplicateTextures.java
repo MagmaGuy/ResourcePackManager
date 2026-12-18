@@ -58,6 +58,14 @@ public final class DuplicateTextures {
     /** Folders whose textures the client finds by name through registries or code, not through models. */
     private static final List<String> BY_CONVENTION = List.of("entity/equipment/", "trims/", "particle/", "painting/",
             "gui/", "mob_effect/", "map/", "font/", "colormap/", "environment/", "misc/");
+    /**
+     * Folders every client stitches into an atlas by itself, whatever the pack's own atlases say: the folder scans
+     * of the game's built-in atlases. A copy in one of them needs no listing, so a texture outside it cannot stand
+     * in for it on clients that do not load an overlay's atlas.
+     */
+    private static final List<String> CLIENT_SCANNED_FOLDERS = List.of("block/", "item/", "entity/conduit/",
+            "entity/banner/", "entity/bed/", "entity/chest/", "entity/decorated_pot/", "entity/shield/",
+            "entity/shulker/", "entity/signs/");
     private static final Set<String> TEXT_FILES = Set.of("json", "mcmeta", "properties", "fsh", "vsh", "glsl", "txt",
             "lang", "yml", "yaml", "toml", "cfg", "jem", "jpm");
     private static final Set<String> JSON_FILES = Set.of("json", "mcmeta", "jem", "jpm");
@@ -138,7 +146,7 @@ public final class DuplicateTextures {
 
         // 2. What the atlases do. An unknown kind of source ends the step; folder scans and listings are noted.
         Set<String> listedByName = new HashSet<>();
-        List<String> scannedFolders = new ArrayList<>();
+        List<String> scannedFolders = new ArrayList<>(CLIENT_SCANNED_FOLDERS);
         // Sprite names some source gives to a texture other than the one of that name, and the textures such a
         // source reads. A folder scan reads every texture in its folder, the ones only an overlay holds included.
         Set<String> servedAsAnother = new HashSet<>();
@@ -407,10 +415,16 @@ public final class DuplicateTextures {
         return changed;
     }
 
+    /**
+     * Points the listings of removed copies at the texture that stays, and lists that texture once. Every other
+     * source stays as it is and where it is: the client takes the last source that names a sprite, so the order
+     * and the repeats of sources this step has nothing to do with are part of what the atlas means.
+     */
     private static boolean rewriteAtlas(JsonObject atlas, Map<String, String> keptByCopy) {
         JsonElement array = atlas.get("sources");
         if (array == null || !array.isJsonArray()) return false;
         boolean changed = false;
+        Set<String> shared = new HashSet<>(keptByCopy.values());
         Set<String> listed = new HashSet<>();
         JsonArray result = new JsonArray();
         for (JsonElement element : array.getAsJsonArray()) {
@@ -422,8 +436,9 @@ public final class DuplicateTextures {
                     if (source.has("sprite")) source.addProperty("sprite", keep);
                     changed = true;
                 }
-                // The kept texture is listed once, where it or its first copy stood.
-                if (!listed.add(source.get("resource").getAsString())) {
+                // The kept texture of a shared group is listed once, where it or its first copy stood.
+                String resource = source.get("resource").getAsString();
+                if (shared.contains(resource) && !listed.add(resource)) {
                     changed = true;
                     continue;
                 }
