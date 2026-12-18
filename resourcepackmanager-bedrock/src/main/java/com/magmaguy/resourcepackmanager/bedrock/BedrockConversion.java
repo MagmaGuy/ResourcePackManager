@@ -1,6 +1,9 @@
 package com.magmaguy.resourcepackmanager.bedrock;
 
 import com.google.gson.JsonObject;
+import com.magmaguy.resourcepackmanager.bedrock.compact.BedrockPackCompactor;
+import com.magmaguy.resourcepackmanager.bedrock.compact.ItemAssetSink;
+import com.magmaguy.resourcepackmanager.bedrock.compact.SharedModelPartIcon;
 import com.magmaguy.resourcepackmanager.bedrock.converter.*;
 import com.magmaguy.resourcepackmanager.bedrock.generic.AssetResolver;
 import com.magmaguy.resourcepackmanager.bedrock.generic.BaseItemResolver;
@@ -77,6 +80,8 @@ import java.util.zip.ZipFile;
  */
 public class BedrockConversion {
     public static final String OUTPUT_REVISION = "fmm-bones-map-under-bone-carrier-v1";
+    /** Revision of the optimizeResourcePack passes; bump it when they can make different bytes. */
+    public static final String COMPACT_REVISION = "compact-v1";
 
     public static final String BEDROCK_PACK_NAME = "ResourcePackManager_Bedrock";
     public static final String GEYSER_MAPPINGS_NAME = "rspm_geyser_mappings.json";
@@ -156,6 +161,7 @@ public class BedrockConversion {
                 ".rspm-bedrock-publication-" + UUID.randomUUID());
         File pendingMappings = new File(publicationStaging, GEYSER_MAPPINGS_NAME);
         boolean publicationReplacementAttempted = false;
+        ItemAssetSink itemSink = null;
         try {
             Files.createDirectories(publicationStaging.toPath());
             if (ctx.isCancellationRequested()) return false;
@@ -185,7 +191,16 @@ public class BedrockConversion {
             // Icons are accumulated into iconTextureMap as a side-effect.
             Map<String, String> iconTextureMap = new LinkedHashMap<>();
             MappedItemRegistry registry = new MappedItemRegistry();
-            runGenericPipeline(mergedJavaPack, bedrockDir, iconTextureMap, registry, ctx);
+            // optimizeResourcePack: the compaction passes below, and one shared inventory icon
+            // for FreeMinecraftModels bones instead of one rendered per bone. Off, the pack is
+            // byte for byte what it was before the setting covered Bedrock.
+            boolean compact = ctx.isPackOptimizationEnabled();
+            itemSink = compact ? new ItemAssetSink(bedrockDir.toPath()) : null;
+            long emissionStarted = System.nanoTime();
+            runGenericPipeline(mergedJavaPack, bedrockDir, iconTextureMap, registry, itemSink, ctx);
+            if (ctx.isCancellationRequested()) return false;
+            ItemAssetSink.Result itemFiles = itemSink == null ? null : itemSink.finish();
+            long emissionFinished = System.nanoTime();
             if (ctx.isCancellationRequested()) return false;
             // One-line dedup summary. Each of these pairs shares one Geyser conflict
             // identity (same item + same model + same predicates); emitting both would
@@ -250,6 +265,17 @@ public class BedrockConversion {
             }
             if (ctx.isCancellationRequested()) return false;
 
+            // optimizeResourcePack, part 1: lossless PNG recompression, before the duplicate pass
+            // so that textures with equal pixels also have equal bytes by then and collapse into
+            // one file.
+            BedrockPackCompactor.FileResult pngs = null;
+            long pngStarted = System.nanoTime();
+            if (compact) {
+                pngs = BedrockPackCompactor.recompressPngs(bedrockDir.toPath(), ctx::isCancellationRequested);
+                if (ctx.isCancellationRequested()) return false;
+            }
+            long duplicatesStarted = System.nanoTime();
+
             // Share byte-identical generated/imported textures rather than shipping a
             // separate copy for every model. The optimizer rewrites exact JSON paths
             // first and retains aliases whenever a reference is structurally ambiguous.
@@ -258,6 +284,26 @@ public class BedrockConversion {
                     PACK_OPTIMIZER_LOGGER,
                     ctx::isCancellationRequested);
             if (ctx.isCancellationRequested()) return false;
+
+            // optimizeResourcePack, part 2: every JSON file without its layout whitespace. Last,
+            // because the duplicate-texture pass rewrites JSON with indentation.
+            if (compact) {
+                long jsonStarted = System.nanoTime();
+                BedrockPackCompactor.FileResult json = BedrockPackCompactor.minifyJson(
+                        bedrockDir.toPath(), ctx::isCancellationRequested);
+                if (ctx.isCancellationRequested()) return false;
+                long finished = System.nanoTime();
+                BedrockLog.debug("[BedrockConverter] Compacted the Bedrock pack: "
+                        + itemFiles.geometries() + " item geometries as " + itemFiles.distinctGeometries()
+                        + " distinct and " + itemFiles.animations() + " item animations as "
+                        + itemFiles.distinctAnimations() + " distinct, in " + itemFiles.files().size()
+                        + " file(s); PNG " + pngs.bytesBefore() + " -> " + pngs.bytesAfter() + " bytes ("
+                        + pngs.filesRewritten() + " files); JSON " + json.bytesBefore() + " -> "
+                        + json.bytesAfter() + " bytes. Took " + (emissionFinished - emissionStarted) / 1_000_000
+                        + " ms (items), " + (duplicatesStarted - pngStarted) / 1_000_000 + " ms (PNG), "
+                        + (jsonStarted - duplicatesStarted) / 1_000_000 + " ms (duplicate textures), "
+                        + (finished - jsonStarted) / 1_000_000 + " ms (JSON).");
+            }
 
             // 5. Generate merged Geyser mappings. They come before the manifest because the
             // pack embeds their hash (rspm_artifact_set.json), so the pack version must
@@ -302,7 +348,8 @@ public class BedrockConversion {
                     bedrockDir,
                     publicationStaging,
                     BEDROCK_PACK_NAME,
-                    ctx::isCancellationRequested);
+                    ctx::isCancellationRequested,
+                    compact);
             if (bedrockZip == null) {
                 if (ctx.isCancellationRequested()) return false;
                 BedrockLog.warn("Failed to zip Bedrock resource pack!");
@@ -349,6 +396,7 @@ public class BedrockConversion {
             if (!publicationReplacementAttempted) removePublishedOutputs(outputDir, ctx);
             return false;
         } finally {
+            if (itemSink != null) itemSink.close();
             recursivelyDelete(publicationStaging);
             BedrockLog.set(null);
         }
@@ -565,6 +613,7 @@ public class BedrockConversion {
     private static void runGenericPipeline(File mergedJavaPack, File bedrockDir,
                                            Map<String, String> iconTextureMap,
                                            MappedItemRegistry registry,
+                                           ItemAssetSink itemSink,
                                            BedrockConverterContext ctx) {
         try {
             List<ItemsDefinition> generic = GenericJavaScanner.scan(
@@ -580,6 +629,7 @@ public class BedrockConversion {
             // keyed by Java model ref. Populated on first encounter of a model, reused for
             // every (model × base item) attachable emission.
             Map<String, SharedModelAssets> modelAssetsCache = new LinkedHashMap<>();
+            Set<String> renderedIcons = new java.util.HashSet<>();
             ExactTextureFileCache exactAtlasCache = new ExactTextureFileCache();
             DecodedTextureCache decodedTextures = new DecodedTextureCache();
             Map<File, File> copiedEquipmentTextures = new HashMap<>();
@@ -708,9 +758,12 @@ public class BedrockConversion {
                     } else {
                         ResolvedLeaf threeDLeaf = leaf;
                         List<ResolvedLeaf> allLeaves = walkedLeaves.get(defIndex);
-                        if (!emitGenericThreeD(leaf, resolved, modelHash, iconKey,
+                        // A bone's item is only ever worn by an armor stand, never held, so with
+                        // the pack optimised it shares one neutral inventory icon.
+                        boolean modelPartIcon = itemSink != null && BaseItemResolver.isFreeMinecraftModelsBone(def);
+                        if (!emitGenericThreeD(leaf, resolved, modelHash, iconKey, modelPartIcon,
                                 def,
-                                baseItems, registry, modelAssetsCache,
+                                baseItems, registry, modelAssetsCache, renderedIcons, itemSink,
                                 mergedJavaPack, bedrockDir, iconTextureMap, exactAtlasCache, decodedTextures,
                                 base -> componentPlan(componentIndex, def, threeDLeaf, allLeaves, base, componentNotes),
                                 componentMappings,
@@ -770,10 +823,13 @@ public class BedrockConversion {
                                              ResolvedModel resolved,
                                              String modelHash,
                                              String iconKey,
+                                             boolean modelPartIcon,
                                              ItemsDefinition definition,
                                              List<String> baseItems,
                                              MappedItemRegistry registry,
                                              Map<String, SharedModelAssets> modelAssetsCache,
+                                             Set<String> renderedIcons,
+                                             ItemAssetSink itemSink,
                                              File mergedJavaPack,
                                              File bedrockDir,
                                              Map<String, String> iconTextureMap,
@@ -825,33 +881,84 @@ public class BedrockConversion {
 
             String geometryIdentifier = "geometry." + BedrockShortName.BEDROCK_NAMESPACE + "." + modelHash;
             String geometryOutputPath = modelHash;
-            String resultGeoId = FmmGeometryConverter.convertWithIdentifier(
-                    geometryIdentifier, geometryOutputPath, resolved.mergedJson(),
-                    stitch.spriteMap(), stitch.atlasWidth(), stitch.atlasHeight(),
-                    bedrockDir);
-            if (isCancelled(cancellationRequested)) return false;
-            if (resultGeoId == null) {
-                BedrockLog.warn("[BedrockConverter] Failed to convert geometry for generic 3D model "
-                        + leaf.modelRef() + "; skipping");
-                return false;
-            }
-
             String animBaseId = BedrockShortName.BEDROCK_NAMESPACE + "." + modelHash;
             String animFileBase = modelHash;
-            FmmAnimationGenerator.AnimationIds animIds = FmmAttachableGenerator.prepareAnimations(
-                    animBaseId, animFileBase, resolved.mergedJson(), bedrockDir);
-            if (isCancelled(cancellationRequested)) return false;
-            if (animIds == null) {
-                BedrockLog.warn("[BedrockConverter] Failed to prepare animations for generic 3D model "
-                        + leaf.modelRef() + "; skipping");
-                return false;
-            }
-            ItemParticleAttachment particles = ItemParticleAttachment.prepare(
-                    leaf.modelRef(), mergedJavaPack, animBaseId, animFileBase, bedrockDir);
-            if (particles != null) {
-                particles.addLocators(new File(bedrockDir, "models/entity/" + geometryOutputPath + ".geo.json"));
+            String resultGeoId;
+            FmmAnimationGenerator.AnimationIds animIds;
+            ItemParticleAttachment particles;
+            if (itemSink == null) {
+                resultGeoId = FmmGeometryConverter.convertWithIdentifier(
+                        geometryIdentifier, geometryOutputPath, resolved.mergedJson(),
+                        stitch.spriteMap(), stitch.atlasWidth(), stitch.atlasHeight(),
+                        bedrockDir);
+                if (isCancelled(cancellationRequested)) return false;
+                if (resultGeoId == null) {
+                    BedrockLog.warn("[BedrockConverter] Failed to convert geometry for generic 3D model "
+                            + leaf.modelRef() + "; skipping");
+                    return false;
+                }
+
+                animIds = FmmAttachableGenerator.prepareAnimations(
+                        animBaseId, animFileBase, resolved.mergedJson(), bedrockDir);
+                if (isCancelled(cancellationRequested)) return false;
+                if (animIds == null) {
+                    BedrockLog.warn("[BedrockConverter] Failed to prepare animations for generic 3D model "
+                            + leaf.modelRef() + "; skipping");
+                    return false;
+                }
+                particles = ItemParticleAttachment.prepare(
+                        leaf.modelRef(), mergedJavaPack, animBaseId, animFileBase, bedrockDir);
+                if (particles != null) {
+                    particles.addLocators(new File(bedrockDir, "models/entity/" + geometryOutputPath + ".geo.json"));
+                }
+            } else {
+                // The same definitions, handed to the sink instead of written one file each. The
+                // attachables below then name the definition the sink keeps for each.
+                JsonObject geometry = FmmGeometryConverter.build(geometryIdentifier, resolved.mergedJson(),
+                        stitch.spriteMap(), stitch.atlasWidth(), stitch.atlasHeight());
+                if (isCancelled(cancellationRequested)) return false;
+                if (geometry == null) {
+                    BedrockLog.warn("[BedrockConverter] Failed to convert geometry for generic 3D model "
+                            + leaf.modelRef() + "; skipping");
+                    return false;
+                }
+                FmmAnimationGenerator.Built animations = FmmAttachableGenerator.buildAnimations(
+                        animBaseId, resolved.mergedJson());
+                String animationFormat = animations.root().get("format_version").getAsString();
+                JsonObject animationBodies = animations.root().getAsJsonObject("animations");
+                FmmAnimationGenerator.AnimationIds ids = animations.ids();
+                animIds = new FmmAnimationGenerator.AnimationIds(
+                        itemSink.animation(animationFormat, ids.firstPerson(), animationBodies.get(ids.firstPerson())),
+                        itemSink.animation(animationFormat, ids.thirdPerson(), animationBodies.get(ids.thirdPerson())),
+                        itemSink.animation(animationFormat, ids.head(), animationBodies.get(ids.head())));
+                particles = ItemParticleAttachment.prepare(
+                        leaf.modelRef(), mergedJavaPack, animBaseId, animFileBase, bedrockDir, itemSink);
+                if (particles != null) particles.addLocators(geometry);
+                resultGeoId = itemSink.geometry(geometry);
             }
 
+            shared = new SharedModelAssets(
+                    stitch.bedrockTexturePath(),
+                    resultGeoId,
+                    animIds,
+                    particles);
+            modelAssetsCache.put(leaf.modelRef(), shared);
+        } else {
+            shared = modelAssetsCache.get(leaf.modelRef());
+            if (shared == null) return false;
+        }
+
+        if (modelPartIcon) {
+            try {
+                SharedModelPartIcon.ensure(bedrockDir, iconTextureMap);
+                iconKey = SharedModelPartIcon.KEY;
+            } catch (IOException exception) {
+                BedrockLog.warn("[BedrockConverter] Could not write the shared model part icon: "
+                        + exception.getMessage() + "; rendering " + leaf.modelRef() + "'s own");
+                modelPartIcon = false;
+            }
+        }
+        if (!modelPartIcon && renderedIcons.add(leaf.modelRef())) {
             String iconRel = "textures/items/" + iconKey;
             File iconFile = new File(bedrockDir, iconRel + ".png");
             boolean rendered = IconRenderer.renderIcon(resolved.mergedJson(), mergedJavaPack, iconFile,
@@ -863,16 +970,6 @@ public class BedrockConversion {
                 IconRenderer.writeMissingPlaceholder(iconFile);
             }
             iconTextureMap.put(iconKey, iconRel);
-
-            shared = new SharedModelAssets(
-                    stitch.bedrockTexturePath(),
-                    resultGeoId,
-                    animIds,
-                    particles);
-            modelAssetsCache.put(leaf.modelRef(), shared);
-        } else {
-            shared = modelAssetsCache.get(leaf.modelRef());
-            if (shared == null) return false;
         }
 
         boolean anyEmitted = false;

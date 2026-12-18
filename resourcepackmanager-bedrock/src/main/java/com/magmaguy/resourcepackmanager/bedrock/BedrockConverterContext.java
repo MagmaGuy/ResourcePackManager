@@ -148,6 +148,17 @@ public interface BedrockConverterContext {
     }
 
     /**
+     * Whether the {@code optimizeResourcePack} setting is on. It makes the Bedrock pack smaller
+     * without changing what a Bedrock player sees: lossless PNG recompression, item geometry and
+     * animations in one file each with identical definitions shared, JSON without whitespace, a
+     * leaner zip, and one shared inventory icon for FreeMinecraftModels bones. Off by default, so
+     * a platform that does not read the setting keeps the pack it always made.
+     */
+    default boolean isPackOptimizationEnabled() {
+        return false;
+    }
+
+    /**
      * True when the operator opted in to carrying custom Java sounds (every
      * {@code sounds.json} outside the {@code minecraft} namespace) into the Bedrock pack.
      * Off by default: a large songs pack makes every Bedrock player download it.

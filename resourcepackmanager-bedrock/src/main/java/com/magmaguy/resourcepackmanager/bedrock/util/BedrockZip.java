@@ -30,6 +30,17 @@ public class BedrockZip {
      */
     public static File zip(File sourceDir, File outputDir, String zipName,
                            BooleanSupplier cancellationRequested) {
+        return zip(sourceDir, outputDir, zipName, cancellationRequested, false);
+    }
+
+    /**
+     * As {@link #zip(File, File, String, BooleanSupplier)}; {@code optimized} writes the smaller
+     * layout of {@link ParallelZipWriter#writeOptimizedAsIs}: sizes in each local header instead of a
+     * data descriptor, no timestamp extras, strongest deflate, and entries that deflate cannot shrink
+     * stored as they are. The caller has already recompressed the PNG files.
+     */
+    public static File zip(File sourceDir, File outputDir, String zipName,
+                           BooleanSupplier cancellationRequested, boolean optimized) {
         if (sourceDir == null || !sourceDir.isDirectory()) return null;
         if (outputDir == null) return null;
         if (zipName == null || zipName.isEmpty()) return null;
@@ -56,7 +67,11 @@ public class BedrockZip {
             // exact sorted order, reproducing ZipOutputStream's bytes exactly — which the
             // filesEqual() short-circuit below and Geyser's pack cache both depend on.
             try (OutputStream out = new BufferedOutputStream(new FileOutputStream(tmpFile), 1 << 16)) {
-                ParallelZipWriter.write(entries, out, cancellationRequested);
+                if (optimized) {
+                    ParallelZipWriter.writeOptimizedAsIs(entries, out, cancellationRequested);
+                } else {
+                    ParallelZipWriter.write(entries, out, cancellationRequested);
+                }
             }
             checkCancelled(cancellationRequested);
         } catch (CancellationException cancelled) {

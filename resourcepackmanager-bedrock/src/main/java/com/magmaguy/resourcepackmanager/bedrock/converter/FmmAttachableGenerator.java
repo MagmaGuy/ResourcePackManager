@@ -94,6 +94,16 @@ public class FmmAttachableGenerator {
     }
 
     /**
+     * As {@link #prepareAnimations}, without writing: the animation file's root object and the
+     * identifiers it defines.
+     */
+    public static FmmAnimationGenerator.Built buildAnimations(String animBaseId, JsonObject javaModel) {
+        return FmmAnimationGenerator.build(animBaseId,
+                parseHeadDisplay(javaModel), parseFirstPersonDisplay(javaModel), parseThirdPersonDisplay(javaModel),
+                FmmGeometryConverter.bonePivot(javaModel));
+    }
+
+    /**
      * Phase G — Step 2 of 2 for the generic pipeline. Writes ONE attachable JSON file
      * referencing the (already-emitted) animation set and geometry. Called N times per
      * model (once per candidate base item) with a unique {@code bedrockIdentifier} each.

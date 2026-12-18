@@ -165,7 +165,7 @@ public final class BaseItemResolver {
      * crashed while loading resources (#patron-support, 2026-11-29); the item count is the likely
      * cause, not one confirmed on a client.
      */
-    static boolean isFreeMinecraftModelsBone(ItemsDefinition def) {
+    public static boolean isFreeMinecraftModelsBone(ItemsDefinition def) {
         if (!"freeminecraftmodels".equals(def.namespace())) return false;
         String relPath = def.itemsRelPath().replace('\\', '/');
         return relPath.contains("/") && !relPath.startsWith("display/") && !relPath.startsWith("particle/");

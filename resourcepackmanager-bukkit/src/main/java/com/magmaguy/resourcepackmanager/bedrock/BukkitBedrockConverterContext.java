@@ -70,6 +70,11 @@ public final class BukkitBedrockConverterContext implements BedrockConverterCont
     }
 
     @Override
+    public boolean isPackOptimizationEnabled() {
+        return DefaultConfig.isOptimizeResourcePack();
+    }
+
+    @Override
     public String pluginVersion() {
         return ResourcePackManager.plugin.getDescription().getVersion();
     }

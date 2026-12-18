@@ -42,6 +42,33 @@ public class FmmGeometryConverter {
                                                Map<String, SpriteInfo> spriteMap,
                                                int atlasWidth, int atlasHeight,
                                                File bedrockPackDir) {
+        JsonObject root = build(geometryIdentifier, javaModel, spriteMap, atlasWidth, atlasHeight);
+        if (root == null) return null;
+
+        // Write file
+        File geoFile = new File(bedrockPackDir, "models/entity/" + outputModelPath + ".geo.json");
+        try {
+            Files.createDirectories(geoFile.getParentFile().toPath());
+            try (Writer writer = new BufferedWriter(new FileWriter(geoFile, StandardCharsets.UTF_8), 1 << 16)) {
+                GSON.toJson(root, writer);
+            }
+            return geometryIdentifier;
+        } catch (IOException e) {
+            BedrockLog.warn("[BedrockConverter] Failed to write geometry " + geoFile.getPath() + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * The geometry file {@link #convertWithIdentifier} writes, as JSON: {@code format_version} and a
+     * {@code minecraft:geometry} array holding the one geometry.
+     *
+     * @return the file's root object, or {@code null} when the model has no convertible cubes
+     */
+    public static JsonObject build(String geometryIdentifier,
+                                   JsonObject javaModel,
+                                   Map<String, SpriteInfo> spriteMap,
+                                   int atlasWidth, int atlasHeight) {
         if (!javaModel.has("elements") || !javaModel.get("elements").isJsonArray()) {
             BedrockLog.warn("[BedrockConverter] No elements in model " + geometryIdentifier);
             return null;
@@ -101,19 +128,7 @@ public class FmmGeometryConverter {
         JsonObject root = new JsonObject();
         root.addProperty("format_version", "1.21.0");
         root.add("minecraft:geometry", geoArray);
-
-        // Write file
-        File geoFile = new File(bedrockPackDir, "models/entity/" + outputModelPath + ".geo.json");
-        try {
-            Files.createDirectories(geoFile.getParentFile().toPath());
-            try (Writer writer = new BufferedWriter(new FileWriter(geoFile, StandardCharsets.UTF_8), 1 << 16)) {
-                GSON.toJson(root, writer);
-            }
-            return geometryId;
-        } catch (IOException e) {
-            BedrockLog.warn("[BedrockConverter] Failed to write geometry " + geoFile.getPath() + ": " + e.getMessage());
-            return null;
-        }
+        return root;
     }
 
     /**

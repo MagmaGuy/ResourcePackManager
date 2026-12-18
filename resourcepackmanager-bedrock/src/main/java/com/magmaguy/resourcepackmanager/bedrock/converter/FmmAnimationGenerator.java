@@ -96,6 +96,29 @@ public final class FmmAnimationGenerator {
                                         JavaDisplay javaThirdPersonDisplay,
                                         double[] bonePivot,
                                         File bedrockPackDir) {
+        Built built = build(animBaseId, javaHeadDisplay, javaFirstPersonDisplay, javaThirdPersonDisplay, bonePivot);
+        File outFile = new File(bedrockPackDir, "animations/" + fileBaseName + ".animation.json");
+        try {
+            Files.createDirectories(outFile.getParentFile().toPath());
+            try (Writer w = new BufferedWriter(new FileWriter(outFile, StandardCharsets.UTF_8), 1 << 16)) {
+                GSON.toJson(built.root(), w);
+            }
+        } catch (IOException e) {
+            BedrockLog.warn("[BedrockConverter] Failed to write animation " + outFile.getPath() + ": " + e.getMessage());
+            return null;
+        }
+        return built.ids();
+    }
+
+    /** The animation file {@link #generate} writes, as JSON, with the identifiers it defines. */
+    public record Built(JsonObject root, AnimationIds ids) {}
+
+    /** As {@link #generate}, without writing: returns the file's root object and its identifiers. */
+    public static Built build(String animBaseId,
+                              JavaDisplay javaHeadDisplay,
+                              JavaDisplay javaFirstPersonDisplay,
+                              JavaDisplay javaThirdPersonDisplay,
+                              double[] bonePivot) {
         String fpId = "animation." + animBaseId + ".hold_first_person";
         String tpId = "animation." + animBaseId + ".hold_third_person";
         String hdId = "animation." + animBaseId + ".head";
@@ -147,18 +170,7 @@ public final class FmmAnimationGenerator {
         JsonObject root = new JsonObject();
         root.addProperty("format_version", "1.8.0");
         root.add("animations", animations);
-
-        File outFile = new File(bedrockPackDir, "animations/" + fileBaseName + ".animation.json");
-        try {
-            Files.createDirectories(outFile.getParentFile().toPath());
-            try (Writer w = new BufferedWriter(new FileWriter(outFile, StandardCharsets.UTF_8), 1 << 16)) {
-                GSON.toJson(root, w);
-            }
-        } catch (IOException e) {
-            BedrockLog.warn("[BedrockConverter] Failed to write animation " + outFile.getPath() + ": " + e.getMessage());
-            return null;
-        }
-        return new AnimationIds(fpId, tpId, hdId);
+        return new Built(root, new AnimationIds(fpId, tpId, hdId));
     }
 
     /**

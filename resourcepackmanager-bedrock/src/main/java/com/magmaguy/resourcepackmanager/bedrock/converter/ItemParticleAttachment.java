@@ -7,6 +7,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.magmaguy.resourcepackmanager.bedrock.BedrockLog;
+import com.magmaguy.resourcepackmanager.bedrock.compact.ItemAssetSink;
 
 import java.io.File;
 import java.io.IOException;
@@ -26,6 +27,7 @@ public final class ItemParticleAttachment {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
     private static final double CENTRE_X = 8.0;
     private static final double CENTRE_Z = 8.0;
+    private static final String ANIMATION_FORMAT_VERSION = "1.8.0";
 
     private final JsonObject effects;
     private final JsonObject locators;
@@ -46,6 +48,17 @@ public final class ItemParticleAttachment {
      */
     public static ItemParticleAttachment prepare(String modelRef, File mergedJavaPack, String animBaseId,
                                                  String animFileBase, File bedrockPackDir) {
+        return prepare(modelRef, mergedJavaPack, animBaseId, animFileBase, bedrockPackDir, null);
+    }
+
+    /**
+     * As {@link #prepare(String, File, String, String, File)}; with {@code sink}, the particle
+     * animation goes into the pack's shared item animation file instead of a file of its own, and
+     * the attachment refers to the identifier the sink keeps for it.
+     */
+    public static ItemParticleAttachment prepare(String modelRef, File mergedJavaPack, String animBaseId,
+                                                 String animFileBase, File bedrockPackDir,
+                                                 ItemAssetSink sink) {
         File sidecar = sidecarFile(modelRef, mergedJavaPack);
         if (sidecar == null || !sidecar.isFile()) return null;
         try {
@@ -72,10 +85,14 @@ public final class ItemParticleAttachment {
             animation.addProperty("loop", true);
             animation.addProperty("animation_length", json.has("length") ? json.get("length").getAsDouble() : 1.0);
             animation.add("particle_effects", timeline);
+            if (sink != null) {
+                return new ItemParticleAttachment(effects, locators,
+                        sink.animation(ANIMATION_FORMAT_VERSION, animationId, animation));
+            }
             JsonObject animations = new JsonObject();
             animations.add(animationId, animation);
             JsonObject root = new JsonObject();
-            root.addProperty("format_version", "1.8.0");
+            root.addProperty("format_version", ANIMATION_FORMAT_VERSION);
             root.add("animations", animations);
             File file = new File(bedrockPackDir, "animations/" + animFileBase + ".particles.animation.json");
             Files.createDirectories(file.getParentFile().toPath());
@@ -97,17 +114,28 @@ public final class ItemParticleAttachment {
         return new File(mergedJavaPack, "assets/" + namespace + "/rspm_item_particles/" + path + ".json");
     }
 
+    /** Identifier of the particle animation {@link #prepare} wrote. */
+    public String animationId() {
+        return animationId;
+    }
+
+    /** Adds the locators to the bones of a geometry file's root object, in memory. */
+    public void addLocators(JsonObject geometryRoot) {
+        if (locators.entrySet().isEmpty()) return;
+        for (JsonElement geometry : geometryRoot.getAsJsonArray("minecraft:geometry")) {
+            JsonArray bones = geometry.getAsJsonObject().getAsJsonArray("bones");
+            if (bones == null || bones.isEmpty()) continue;
+            bones.get(0).getAsJsonObject().add("locators", locators.deepCopy());
+        }
+    }
+
     /** Adds the locators to the item geometry's bones. */
     public void addLocators(File geometryFile) {
         if (locators.entrySet().isEmpty() || !geometryFile.isFile()) return;
         try {
             JsonObject root = JsonParser.parseString(Files.readString(geometryFile.toPath(), StandardCharsets.UTF_8))
                     .getAsJsonObject();
-            for (JsonElement geometry : root.getAsJsonArray("minecraft:geometry")) {
-                JsonArray bones = geometry.getAsJsonObject().getAsJsonArray("bones");
-                if (bones == null || bones.isEmpty()) continue;
-                bones.get(0).getAsJsonObject().add("locators", locators.deepCopy());
-            }
+            addLocators(root);
             Files.writeString(geometryFile.toPath(), GSON.toJson(root), StandardCharsets.UTF_8);
         } catch (IOException | RuntimeException exception) {
             BedrockLog.warn("[BedrockConverter] Could not add particle locators to " + geometryFile + ": "

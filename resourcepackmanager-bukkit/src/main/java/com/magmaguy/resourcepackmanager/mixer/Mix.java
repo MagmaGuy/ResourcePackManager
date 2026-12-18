@@ -587,6 +587,9 @@ public class Mix {
     private static String bedrockIdentity(BukkitBedrockConverterContext context) {
         String identity = BedrockConversion.OUTPUT_REVISION + "|" + context.isBedrockConversionEnabled()
                 + "|" + context.isBedrockTargetPresent();
+        // optimizeResourcePack changes the Bedrock pack's bytes, so switching it reconverts.
+        // Appended only when on, so a server with it off keeps its existing identity.
+        if (context.isPackOptimizationEnabled()) identity += "|" + BedrockConversion.COMPACT_REVISION;
         // Declared base items (Oraxen materials, the item stacks of the server's data
         // packs) change the mappings without changing a pack byte, so they belong to the
         // identity: editing a data pack recipe reconverts. Appended only when
