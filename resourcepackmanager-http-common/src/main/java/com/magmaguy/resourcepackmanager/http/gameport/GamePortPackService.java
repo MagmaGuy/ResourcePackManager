@@ -58,6 +58,20 @@ public final class GamePortPackService implements AutoCloseable {
     private static final int IO_THREADS = 4;
     private static final int RECENT_TRANSFERS = 24;
     private static final AtomicInteger THREAD_INDEX = new AtomicInteger();
+    /** Players with a pack URL from this server outstanding; more than any server has online at once. */
+    static final int MAX_DELIVERIES = 4096;
+    public static final String DELIVERY_PARAMETER = "rspm-delivery";
+    private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
+    private static final char[] TOKEN_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789".toCharArray();
+
+    private static final class Delivery {
+        final String token;
+        volatile boolean lastAborted;
+
+        Delivery(String token) {
+            this.token = token;
+        }
+    }
 
     /** A published pack. The file is served only while it still has this size and timestamp. */
     public record PackEntry(String sha1, File file, long size, long lastModifiedMillis) {
@@ -76,6 +90,9 @@ public final class GamePortPackService implements AutoCloseable {
     private final Map<String, PackEntry> packs = new ConcurrentHashMap<>();
     private final Map<InetAddress, AtomicInteger> perAddress = new ConcurrentHashMap<>();
     private final Map<UUID, AtomicLong> activeByPlayer = new ConcurrentHashMap<>();
+    /** By player, oldest first; guards {@link #playersByToken} too. */
+    private final java.util.LinkedHashMap<UUID, Delivery> deliveries = new java.util.LinkedHashMap<>();
+    private final Map<String, UUID> playersByToken = new java.util.HashMap<>();
     private final AtomicInteger active = new AtomicInteger();
     private final AtomicLong connections = new AtomicLong();
     private final AtomicLong completed = new AtomicLong();
@@ -121,6 +138,100 @@ public final class GamePortPackService implements AutoCloseable {
     /** Withdraws every pack whose hash is not in {@code keep}. */
     public void retainOnly(Set<String> keep) {
         packs.keySet().removeIf(sha1 -> keep == null || !keep.contains(sha1));
+    }
+
+    /**
+     * The value this server puts in a pack URL it sends one player. A download is attributed to a player only
+     * through it: what a client says about itself (its UUID header) is not used, so a stranger can neither add
+     * entries here nor move another player's delivery along.
+     *
+     * @return the player's token, the same one until {@link #forgetDelivery} or eviction
+     */
+    public String deliveryFor(UUID player) {
+        synchronized (deliveries) {
+            Delivery delivery = deliveries.get(player);
+            if (delivery != null) return delivery.token;
+            delivery = new Delivery(newToken());
+            deliveries.put(player, delivery);
+            playersByToken.put(delivery.token, player);
+            // Players leave through forgetDelivery; this only keeps a missed quit from growing the map.
+            while (deliveries.size() > MAX_DELIVERIES) {
+                Map.Entry<UUID, Delivery> eldest = deliveries.entrySet().iterator().next();
+                playersByToken.remove(eldest.getValue().token);
+                deliveries.remove(eldest.getKey());
+            }
+            return delivery.token;
+        }
+    }
+
+    public void forgetDelivery(UUID player) {
+        synchronized (deliveries) {
+            Delivery delivery = deliveries.remove(player);
+            if (delivery != null) playersByToken.remove(delivery.token);
+        }
+    }
+
+    /** {@code url} with a delivery token added as a query parameter. */
+    public static String withDelivery(String url, String token) {
+        return url + (url.indexOf('?') < 0 ? "?" : "&") + DELIVERY_PARAMETER + "=" + token;
+    }
+
+    int deliveryCount() {
+        synchronized (deliveries) {
+            return deliveries.size();
+        }
+    }
+
+    /** Whether the latest download sent with this player's token ended incomplete. */
+    public boolean lastTransferAborted(UUID player) {
+        synchronized (deliveries) {
+            Delivery delivery = player == null ? null : deliveries.get(player);
+            return delivery != null && delivery.lastAborted;
+        }
+    }
+
+    /** The player a token was issued to, or null. */
+    UUID playerForDelivery(String token) {
+        if (token == null) return null;
+        synchronized (deliveries) {
+            return playersByToken.get(token);
+        }
+    }
+
+    private static String newToken() {
+        char[] value = new char[32];
+        for (int index = 0; index < value.length; index++) {
+            value[index] = TOKEN_ALPHABET[RANDOM.nextInt(TOKEN_ALPHABET.length)];
+        }
+        return new String(value);
+    }
+
+    private final AtomicInteger openFiles = new AtomicInteger();
+
+    /** Pack files currently held open by downloads. */
+    int openFiles() {
+        return openFiles.get();
+    }
+
+    java.nio.channels.FileChannel openPack(File file) throws java.io.IOException {
+        java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(file.toPath(),
+                java.nio.file.StandardOpenOption.READ);
+        openFiles.incrementAndGet();
+        return channel;
+    }
+
+    /** Closes a channel from {@link #openPack}. Safe to call more than once, from any thread. */
+    void closePack(java.nio.channels.FileChannel channel) {
+        if (channel == null) return;
+        synchronized (channel) {
+            if (!channel.isOpen()) return;
+            try {
+                channel.close();
+            } catch (java.io.IOException ignored) {
+                // Nothing to recover: the download is over either way.
+            }
+            openFiles.decrementAndGet();
+        }
     }
 
     public boolean isPublished(String sha1) {
@@ -243,7 +354,13 @@ public final class GamePortPackService implements AutoCloseable {
     }
 
     void transferFinished(Transfer transfer) {
-        if (transfer.playerId() != null) activeByPlayer.remove(transfer.playerId());
+        if (transfer.playerId() != null) {
+            activeByPlayer.remove(transfer.playerId());
+            synchronized (deliveries) {
+                Delivery delivery = deliveries.get(transfer.playerId());
+                if (delivery != null) delivery.lastAborted = !transfer.complete();
+            }
+        }
         (transfer.complete() ? completed : aborted).incrementAndGet();
         synchronized (recent) {
             if (recent.size() >= RECENT_TRANSFERS) recent.removeFirst();

@@ -38,6 +38,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -136,7 +138,150 @@ class GamePortPackServiceTest {
         assertTrue(transfer.complete());
         assertEquals(pack.length, transfer.bytesSent());
         assertTrue(transfer.minecraftClient());
-        assertEquals(UUID.fromString("0f7c4a4e-5b7d-4c0a-9d3b-6f2f1a2b3c4d"), transfer.playerId());
+        assertNull(transfer.playerId(), "a UUID header is the client's claim and identifies no one");
+    }
+
+    @Test
+    void aSuppliedUuidLeavesNoTraceOfThatPlayer() throws Exception {
+        UUID claimed = UUID.fromString("0f7c4a4e-5b7d-4c0a-9d3b-6f2f1a2b3c4d");
+        service.deliveryFor(claimed); // a real player with a delivery of their own
+        // Someone else names that player and breaks off: the real player's tracking must not move.
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setReceiveBufferSize(4096);
+            socket.getOutputStream().write(("GET " + GamePortPackService.packPath(sha1) + " HTTP/1.1\r\nHost: x\r\n"
+                    + "X-Minecraft-UUID: " + claimed + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().flush();
+            socket.getInputStream().readNBytes(2048);
+            waitFor(() -> service.stats().active() == 1);
+            assertFalse(service.isProgressing(claimed, 60_000L));
+        }
+        waitFor(() -> service.stats().aborted() == 1);
+        assertFalse(service.lastTransferAborted(claimed));
+        // Strangers' UUIDs are not stored anywhere either.
+        for (int index = 0; index < 20; index++) {
+            HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(url(GamePortPackService.packPath(sha1))))
+                    .header("X-Minecraft-UUID", UUID.randomUUID().toString())
+                    .method("HEAD", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.discarding());
+        }
+        assertEquals(1, service.deliveryCount());
+    }
+
+    @Test
+    void aDeliveryTokenIdentifiesItsPlayerUntilForgotten() throws Exception {
+        UUID player = UUID.randomUUID();
+        String url = GamePortPackService.withDelivery(GamePortPackService.packPath(sha1), service.deliveryFor(player));
+        assertEquals(service.deliveryFor(player), service.deliveryFor(player), "one token per player");
+
+        assertArrayEquals(pack, get(url).body());
+        waitFor(() -> service.stats().completed() == 1);
+        assertEquals(player, service.stats().recent().get(0).playerId());
+        assertFalse(service.lastTransferAborted(player));
+
+        service.forgetDelivery(player);
+        assertEquals(0, service.deliveryCount());
+        assertEquals(200, get(url).statusCode(), "a stale token still downloads the pack");
+        waitFor(() -> service.stats().completed() == 2);
+        assertNull(service.stats().recent().get(1).playerId());
+    }
+
+    @Test
+    void aBrokenOffDeliveryIsRememberedForItsPlayerOnly() throws Exception {
+        UUID player = UUID.randomUUID();
+        String path = GamePortPackService.withDelivery(GamePortPackService.packPath(sha1), service.deliveryFor(player));
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setReceiveBufferSize(4096);
+            socket.getOutputStream().write(("GET " + path + " HTTP/1.1\r\nHost: x\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().flush();
+            socket.getInputStream().readNBytes(2048);
+        }
+        waitFor(() -> service.stats().aborted() == 1);
+        assertTrue(service.lastTransferAborted(player));
+    }
+
+    @Test
+    void deliveriesAreBoundedWhateverHappensToQuits() {
+        for (int index = 0; index < GamePortPackService.MAX_DELIVERIES + 50; index++) {
+            service.deliveryFor(UUID.randomUUID());
+        }
+        assertEquals(GamePortPackService.MAX_DELIVERIES, service.deliveryCount());
+    }
+
+    @Test
+    void headerBytesArrivingOneAtATimeAreScannedOnce() {
+        io.netty.channel.embedded.EmbeddedChannel channel = new io.netty.channel.embedded.EmbeddedChannel(
+                service.newSniffer());
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+            channel.writeInbound(io.netty.buffer.Unpooled.copiedBuffer("GET /nothing HTTP/1.1\r\n",
+                    StandardCharsets.US_ASCII));
+            for (int index = 0; index < 7000; index++) {
+                channel.writeInbound(io.netty.buffer.Unpooled.wrappedBuffer(new byte[]{'a'}));
+            }
+            channel.writeInbound(io.netty.buffer.Unpooled.copiedBuffer(": x\r\n\r\n", StandardCharsets.US_ASCII));
+        });
+        io.netty.buffer.ByteBuf answer = channel.readOutbound();
+        assertNotNull(answer, "the request must still be answered");
+        assertTrue(answer.toString(StandardCharsets.US_ASCII).startsWith("HTTP/1.1 404"));
+        answer.release();
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    void headerBytesPastTheLimitAreRefusedWithoutBeingKept() {
+        io.netty.channel.embedded.EmbeddedChannel channel = new io.netty.channel.embedded.EmbeddedChannel(
+                service.newSniffer());
+        channel.writeInbound(io.netty.buffer.Unpooled.copiedBuffer("GET /", StandardCharsets.US_ASCII));
+        byte[] chunk = new byte[1024];
+        java.util.Arrays.fill(chunk, (byte) 'a');
+        for (int index = 0; index < 9 && channel.outboundMessages().isEmpty(); index++) {
+            channel.writeInbound(io.netty.buffer.Unpooled.wrappedBuffer(chunk.clone()));
+        }
+        io.netty.buffer.ByteBuf answer = channel.readOutbound();
+        assertNotNull(answer);
+        assertTrue(answer.toString(StandardCharsets.US_ASCII).startsWith("HTTP/1.1 431"));
+        answer.release();
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    void aClientGoneBeforeItsFirstChunkLeavesThePackFileClosed() throws Exception {
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        for (int index = 0; index < 4; index++) {
+            service.io().execute(() -> {
+                try {
+                    release.await();
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+        }
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.getOutputStream().write(("GET " + GamePortPackService.packPath(sha1)
+                    + " HTTP/1.1\r\nHost: x\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().flush();
+            waitFor(() -> ((java.util.concurrent.ThreadPoolExecutor) service.io()).getQueue().size() == 1);
+        }
+        waitFor(() -> service.stats().aborted() == 1);
+        release.countDown();
+        java.util.concurrent.ThreadPoolExecutor io = (java.util.concurrent.ThreadPoolExecutor) service.io();
+        waitFor(() -> io.getQueue().isEmpty() && io.getActiveCount() == 0);
+        Thread.sleep(200);
+        assertEquals(0, service.openFiles(), "the late worker must not keep the pack open");
+    }
+
+    @Test
+    void finishedAndBrokenOffDownloadsCloseTheirFile() throws Exception {
+        assertArrayEquals(pack, get(GamePortPackService.packPath(sha1)).body());
+        waitFor(() -> service.stats().completed() == 1);
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setReceiveBufferSize(4096);
+            socket.getOutputStream().write(("GET " + GamePortPackService.packPath(sha1)
+                    + " HTTP/1.1\r\nHost: x\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().flush();
+            socket.getInputStream().readNBytes(2048);
+        }
+        waitFor(() -> service.stats().aborted() == 1);
+        waitFor(() -> service.openFiles() == 0);
     }
 
     @Test

@@ -12,10 +12,8 @@ import org.bukkit.scheduler.BukkitTask;
 
 import java.io.File;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -31,8 +29,6 @@ final class GamePortHosting {
     private static final int MAX_RETRIES = 24;
 
     private static final List<Channel> injected = new CopyOnWriteArrayList<>();
-    /** Whether each player's latest same-port download ended incomplete. */
-    private static final Map<UUID, Boolean> lastTransferAborted = new ConcurrentHashMap<>();
     private static volatile GamePortPackService service;
     private static BukkitTask retryTask;
 
@@ -42,11 +38,7 @@ final class GamePortHosting {
     /** Starts the service and hooks the listeners. Safe to call again. */
     static synchronized void start(RouteVerifier verifier) {
         if (service != null) return;
-        GamePortPackService created = new GamePortPackService(verifier::observe);
-        created.setTransferListener(transfer -> {
-            if (transfer.playerId() != null) lastTransferAborted.put(transfer.playerId(), !transfer.complete());
-        });
-        service = created;
+        service = new GamePortPackService(verifier::observe);
         if (hook() > 0) return;
         retryTask = Bukkit.getScheduler().runTaskTimer(ResourcePackManager.plugin, new Runnable() {
             private int attempts;
@@ -81,7 +73,6 @@ final class GamePortHosting {
         cancelRetry();
         for (Channel listener : injected) ServerChannelInjector.eject(listener);
         injected.clear();
-        lastTransferAborted.clear();
         GamePortPackService current = service;
         service = null;
         if (current != null) current.close();
@@ -120,11 +111,22 @@ final class GamePortHosting {
     }
 
     static boolean lastTransferAborted(UUID player) {
-        return Boolean.TRUE.equals(lastTransferAborted.get(player));
+        GamePortPackService current = service;
+        return current != null && current.lastTransferAborted(player);
+    }
+
+    /**
+     * {@code url} carrying this player's delivery token, so the download is tracked as theirs. The token comes from
+     * this server; the client's own UUID header is not trusted for that.
+     */
+    static String deliveryUrl(String url, UUID player) {
+        GamePortPackService current = service;
+        return current == null ? url : GamePortPackService.withDelivery(url, current.deliveryFor(player));
     }
 
     static void forget(UUID player) {
-        lastTransferAborted.remove(player);
+        GamePortPackService current = service;
+        if (current != null) current.forgetDelivery(player);
     }
 
     static GamePortPackService.Stats stats() {

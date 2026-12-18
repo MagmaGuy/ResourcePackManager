@@ -337,12 +337,14 @@ public class AutoHost {
             hostRoutes.prepare(claimed); // no-op while the last check is recent
             String base = hostRoutes.trustedBase(claimed);
             if (base != null && !(base + packPath).equals(selfUrl)) {
-                routes.add(new ClientDeliveries.Route("address:" + base, PLAYER_ADDRESS_LABEL, base + packPath, true));
+                routes.add(new ClientDeliveries.Route("address:" + base, PLAYER_ADDRESS_LABEL,
+                        GamePortHosting.deliveryUrl(base + packPath, id), true));
             }
         }
         if (selfUrl != null && !adminUrl) {
-            routes.add(new ClientDeliveries.Route("self:" + selfUrl, primarySelfLabel, selfUrl,
-                    SAME_PORT_LABEL.equals(primarySelfLabel)));
+            boolean samePort = SAME_PORT_LABEL.equals(primarySelfLabel);
+            routes.add(new ClientDeliveries.Route("self:" + selfUrl, primarySelfLabel,
+                    samePort ? GamePortHosting.deliveryUrl(selfUrl, id) : selfUrl, samePort));
         }
         String remoteId = rspUUID;
         if (remoteId != null && sha1.equals(publishedSHA1)) {

@@ -15,7 +15,6 @@ import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.Map;
@@ -44,6 +43,8 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
     private static final byte[] GET = "GET ".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] HEAD = "HEAD ".getBytes(StandardCharsets.US_ASCII);
     private static final String HAPROXY_DECODER = "HAProxyMessageDecoder";
+    /** The longest request head accepted, with its blank-line terminator. */
+    private static final int REQUEST_CAPACITY = GamePortPackService.MAX_REQUEST_BYTES + 4;
 
     private final GamePortPackService service;
     /** True once this instance was placed behind a PROXY-protocol decoder. */
@@ -53,12 +54,17 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
     private boolean answered;
     private boolean admitted;
     private ByteBuf pending;
+    /** The HTTP request head collected so far, and how much of it was already searched for its end. */
+    private ByteBuf request;
+    private int scanned;
     private InetAddress remote;
     private ScheduledFuture<?> deadline;
     private ScheduledFuture<?> stallWatch;
 
     // Download state. Written on the I/O thread before a write, read on the event loop after it.
     private volatile FileChannel file;
+    /** Set first thing by cleanUp; a file opened after it is closed by whoever opened it. */
+    private volatile boolean closed;
     private volatile long lastProgressNanos;
     private GamePortPackService.PackEntry entry;
     private long sent;
@@ -168,32 +174,45 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         }, GamePortPackService.REQUEST_DEADLINE_MILLIS, TimeUnit.MILLISECONDS);
     }
 
+    /**
+     * Collects the request head into one buffer of at most {@link GamePortPackService#MAX_REQUEST_BYTES} plus its
+     * terminator. Bytes past that are never kept, and each read scans only what it added (and the three bytes
+     * before it, where a terminator may have started), so a request sent a byte at a time costs no more than one
+     * sent whole.
+     */
     private void readHttp(ChannelHandlerContext ctx, ByteBuf buffer) {
         if (answered) {
             buffer.release();
             return;
         }
-        pending = pending == null ? buffer : Unpooled.wrappedBuffer(pending, buffer);
-        int end = headerEnd(pending);
-        if (end < 0) {
-            if (pending.readableBytes() > GamePortPackService.MAX_REQUEST_BYTES) {
-                respond(ctx, 431, "Request Header Fields Too Large", "");
+        try {
+            if (request == null) {
+                request = Unpooled.buffer(Math.min(512, REQUEST_CAPACITY), REQUEST_CAPACITY);
             }
+            request.writeBytes(buffer, buffer.readerIndex(),
+                    Math.min(buffer.readableBytes(), REQUEST_CAPACITY - request.writerIndex()));
+        } finally {
+            buffer.release();
+        }
+        int end = headerEnd(request, Math.max(0, scanned - 3));
+        if (end < 0) {
+            scanned = request.writerIndex();
+            if (scanned >= REQUEST_CAPACITY) respond(ctx, 431, "Request Header Fields Too Large", "");
             return;
         }
         if (end > GamePortPackService.MAX_REQUEST_BYTES) {
             respond(ctx, 431, "Request Header Fields Too Large", "");
             return;
         }
-        String head = pending.toString(pending.readerIndex(), end, StandardCharsets.ISO_8859_1);
+        String head = request.toString(0, end, StandardCharsets.ISO_8859_1);
         releasePending();
         handle(ctx, head);
     }
 
-    private static int headerEnd(ByteBuf buffer) {
+    private static int headerEnd(ByteBuf buffer, int from) {
         int start = buffer.readerIndex();
         int limit = buffer.writerIndex() - 3;
-        for (int index = start; index < limit; index++) {
+        for (int index = start + from; index < limit; index++) {
             if (buffer.getByte(index) == '\r' && buffer.getByte(index + 1) == '\n'
                     && buffer.getByte(index + 2) == '\r' && buffer.getByte(index + 3) == '\n') {
                 return index - start;
@@ -239,8 +258,9 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
             String name = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
             String value = line.substring(colon + 1).trim();
             if (name.equals("user-agent")) minecraftClient = value.startsWith("Minecraft Java/");
-            else if (name.equals("x-minecraft-uuid")) playerId = parseUuid(value);
         }
+        // Only a token this server issued names the player; a client's own UUID header is a claim anyone can make.
+        playerId = query < 0 ? null : service.playerForDelivery(deliveryToken(target.substring(query + 1)));
         String headers = "Content-Type: application/zip\r\n"
                 + "Content-Length: " + found.size() + "\r\n"
                 + "ETag: \"sha1-" + found.sha1() + "\"\r\n"
@@ -270,11 +290,19 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
     private void pump(ChannelHandlerContext ctx) {
         try {
             service.io().execute(() -> {
+                // The connection may have ended while this task waited; cleanUp has then run already.
+                if (closed) return;
                 try {
                     FileChannel channel = file;
                     if (channel == null) {
-                        channel = FileChannel.open(entry.file().toPath(), StandardOpenOption.READ);
+                        channel = service.openPack(entry.file());
                         file = channel;
+                        // cleanUp sets closed before it takes the file, so one of the two always closes it.
+                        if (closed) {
+                            file = null;
+                            service.closePack(channel);
+                            return;
+                        }
                         if (channel.size() != entry.size()) throw new IOException("pack replaced");
                     }
                     int length = (int) Math.min(GamePortPackService.CHUNK_BYTES, entry.size() - sent);
@@ -325,15 +353,15 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         return true;
     }
 
-    private static UUID parseUuid(String value) {
-        try {
-            String raw = value.replace("-", "");
-            if (raw.length() != 32) return null;
-            return new UUID(Long.parseUnsignedLong(raw.substring(0, 16), 16),
-                    Long.parseUnsignedLong(raw.substring(16), 16));
-        } catch (RuntimeException invalid) {
-            return null;
+    private static String deliveryToken(String query) {
+        String prefix = GamePortPackService.DELIVERY_PARAMETER + "=";
+        for (String part : query.split("&")) {
+            if (part.startsWith(prefix)) {
+                String token = part.substring(prefix.length());
+                return isNonce(token) ? token : null;
+            }
         }
+        return null;
     }
 
     private static String statusLine(int status, String reason) {
@@ -372,18 +400,13 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
     }
 
     private void cleanUp() {
+        closed = true;
         cancel(deadline);
         cancel(stallWatch);
         releasePending();
         FileChannel channel = file;
         file = null;
-        if (channel != null) {
-            try {
-                channel.close();
-            } catch (IOException ignored) {
-                // Nothing to recover: the download is over either way.
-            }
-        }
+        service.closePack(channel);
         if (entry != null && !recorded) {
             recorded = true;
             service.transferFinished(new GamePortPackService.Transfer(entry.sha1(), sent, entry.size(),
@@ -400,6 +423,10 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         if (pending != null) {
             pending.release();
             pending = null;
+        }
+        if (request != null) {
+            request.release();
+            request = null;
         }
     }
 
