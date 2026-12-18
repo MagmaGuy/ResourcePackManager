@@ -11,18 +11,27 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Tracks each player's resource pack delivery and decides what to send next
- * when a client reports a failure.
+ * Owns each player's resource pack delivery: which route the pack went out on, what the client
+ * reported, and what to send next. It is the only place that decides a send.
  *
- * <p>Every route in a player's list serves the same pack with the same SHA-1,
- * so moving a client from one route to another never changes what it ends up
- * with. A route that failed for a client is not offered to that client again
- * in the same session; the last route left gets a bounded number of plain
- * retries. A client that declined is not asked again for the same pack, and a
- * client whose resource reload failed is not sent the same bytes again.</p>
+ * <p>Every route in a player's list serves the same pack with the same SHA-1, so moving a client
+ * from one route to another never changes what it ends up with. A route that failed for a client is
+ * not offered to that client again in the same session; the last route left gets a bounded number of
+ * plain retries. A client that declined is not asked again for the same pack, and a client whose
+ * resource reload failed is not sent the same bytes again.</p>
  *
- * <p>Pure state: no scheduling and no I/O. The caller feeds it the client's
- * status reports and the clock, and carries out the decisions.</p>
+ * <p>A send that follows a failure is not carried out on the spot: the session enters
+ * {@link Phase#PENDING_SEND} and the caller gets a {@link Pending} with the session's current
+ * attempt. Likewise, when every route has failed the session enters
+ * {@link Phase#AWAITING_ALTERNATE} and the caller gets an {@link Exhausted} with its attempt. The
+ * caller comes back later with {@link #dispatch} or {@link #resume}, passing that attempt and the
+ * routes as they are then; anything that happened to the session in between (a success, a decline,
+ * another send, a new pack, the player leaving) changed the attempt, and the late call does
+ * nothing. Attempts come from one sequence for every session, so a token never matches a later
+ * session either.</p>
+ *
+ * <p>Pure state: no scheduling and no I/O. The caller feeds it the client's status reports, the
+ * routes available and the clock, and carries out the decisions.</p>
  */
 public final class ClientDeliveries {
 
@@ -41,11 +50,25 @@ public final class ClientDeliveries {
     public record Route(String id, String label, String url, boolean selfServed) {
     }
 
-    public sealed interface Decision permits Send, Stop, NoAction, Exhausted {
+    public sealed interface Decision permits Send, Pending, Exhausted, Stop, NoAction {
     }
 
-    /** Send the pack on this route. */
+    /** Send the pack on this route now. The session already counts it as sent. */
     public record Send(Route route, int sendNumber, String reason) implements Decision {
+    }
+
+    /**
+     * A send is decided but not yet carried out: the client just reported a failure and is not ready
+     * for the next push on the same tick. Call {@link #dispatch} with this attempt after a delay.
+     */
+    public record Pending(long attempt, String reason) implements Decision {
+    }
+
+    /**
+     * Every route offered so far has failed for this client and sends remain. The caller may prepare
+     * another route; either way it calls {@link #resume} with this attempt once it is done.
+     */
+    public record Exhausted(long attempt, String lastFailure) implements Decision {
     }
 
     /** Stop sending to this player. {@code warn} marks an outcome an admin should hear about. */
@@ -56,41 +79,62 @@ public final class ClientDeliveries {
     public record NoAction() implements Decision {
     }
 
-    /**
-     * Every route offered so far has failed for this client and sends remain.
-     * The caller may prepare another route and call {@link #offer} again, or
-     * give up with {@link #abandon}.
-     */
-    public record Exhausted(String lastFailure) implements Decision {
-    }
-
     /** Per-route counters for {@code /rspm status}. */
     public record RouteStats(String label, int offered, int loaded, int failed, int stalled, int declined) {
     }
 
-    private enum Phase {OFFERED, ACCEPTED, DOWNLOADED, LOADED, DECLINED, FAILED}
+    /** Where a player's delivery stands. */
+    public enum Phase {
+        /** Sent; the client has not answered yet. */
+        OFFERED,
+        /** The client accepted and is downloading: the only phase checked for stalls. */
+        ACCEPTED,
+        /** Downloaded; the client is loading it. */
+        DOWNLOADED,
+        LOADED,
+        DECLINED,
+        /** Downloaded but the client failed to load it. */
+        RELOAD_FAILED,
+        /** Every send this session allows was used, or the download stalled twice. */
+        GAVE_UP,
+        /** A send is decided and waits for {@link #dispatch}. */
+        PENDING_SEND,
+        /** Every route failed; the caller is preparing another and will {@link #resume}. */
+        AWAITING_ALTERNATE
+    }
 
     private static final class Session {
-        String sha1;
+        final String sha1;
+        long packSize;
         List<Route> routes = List.of();
         final Set<String> failedRoutes = new HashSet<>();
         /** URLs of the routes that failed: the same endpoint under another route id has failed as well. */
         final Set<String> failedUrls = new HashSet<>();
-        /** {@link #sends} when the owner was last asked for another route, or -1. */
-        int exhaustedAtSends = -1;
         Route current;
         Phase phase = Phase.OFFERED;
+        long phaseSinceMillis;
+        long attempt;
         int sends;
         int sameRouteRetries;
-        long phaseSinceMillis;
-        long packSize;
         boolean stalledOnce;
         boolean askedForAlternate;
-        boolean reloadFailed;
+        /** What {@link Phase#PENDING_SEND} decided: this route, as a plain retry or as the next route. */
+        Route pendingRoute;
+        boolean pendingRetry;
+        String pendingReason;
+
+        Session(String sha1) {
+            this.sha1 = sha1;
+        }
     }
 
     private static final class Counters {
         int offered, loaded, failed, stalled, declined;
+    }
+
+    private enum ChoiceKind {ROUTE, EXHAUST, STOP}
+
+    private record Choice(ChoiceKind kind, Route route, boolean retry, String stopReason) {
     }
 
     private final Map<UUID, Session> sessions = new HashMap<>();
@@ -98,102 +142,107 @@ public final class ClientDeliveries {
     private final Map<UUID, String> declined = new HashMap<>();
     private final Map<String, Counters> counters = new LinkedHashMap<>();
     private final ArrayDeque<String> recentEvents = new ArrayDeque<>();
+    private long attemptSequence;
 
     /**
-     * Offers the pack to a player on the first usable route.
+     * Offers the pack to a player.
      *
-     * @param automatic true for sends nobody asked for (join, reload broadcast, re-registration);
-     *                  those skip a player who declined this pack or already loaded it
+     * <p>A new pack, or a player with no delivery yet, starts a session and is sent the pack on the first
+     * route. For the pack already being delivered, an automatic offer works like {@link #refresh}, except
+     * that a download whose route disappeared moves to another route at once.</p>
+     *
+     * @param automatic false when someone asked for the pack: a fresh session whatever this client
+     *                  reported before, including a decline
      */
     public synchronized Decision offer(UUID player, String sha1, long packSize, List<Route> routes,
                                        boolean automatic, long nowMillis) {
         if (player == null || sha1 == null || routes == null || routes.isEmpty()) return new NoAction();
-        if (automatic && sha1.equals(declined.get(player))) {
+        if (!automatic) declined.remove(player);
+        else if (sha1.equals(declined.get(player))) {
             return new Stop("declined this pack earlier in the session", false);
         }
         Session session = sessions.get(player);
-        boolean samePack = session != null && sha1.equals(session.sha1);
-        if (samePack && automatic && session.phase == Phase.LOADED) return new NoAction();
-        if (samePack && automatic && session.reloadFailed) {
-            return new Stop("this client already failed to load this pack", false);
-        }
-        if (samePack && automatic
-                && (session.phase == Phase.OFFERED || session.phase == Phase.ACCEPTED
-                || session.phase == Phase.DOWNLOADED)
-                && session.current != null && session.sends > 0 && !failed(session, session.current)) {
-            if (contains(routes, session.current.id())) {
-                // The same pack is already on its way on a route that is still valid. The list is kept all the
-                // same: a route that appeared since is what the client falls back on if this download fails.
-                session.routes = List.copyOf(routes);
-                session.packSize = packSize;
-                return new NoAction();
-            }
-            // A route can come back under another id for the same URL: a player's own address is confirmed
-            // first, then the server's address turns out to be that very endpoint. The client is fetching the
-            // same bytes from the same place, so the download in progress carries on under the route's new id.
-            Route renamed = sameUrl(routes, session.current, session);
-            if (renamed != null) {
-                session.current = renamed;
-                session.routes = List.copyOf(routes);
-                session.packSize = packSize;
-                return new NoAction();
-            }
-        }
-        if (!samePack) {
-            session = new Session();
-            session.sha1 = sha1;
+        if (!automatic || session == null || !sha1.equals(session.sha1)) {
+            session = new Session(sha1);
             sessions.put(player, session);
+            session.routes = List.copyOf(routes);
+            session.packSize = packSize;
+            return first(session, nowMillis);
         }
-        session.routes = List.copyOf(routes);
-        session.packSize = packSize;
-        return next(player, session, nowMillis, "offer");
+        return update(session, routes, packSize, nowMillis, true);
+    }
+
+    /**
+     * The routes to this player's pack changed. Updates the list the next fallback is chosen from,
+     * without pushing anything to a client that has the pack or is fetching it. A session that is
+     * waiting for a route ({@link Phase#AWAITING_ALTERNATE}, or {@link Phase#GAVE_UP} with sends left)
+     * gets a {@link Pending} send on a route it has not tried. Starts no session: a player without one is
+     * the caller's to {@link #offer}.
+     */
+    public synchronized Decision refresh(UUID player, String sha1, long packSize, List<Route> routes,
+                                         long nowMillis) {
+        Session session = live(player, sha1);
+        if (session == null || routes == null) return new NoAction();
+        return update(session, routes, packSize, nowMillis, false);
     }
 
     /** Feeds a client status report. Names are those of Bukkit's resource pack status enum. */
-    public synchronized Decision status(UUID player, String playerName, String status, long nowMillis) {
-        Session session = sessions.get(player);
-        if (session == null || session.current == null) return new NoAction();
+    public synchronized Decision status(UUID player, String playerName, String status, String sha1,
+                                        List<Route> routes, long nowMillis) {
+        Session session = live(player, sha1);
+        if (session == null || session.current == null || status == null) return new NoAction();
+        if (routes != null) session.routes = List.copyOf(routes);
+        Phase phase = session.phase;
         switch (status) {
             case "ACCEPTED" -> {
+                if (phase != Phase.OFFERED) return new NoAction();
                 enter(session, Phase.ACCEPTED, nowMillis);
                 return new NoAction();
             }
             case "DOWNLOADED" -> {
+                if (!in(phase, Phase.OFFERED, Phase.ACCEPTED, Phase.PENDING_SEND, Phase.AWAITING_ALTERNATE,
+                        Phase.GAVE_UP)) return new NoAction();
                 enter(session, Phase.DOWNLOADED, nowMillis);
                 return new NoAction();
             }
             case "SUCCESSFULLY_LOADED" -> {
+                if (!in(phase, Phase.OFFERED, Phase.ACCEPTED, Phase.DOWNLOADED, Phase.PENDING_SEND,
+                        Phase.AWAITING_ALTERNATE, Phase.GAVE_UP)) return new NoAction();
                 enter(session, Phase.LOADED, nowMillis);
                 counter(session.current).loaded++;
                 return new NoAction();
             }
             case "DECLINED" -> {
+                if (phase != Phase.OFFERED) return new NoAction();
                 enter(session, Phase.DECLINED, nowMillis);
                 declined.put(player, session.sha1);
                 counter(session.current).declined++;
                 return new Stop("declined", false);
             }
             case "FAILED_RELOAD" -> {
-                enter(session, Phase.FAILED, nowMillis);
-                session.reloadFailed = true;
+                if (!in(phase, Phase.OFFERED, Phase.ACCEPTED, Phase.DOWNLOADED, Phase.PENDING_SEND,
+                        Phase.AWAITING_ALTERNATE, Phase.GAVE_UP)) return new NoAction();
+                enter(session, Phase.RELOAD_FAILED, nowMillis);
                 counter(session.current).failed++;
                 remember(playerName + ": resource reload failed after download via " + session.current.label());
                 return new Stop("the client downloaded the pack but failed to load it;"
                         + " its latest.log has the reload error", true);
             }
             case "FAILED_DOWNLOAD", "INVALID_URL" -> {
+                if (!in(phase, Phase.OFFERED, Phase.ACCEPTED)) return new NoAction();
                 counter(session.current).failed++;
                 remember(playerName + ": " + status + " via " + session.current.label());
-                return routeFailed(player, session, nowMillis, status);
+                return routeFailed(session, nowMillis, status);
             }
             case "DISCARDED" -> {
                 // Another pack push replaced ours; the route is not at fault.
+                if (!in(phase, Phase.OFFERED, Phase.ACCEPTED, Phase.DOWNLOADED)) return new NoAction();
                 if (session.sameRouteRetries >= MAX_SAME_ROUTE_RETRIES || session.sends >= MAX_SENDS) {
-                    enter(session, Phase.FAILED, nowMillis);
+                    enter(session, Phase.GAVE_UP, nowMillis);
                     return new Stop("the client keeps discarding the pack", true);
                 }
                 session.sameRouteRetries++;
-                return send(session, session.current, nowMillis, "DISCARDED");
+                return pending(session, session.current, true, "DISCARDED", nowMillis);
             }
             default -> {
                 return new NoAction();
@@ -207,9 +256,9 @@ public final class ClientDeliveries {
      * @param progressing whether a self-served download by this player moved bytes recently
      * @param aborted     whether this player's latest self-served download ended incomplete
      */
-    public synchronized Decision tick(UUID player, String playerName, long nowMillis,
-                                      boolean progressing, boolean aborted) {
-        Session session = sessions.get(player);
+    public synchronized Decision tick(UUID player, String playerName, String sha1, List<Route> routes,
+                                      long nowMillis, boolean progressing, boolean aborted) {
+        Session session = live(player, sha1);
         if (session == null || session.current == null || session.phase != Phase.ACCEPTED) return new NoAction();
         long waited = nowMillis - session.phaseSinceMillis;
         boolean stalled;
@@ -220,20 +269,72 @@ public final class ClientDeliveries {
             stalled = waited > stallLimit(session);
         }
         if (!stalled) return new NoAction();
+        if (routes != null) session.routes = List.copyOf(routes);
         counter(session.current).stalled++;
         remember(playerName + ": download stalled via " + session.current.label());
         if (session.stalledOnce) {
-            enter(session, Phase.FAILED, nowMillis);
+            enter(session, Phase.GAVE_UP, nowMillis);
             return new Stop("the download stalled twice", true);
         }
         session.stalledOnce = true;
-        return routeFailed(player, session, nowMillis, "STALLED");
+        return routeFailed(session, nowMillis, "STALLED");
     }
 
-    /** Gives up on a player whose routes are exhausted. */
-    public synchronized void abandon(UUID player, long nowMillis) {
-        Session session = sessions.get(player);
-        if (session != null) enter(session, Phase.FAILED, nowMillis);
+    /**
+     * Carries out a {@link Pending} send. Does nothing unless that decision is still the session's
+     * current one. The route is chosen again from {@code routes}: one that failed or disappeared
+     * meanwhile is not used, and a route that turned up beats a plain retry.
+     */
+    public synchronized Decision dispatch(UUID player, long attempt, String sha1, List<Route> routes,
+                                          long nowMillis) {
+        Session session = live(player, sha1);
+        if (session == null || session.attempt != attempt || session.phase != Phase.PENDING_SEND) {
+            return new NoAction();
+        }
+        if (routes != null) session.routes = List.copyOf(routes);
+        String reason = session.pendingReason;
+        if (session.sends >= MAX_SENDS) {
+            enter(session, Phase.GAVE_UP, nowMillis);
+            return new Stop("delivery failed " + session.sends + " times", true);
+        }
+        Route planned = session.pendingRoute;
+        Route usable = firstUsable(session);
+        if (session.pendingRetry) {
+            if (usable != null && !usable.id().equals(planned.id())) {
+                session.sameRouteRetries = 0;
+                return send(session, usable, nowMillis, reason);
+            }
+            if (listed(session, planned)) return send(session, planned, nowMillis, reason);
+        } else {
+            if (listed(session, planned) && !failed(session, planned)) return send(session, planned, nowMillis, reason);
+            if (usable != null) return send(session, usable, nowMillis, reason);
+        }
+        // What was decided is no longer possible: decide again, now.
+        Choice choice = choose(session, reason);
+        return switch (choice.kind()) {
+            case ROUTE -> {
+                session.sameRouteRetries = choice.retry() ? session.sameRouteRetries + 1 : 0;
+                yield send(session, choice.route(), nowMillis, reason);
+            }
+            case EXHAUST -> exhaust(session, reason, nowMillis);
+            case STOP -> giveUp(session, choice.stopReason(), nowMillis);
+        };
+    }
+
+    /**
+     * The caller is back from an {@link Exhausted}, with or without a new route. Does nothing unless the
+     * session is still waiting on that attempt. Otherwise the fallback is chosen from {@code routes}: a
+     * route not yet tried, else a bounded retry of the last one; it is {@link Pending} like any send
+     * after a failure.
+     */
+    public synchronized Decision resume(UUID player, long attempt, String sha1, List<Route> routes,
+                                        long nowMillis) {
+        Session session = live(player, sha1);
+        if (session == null || session.attempt != attempt || session.phase != Phase.AWAITING_ALTERNATE) {
+            return new NoAction();
+        }
+        if (routes != null) session.routes = List.copyOf(routes);
+        return decide(session, "no other route", nowMillis);
     }
 
     /** Players whose download is in progress, for the stall check. */
@@ -245,10 +346,22 @@ public final class ClientDeliveries {
         return result;
     }
 
-    /** The route a player's pack is currently offered on, or null. */
+    /** The route a player's pack was last sent on, or null. */
     public synchronized Route currentRoute(UUID player) {
         Session session = sessions.get(player);
         return session == null ? null : session.current;
+    }
+
+    /** Where a player's delivery stands, or null without one. */
+    public synchronized Phase phase(UUID player) {
+        Session session = sessions.get(player);
+        return session == null ? null : session.phase;
+    }
+
+    /** The attempt a {@link Pending} or {@link Exhausted} for this player would carry now, or -1. */
+    public synchronized long attempt(UUID player) {
+        Session session = sessions.get(player);
+        return session == null ? -1 : session.attempt;
     }
 
     /** Forgets a player's delivery state and any decline; call when they leave. */
@@ -279,65 +392,146 @@ public final class ClientDeliveries {
         return new ArrayList<>(recentEvents);
     }
 
-    private Decision routeFailed(UUID player, Session session, long nowMillis, String failure) {
-        session.failedRoutes.add(session.current.id());
-        if (session.current.url() != null) session.failedUrls.add(session.current.url());
-        return next(player, session, nowMillis, failure);
+    /**
+     * This player's session for the pack {@code sha1}. A session for another pack belongs to a pack that
+     * was replaced: it is dropped, and whatever was pending for it with it.
+     */
+    private Session live(UUID player, String sha1) {
+        Session session = sessions.get(player);
+        if (session == null || sha1 == null) return null;
+        if (!sha1.equals(session.sha1)) {
+            sessions.remove(player);
+            return null;
+        }
+        return session;
     }
 
-    private Decision next(UUID player, Session session, long nowMillis, String reason) {
-        if (session.sends >= MAX_SENDS) {
-            enter(session, Phase.FAILED, nowMillis);
-            return new Stop("delivery failed " + session.sends + " times", true);
-        }
-        for (Route route : session.routes) {
-            if (!failed(session, route)) {
+    /** A new route list for a session of the same pack: see {@link #offer} and {@link #refresh}. */
+    private Decision update(Session session, List<Route> routes, long packSize, long nowMillis, boolean offer) {
+        session.routes = List.copyOf(routes);
+        if (packSize > 0) session.packSize = packSize;
+        switch (session.phase) {
+            case OFFERED, ACCEPTED, DOWNLOADED -> {
+                // The pack is on its way. Whatever it went out on stays in use; a route that appeared since is
+                // what the client falls back on if this download fails.
+                if (listed(session, session.current)) return new NoAction();
+                // A route can come back under another id for the same URL: a player's own address is confirmed
+                // first, then the server's address turns out to be that very endpoint. The client is fetching the
+                // same bytes from the same place, so the download carries on under the route's new id.
+                Route renamed = sameUrl(session.routes, session.current, session);
+                if (renamed != null) {
+                    session.current = renamed;
+                    return new NoAction();
+                }
+                if (!offer) return new NoAction();
+                Route usable = firstUsable(session);
+                if (usable == null || session.sends >= MAX_SENDS) return new NoAction();
                 session.sameRouteRetries = 0;
-                return send(session, route, nowMillis, reason);
+                return send(session, usable, nowMillis, "route withdrawn");
+            }
+            case RELOAD_FAILED -> {
+                return offer ? new Stop("this client already failed to load this pack", false) : new NoAction();
+            }
+            case AWAITING_ALTERNATE, GAVE_UP -> {
+                Route usable = firstUsable(session);
+                if (usable == null || session.sends >= MAX_SENDS) return new NoAction();
+                session.sameRouteRetries = 0;
+                return pending(session, usable, false, "new route", nowMillis);
+            }
+            default -> {
+                // PENDING_SEND chooses from the new list when it is dispatched; LOADED and DECLINED are done.
+                return new NoAction();
             }
         }
-        // Every route failed. Ask the owner once for another route; after that, retry the last
-        // one a bounded number of times, which recovers transient failures such as a dropped
-        // connection or a client still settling after join.
-        if (!session.askedForAlternate) {
-            session.askedForAlternate = true;
-            session.exhaustedAtSends = session.sends;
-            return new Exhausted(reason);
-        }
-        return retry(session, nowMillis, reason);
     }
 
-    private Decision retry(Session session, long nowMillis, String reason) {
-        if (session.current == null || session.sameRouteRetries >= MAX_SAME_ROUTE_RETRIES
-                || session.sends >= MAX_SENDS) {
-            enter(session, Phase.FAILED, nowMillis);
-            return new Stop("every route failed for this client (last: " + reason + ")", true);
-        }
-        session.sameRouteRetries++;
-        return send(session, session.current, nowMillis, reason);
+    /** The first send of a session. */
+    private Decision first(Session session, long nowMillis) {
+        Choice choice = choose(session, "offer");
+        return switch (choice.kind()) {
+            case ROUTE -> send(session, choice.route(), nowMillis, "offer");
+            case EXHAUST -> exhaust(session, "offer", nowMillis);
+            case STOP -> giveUp(session, choice.stopReason(), nowMillis);
+        };
     }
 
-    /** Called by the owner after {@link Exhausted} when no further route could be prepared. */
-    public synchronized Decision retryLast(UUID player, long nowMillis) {
-        Session session = sessions.get(player);
-        if (session == null || session.current == null) return new NoAction();
-        // The owner comes back some time after it was asked. If the pack went out again in between, on a route
-        // that turned up meanwhile, that is the delivery now, and this retry would be one send too many.
-        if (session.sends != session.exhaustedAtSends) return new NoAction();
-        return retry(session, nowMillis, "no other route");
+    private Decision routeFailed(Session session, long nowMillis, String failure) {
+        session.failedRoutes.add(session.current.id());
+        if (session.current.url() != null) session.failedUrls.add(session.current.url());
+        return decide(session, failure, nowMillis);
+    }
+
+    /** What follows a failure: a pending send, a request for another route, or giving up. */
+    private Decision decide(Session session, String reason, long nowMillis) {
+        Choice choice = choose(session, reason);
+        return switch (choice.kind()) {
+            case ROUTE -> {
+                session.sameRouteRetries = choice.retry() ? session.sameRouteRetries + 1 : 0;
+                yield pending(session, choice.route(), choice.retry(), reason, nowMillis);
+            }
+            case EXHAUST -> exhaust(session, reason, nowMillis);
+            case STOP -> giveUp(session, choice.stopReason(), nowMillis);
+        };
+    }
+
+    /**
+     * The next route for this session. Every route failed: ask the owner once for another route; after
+     * that, retry the last one a bounded number of times, which recovers transient failures such as a
+     * dropped connection or a client still settling after join.
+     */
+    private Choice choose(Session session, String reason) {
+        if (session.sends >= MAX_SENDS) {
+            return new Choice(ChoiceKind.STOP, null, false, "delivery failed " + session.sends + " times");
+        }
+        Route usable = firstUsable(session);
+        if (usable != null) return new Choice(ChoiceKind.ROUTE, usable, false, null);
+        if (!session.askedForAlternate) return new Choice(ChoiceKind.EXHAUST, null, false, null);
+        if (session.current != null && listed(session, session.current)
+                && session.sameRouteRetries < MAX_SAME_ROUTE_RETRIES) {
+            return new Choice(ChoiceKind.ROUTE, session.current, true, null);
+        }
+        return new Choice(ChoiceKind.STOP, null, false,
+                "every route failed for this client (last: " + reason + ")");
+    }
+
+    private Decision pending(Session session, Route route, boolean retry, String reason, long nowMillis) {
+        session.pendingRoute = route;
+        session.pendingRetry = retry;
+        session.pendingReason = reason;
+        enter(session, Phase.PENDING_SEND, nowMillis);
+        return new Pending(session.attempt, reason);
+    }
+
+    private Decision exhaust(Session session, String reason, long nowMillis) {
+        session.askedForAlternate = true;
+        enter(session, Phase.AWAITING_ALTERNATE, nowMillis);
+        return new Exhausted(session.attempt, reason);
+    }
+
+    private Decision giveUp(Session session, String reason, long nowMillis) {
+        enter(session, Phase.GAVE_UP, nowMillis);
+        return new Stop(reason, true);
     }
 
     private Decision send(Session session, Route route, long nowMillis, String reason) {
         session.current = route;
         session.sends++;
+        session.pendingRoute = null;
         enter(session, Phase.OFFERED, nowMillis);
         counter(route).offered++;
         return new Send(route, session.sends, reason);
     }
 
-    private static void enter(Session session, Phase phase, long nowMillis) {
+    /** Every phase change is a new attempt: work scheduled for the old one no longer applies. */
+    private void enter(Session session, Phase phase, long nowMillis) {
         session.phase = phase;
         session.phaseSinceMillis = nowMillis;
+        session.attempt = ++attemptSequence;
+    }
+
+    private static boolean in(Phase phase, Phase... phases) {
+        for (Phase candidate : phases) if (candidate == phase) return true;
+        return false;
     }
 
     private static long stallLimit(Session session) {
@@ -345,14 +539,20 @@ public final class ClientDeliveries {
         return Math.min(STALL_MAX_MILLIS, STALL_BASE_MILLIS + bySize);
     }
 
-    private static boolean contains(List<Route> routes, String id) {
-        for (Route route : routes) if (route.id().equals(id)) return true;
+    private static boolean listed(Session session, Route route) {
+        if (route == null) return false;
+        for (Route candidate : session.routes) if (candidate.id().equals(route.id())) return true;
         return false;
+    }
+
+    private static Route firstUsable(Session session) {
+        for (Route route : session.routes) if (!failed(session, route)) return route;
+        return null;
     }
 
     /** The first route with the URL of {@code current} that has not failed for this client, or null. */
     private static Route sameUrl(List<Route> routes, Route current, Session session) {
-        if (current.url() == null) return null;
+        if (current == null || current.url() == null) return null;
         for (Route route : routes) {
             if (current.url().equals(route.url()) && !failed(session, route)) return route;
         }

@@ -59,4 +59,13 @@ class AutoHostRoutingTest {
         assertFalse(AutoHost.shouldCloseServerOnTeardown(true),
                 "The proxy-facing bedrock.zip and mappings.json endpoints must survive a failed Java probe");
     }
+
+    @Test
+    void theMinecraftPortRouteFollowsTheCurrentPacksPath() {
+        assertEquals("http://203.0.113.5:25565/rspm-pack/new.zip",
+                AutoHost.samePortUrl("http://203.0.113.5:25565/rspm-pack/old.zip", "/rspm-pack/new.zip"));
+        assertEquals("http://[2001:db8::1]:25565/rspm-pack/new.zip",
+                AutoHost.samePortUrl("http://[2001:db8::1]:25565/rspm-pack/old.zip", "/rspm-pack/new.zip"));
+        assertEquals(null, AutoHost.samePortUrl("not a url", "/rspm-pack/new.zip"));
+    }
 }

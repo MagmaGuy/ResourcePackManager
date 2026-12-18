@@ -11,32 +11,31 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-/** Which waiting standalone players a finished address check sends the pack to. */
+/** Which standalone players a finished address check is a route for. */
 class AddressCheckWakeTest {
 
     private static final HostPort LAN = HostPort.parse("192.168.1.20", 25565);
     private static final HostPort OTHER = HostPort.parse("192.168.1.30", 25565);
 
     @Test
-    void aTrustedAddressWakesTheWaitingPlayersWhoConnectedThroughIt() {
+    void aTrustedAddressReachesEveryPlayerWhoConnectedThroughIt() {
         UUID waitingHere = UUID.randomUUID();
         UUID waitingElsewhere = UUID.randomUUID();
         UUID servedHere = UUID.randomUUID();
         Map<UUID, HostPort> hosts = Map.of(waitingHere, LAN, waitingElsewhere, OTHER, servedHere, LAN);
 
-        List<UUID> woken = AutoHost.playersToWake(
-                new PlayerHostRoutes.Entry(LAN, PlayerHostRoutes.Trust.TRUSTED, "", 0L),
-                Set.of(waitingHere, waitingElsewhere), hosts);
+        List<UUID> woken = PlayerAddressWaits.playersAt(
+                new PlayerHostRoutes.Entry(LAN, PlayerHostRoutes.Trust.TRUSTED, "", 0L), hosts);
 
-        assertEquals(List.of(waitingHere), woken);
+        // A player already receiving the pack on another route gets this one to fall back on.
+        assertEquals(Set.of(waitingHere, servedHere), Set.copyOf(woken));
     }
 
     @Test
     void anUntrustedAddressWakesNobody() {
         UUID waiting = UUID.randomUUID();
 
-        assertEquals(List.of(), AutoHost.playersToWake(
-                new PlayerHostRoutes.Entry(LAN, PlayerHostRoutes.Trust.UNTRUSTED, "", 0L),
-                Set.of(waiting), Map.of(waiting, LAN)));
+        assertEquals(List.of(), PlayerAddressWaits.playersAt(
+                new PlayerHostRoutes.Entry(LAN, PlayerHostRoutes.Trust.UNTRUSTED, "", 0L), Map.of(waiting, LAN)));
     }
 }

@@ -3,6 +3,8 @@ package com.magmaguy.resourcepackmanager.autohost;
 import com.magmaguy.resourcepackmanager.http.delivery.HostPort;
 import com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -22,7 +24,7 @@ final class PlayerAddressWaits {
 
     /**
      * @param mainThread runs a task on the server thread
-     * @param revisit    on the server thread: offers a waiting player the pack if a route now exists
+     * @param revisit    on the server thread: the routes to this player's pack may have changed
      */
     PlayerAddressWaits(Executor mainThread, Consumer<UUID> revisit) {
         this.mainThread = mainThread;
@@ -76,16 +78,28 @@ final class PlayerAddressWaits {
     }
 
     /**
-     * A finished address check, on the I/O thread. Who waits is read on the server thread: an
-     * offer there may have found no route just before this check finished and not be waiting yet.
-     * The server thread runs that offer to its end before this task, so the player is either
-     * offered the confirmed address by it or found waiting here.
+     * A finished address check, on the I/O thread. Every player who connected through that address is looked
+     * at again on the server thread: one still waiting for a first route is offered the pack, and one already
+     * receiving it on another route gets this one to fall back on. Who that is is read on the server thread:
+     * an offer there may have found no route just before this check finished and not be waiting yet. The
+     * server thread runs that offer to its end before this task, so the player is either offered the
+     * confirmed address by it or found here.
      */
     void checked(PlayerHostRoutes.Entry checked) {
         if (checked == null || checked.trust() != PlayerHostRoutes.Trust.TRUSTED) return;
         mainThread.execute(() -> {
-            for (UUID id : AutoHost.playersToWake(checked, Set.copyOf(waiting), hosts)) revisit.accept(id);
+            for (UUID id : playersAt(checked, hosts)) revisit.accept(id);
         });
+    }
+
+    /** The players a finished address check gives a route to: everyone who connected through it. */
+    static List<UUID> playersAt(PlayerHostRoutes.Entry checked, Map<UUID, HostPort> hosts) {
+        if (checked == null || checked.trust() != PlayerHostRoutes.Trust.TRUSTED) return List.of();
+        List<UUID> found = new ArrayList<>();
+        for (Map.Entry<UUID, HostPort> host : hosts.entrySet()) {
+            if (checked.address().equals(host.getValue())) found.add(host.getKey());
+        }
+        return found;
     }
 
     /**

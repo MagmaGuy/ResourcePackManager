@@ -80,21 +80,14 @@ public class AutoHost {
      * broadcast), which has always worked.
      */
     private static final long JOIN_SEND_DELAY_TICKS = 20L;
-    /** Delay between self-heal resends triggered by a failed status report. */
-    private static final long RESEND_DELAY_TICKS = 40L;
     private static final Map<UUID, BukkitTask> joinSendTasks = new ConcurrentHashMap<>();
-    private static final Map<UUID, BukkitTask> resendTasks = new ConcurrentHashMap<>();
     private static final Map<UUID, Long> playerSessionGenerations = new ConcurrentHashMap<>();
     private static final AtomicLong playerSessionSequence = new AtomicLong();
     /**
-     * Online players who were held back because no route to the pack existed yet, and the address
-     * each standalone player connected through. Only the first publication of a lifecycle
-     * broadcasts to everyone, so a re-registration later in the lifecycle, a confirmed player
-     * address or the Minecraft port starting to answer sends to these players instead of leaving
-     * them without a pack.
+     * Every Java player's delivery: the state machine that decides each send, and the scheduling, the
+     * players waiting for a first route and the address each standalone player connected through.
      */
-    private static final PlayerAddressWaits addressWaits =
-            new PlayerAddressWaits(AutoHost::runOnServerThread, AutoHost::revisitWaiting);
+    private static final PackDelivery DELIVERY = new PackDelivery(new BukkitDeliveryHost(), new ClientDeliveries());
 
     static final String SAME_PORT_LABEL = "same port";
     static final String REMOTE_LABEL = "magmaguy.com";
@@ -103,14 +96,9 @@ public class AutoHost {
     private static final long STALL_CHECK_PERIOD_TICKS = 100L;
     /** Sees the one-time values of reachability checks arrive on either HTTP server. */
     private static final RouteVerifier ROUTE_VERIFIER = new RouteVerifier();
-    /** Per-player delivery state: which route each client is on and what it reported. */
-    private static final ClientDeliveries DELIVERIES = new ClientDeliveries();
     /** The proxy's latest offer to serve each player's pack. */
     private static final Map<UUID, ProxyRouteMessage> proxyOffers = new ConcurrentHashMap<>();
-    /** Players whose routes all failed while another route is being prepared. */
-    private static final Set<UUID> waitingForAlternate = ConcurrentHashMap.newKeySet();
     private static final Set<UUID> joinSendDeferred = ConcurrentHashMap.newKeySet();
-    private static final AtomicBoolean remoteAlternateRunning = new AtomicBoolean();
     private static final Object REMOTE_LOCK = new Object();
     private static final AtomicLong selfPortCompleted = new AtomicLong();
     private static final AtomicLong selfPortAborted = new AtomicLong();
@@ -120,6 +108,8 @@ public class AutoHost {
     private static volatile String primarySelfLabel = "self-hosting";
     /** URL of the separate-port or admin-supplied route, whether or not it is the one in use. */
     private static volatile String selfPortUrl;
+    /** SHA-1 of the Java pack the last {@link #initialize} started delivering; a change reaches every player. */
+    private static volatile String lastJavaSha1;
     @Getter
     private static volatile List<SelfHostRouteReport> selfHostRouteReports = List.of();
     private static BukkitTask stallWatchTask;
@@ -222,7 +212,8 @@ public class AutoHost {
     private record LifecycleRun(long generation, BooleanSupplier cancellationRequested,
                                 RetryWindow hostingRetry, RetryWindow relayRetry,
                                 Map<String, RelayReceipt> relayReceipts,
-                                AtomicBoolean remoteUploadRejected) {
+                                AtomicBoolean remoteUploadRejected,
+                                RemoteAlternate remoteAlternate) {
         private boolean active() {
             return lifecycleRun == this
                     && generation == LIFECYCLE_GENERATION.get()
@@ -230,6 +221,32 @@ public class AutoHost {
                     && !com.magmaguy.magmacore.MagmaCore.isShutdownRequested(ResourcePackManager.plugin);
         }
     }
+    /**
+     * The registration with magmaguy.com started for clients that failed on every other route, and the
+     * clients waiting for it. One per lifecycle: a new lifecycle starts its own, so a client that fails then
+     * is never left waiting on a registration that will not serve it.
+     */
+    static final class RemoteAlternate {
+        private final List<Runnable> waiters = new ArrayList<>();
+        private boolean running;
+
+        /** Adds a waiter; true when the caller is to start the registration. */
+        synchronized boolean join(Runnable done) {
+            waiters.add(done);
+            if (running) return false;
+            running = true;
+            return true;
+        }
+
+        /** The registration ended: every waiter so far, each exactly once. */
+        synchronized List<Runnable> finish() {
+            running = false;
+            List<Runnable> done = List.copyOf(waiters);
+            waiters.clear();
+            return done;
+        }
+    }
+
     /** Stable per-backend ID. Persisted under plugins/ResourcePackManager/backend-id.txt. */
     private static volatile String backendId = null;
     /**
@@ -272,38 +289,12 @@ public class AutoHost {
     }
 
     public static void sendResourcePack(Player player) {
-        offerPack(player, true);
-    }
-
-    /**
-     * Offers the current pack to one player on the best route available to them.
-     *
-     * @param automatic false only when continuing a delivery that already failed on another route
-     */
-    private static void offerPack(Player player, boolean automatic) {
         if (BedrockChecker.isBedrock(player)) {
             RSPLogger.detail("Skipping Java resource pack send for Bedrock/Floodgate player " + player.getName()
                     + "; proxy Geyser handles Bedrock pack delivery.");
             return;
         }
-        UUID id = player.getUniqueId();
-        File pack = Mix.getFinalResourcePack();
-        String sha1 = Mix.getFinalSHA1();
-        List<ClientDeliveries.Route> routes = pack == null || sha1 == null ? List.of() : routesFor(id, sha1);
-
-        // Not-ready path: the pack is still being mixed, checked or uploaded. The player gets it
-        // automatically once a route exists (sendToOnlinePlayersIfFirstUpload), so they don't need
-        // to rejoin, but they need to KNOW that rather than see no prompt and assume the server is
-        // broken. If the backend's pack isn't built, neither Java nor Bedrock can work, so this is
-        // the root-cause signal admins should see first.
-        if (routes.isEmpty()) {
-            addressWaits.waiting(id);
-            if (!done) warnPackNotReady(player);
-            return;
-        }
-        addressWaits.served(id);
-        applyDecision(player, DELIVERIES.offer(id, sha1, pack.length(), routes, automatic,
-                System.currentTimeMillis()), sha1);
+        DELIVERY.offer(player.getUniqueId());
     }
 
     /**
@@ -323,6 +314,10 @@ public class AutoHost {
         }
         // An address the admin configured goes first; the automatic routes back it up.
         boolean adminUrl = selfUrl != null && "selfHostExternalUrl".equals(primarySelfLabel);
+        boolean samePort = selfUrl != null && SAME_PORT_LABEL.equals(primarySelfLabel);
+        // The Minecraft port serves each pack at a path of its own: after a new mix the address that passed the
+        // checks serves the new pack at the new path, and the old path is gone.
+        String currentSelfUrl = samePort ? samePortUrl(selfUrl, packPath) : selfUrl;
         if (adminUrl) routes.add(new ClientDeliveries.Route("self:" + selfUrl, primarySelfLabel, selfUrl, false));
         // The proxy's copy, when it is the pack this backend currently has.
         ProxyRouteMessage offer = proxyOffers.get(id);
@@ -333,19 +328,18 @@ public class AutoHost {
         }
         // The address the player themselves connected to, once shown to lead here.
         PlayerHostRoutes hostRoutes = playerHostRoutes;
-        HostPort claimed = addressWaits.host(id);
+        HostPort claimed = DELIVERY.waits().host(id);
         if (hostRoutes != null && claimed != null && GamePortHosting.active()) {
             hostRoutes.prepare(claimed); // no-op while the last check is recent
             String base = hostRoutes.trustedBase(claimed);
-            if (base != null && !(base + packPath).equals(selfUrl)) {
+            if (base != null && !(base + packPath).equals(currentSelfUrl)) {
                 routes.add(new ClientDeliveries.Route("address:" + base, PLAYER_ADDRESS_LABEL,
                         GamePortHosting.deliveryUrl(base + packPath, id), true));
             }
         }
-        if (selfUrl != null && !adminUrl) {
-            boolean samePort = SAME_PORT_LABEL.equals(primarySelfLabel);
-            routes.add(new ClientDeliveries.Route("self:" + selfUrl, primarySelfLabel,
-                    samePort ? GamePortHosting.deliveryUrl(selfUrl, id) : selfUrl, samePort));
+        if (currentSelfUrl != null && !adminUrl) {
+            routes.add(new ClientDeliveries.Route("self:" + currentSelfUrl, primarySelfLabel,
+                    samePort ? GamePortHosting.deliveryUrl(currentSelfUrl, id) : currentSelfUrl, samePort));
         }
         String remoteId = rspUUID;
         if (remoteId != null && sha1.equals(publishedSHA1)) {
@@ -354,53 +348,48 @@ public class AutoHost {
         return routes;
     }
 
-    /** Carries out a delivery decision for one player. Main thread only. */
-    private static void applyDecision(Player player, ClientDeliveries.Decision decision, String sha1) {
-        UUID id = player.getUniqueId();
-        if (decision instanceof ClientDeliveries.Send send) {
-            RSPLogger.detail("Sending resource pack to " + player.getName() + " via " + send.route().label()
-                    + (send.sendNumber() > 1 ? " (send " + send.sendNumber() + ", after " + send.reason() + ")" : ""));
-            // addResourcePack lets our pack coexist with other plugins' packs.
-            player.addResourcePack(RESOURCE_PACK_UUID, send.route().url(), Mix.getFinalSHA1Bytes(),
-                    DefaultConfig.getResourcePackPrompt(), DefaultConfig.isForceResourcePack());
-        } else if (decision instanceof ClientDeliveries.Stop stop) {
-            if (stop.warn()) {
-                Logger.warn("Resource pack delivery to " + player.getName() + " stopped: " + stop.reason()
-                        + ". /rspm status lists the routes and results; the player can retry with /rspm reload.");
-            }
-        } else if (decision instanceof ClientDeliveries.Exhausted exhausted) {
-            prepareAlternateFor(player, exhausted.lastFailure(), sha1);
+    /** {@code url} on the Minecraft port with the path of the current pack, or null if it is not such a URL. */
+    static String samePortUrl(String url, String packPath) {
+        try {
+            java.net.URI uri = java.net.URI.create(url);
+            if (uri.getScheme() == null || uri.getRawAuthority() == null) return null;
+            return uri.getScheme() + "://" + uri.getRawAuthority() + packPath;
+        } catch (RuntimeException unparsable) {
+            return null;
         }
     }
 
     /**
-     * A client failed on every route it was offered. If magmaguy.com hosting can still be added
-     * as a route, register the pack there and continue; otherwise retry the last route.
+     * Every route failed for a client. If magmaguy.com can still be added as a route for this pack, register
+     * it there, or join the registration already running in this lifecycle; {@code done} runs when it ends.
+     *
+     * @return false when there is nothing to prepare
      */
-    private static void prepareAlternateFor(Player player, String lastFailure, String sha1) {
-        UUID id = player.getUniqueId();
+    private static boolean prepareRemoteAlternate(String sha1, String lastFailure, Runnable done) {
         LifecycleRun run = lifecycleRun;
-        if (run != null && canPrepareRemoteAlternate(run, sha1)) {
-            waitingForAlternate.add(id);
-            if (!remoteAlternateRunning.compareAndSet(false, true)) return;
-            remoteAlternateNote = "registering with magmaguy.com after a client failed on self-hosting (" + lastFailure + ")";
+        if (run == null || !canPrepareRemoteAlternate(run, sha1)) return false;
+        if (!run.remoteAlternate().join(done)) return true;
+        remoteAlternateNote = "registering with magmaguy.com after a client failed on self-hosting (" + lastFailure + ")";
+        try {
             Bukkit.getScheduler().runTaskAsynchronously(ResourcePackManager.plugin, () -> {
                 boolean registered = false;
                 try {
                     registered = registerRemote(run);
                 } finally {
-                    remoteAlternateRunning.set(false);
-                    boolean ready = registered;
                     if (run.active()) {
-                        remoteAlternateNote = ready ? "registered with magmaguy.com as a second route"
+                        remoteAlternateNote = registered ? "registered with magmaguy.com as a second route"
                                 : "magmaguy.com could not take the pack as a second route";
-                        Bukkit.getScheduler().runTask(ResourcePackManager.plugin, () -> resumeWaiting(run, ready, sha1));
                     }
+                    // Every waiter is resumed, with or without the new route; the delivery decides whether
+                    // anything is still to be sent. Then everyone else hears of the new route.
+                    for (Runnable waiter : run.remoteAlternate().finish()) waiter.run();
+                    if (registered) runOnServerThread(DELIVERY::routesChangedForAll);
                 }
             });
-            return;
+        } catch (RuntimeException disabled) {
+            for (Runnable waiter : run.remoteAlternate().finish()) waiter.run();
         }
-        scheduleDecision(player, () -> DELIVERIES.retryLast(id, System.currentTimeMillis()), sha1);
+        return true;
     }
 
     private static boolean canPrepareRemoteAlternate(LifecycleRun run, String sha1) {
@@ -415,14 +404,100 @@ public class AutoHost {
                 && !(rspUUID != null && sha1.equals(publishedSHA1));
     }
 
-    private static void resumeWaiting(LifecycleRun run, boolean remoteReady, String sha1) {
-        if (!run.active()) return;
-        for (UUID id : Set.copyOf(waitingForAlternate)) {
-            waitingForAlternate.remove(id);
+    /** The server as {@link PackDelivery} sees it. */
+    private static final class BukkitDeliveryHost implements PackDelivery.Host {
+        @Override
+        public String sha1() {
+            return Mix.getFinalResourcePack() == null ? null : Mix.getFinalSHA1();
+        }
+
+        @Override
+        public long packSize() {
+            File pack = Mix.getFinalResourcePack();
+            return pack == null ? 0L : pack.length();
+        }
+
+        @Override
+        public List<ClientDeliveries.Route> routes(UUID player, String sha1) {
+            return Mix.getFinalResourcePack() == null || sha1 == null ? List.of() : routesFor(player, sha1);
+        }
+
+        @Override
+        public boolean javaOnline(UUID id) {
             Player player = Bukkit.getPlayer(id);
-            if (player == null || !player.isOnline()) continue;
-            if (remoteReady && sha1.equals(Mix.getFinalSHA1())) offerPack(player, false);
-            else applyDecision(player, DELIVERIES.retryLast(id, System.currentTimeMillis()), sha1);
+            return player != null && player.isOnline() && !BedrockChecker.isBedrock(player);
+        }
+
+        @Override
+        public java.util.Collection<UUID> javaPlayersOnline() {
+            List<UUID> online = new ArrayList<>();
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                if (!BedrockChecker.isBedrock(player)) online.add(player.getUniqueId());
+            }
+            return online;
+        }
+
+        @Override
+        public String name(UUID id) {
+            Player player = Bukkit.getPlayer(id);
+            return player == null ? id.toString() : player.getName();
+        }
+
+        @Override
+        public void send(UUID id, ClientDeliveries.Route route, String sha1) {
+            Player player = Bukkit.getPlayer(id);
+            if (player == null || sha1 == null) return;
+            // addResourcePack lets our pack coexist with other plugins' packs. The hash is the one the route was
+            // chosen for, not whatever a mix running on another thread has just written.
+            player.addResourcePack(RESOURCE_PACK_UUID, route.url(), java.util.HexFormat.of().parseHex(sha1),
+                    DefaultConfig.getResourcePackPrompt(), DefaultConfig.isForceResourcePack());
+        }
+
+        @Override
+        public void notReady(UUID id) {
+            Player player = Bukkit.getPlayer(id);
+            if (player != null && !done) warnPackNotReady(player);
+        }
+
+        @Override
+        public void warn(String message) {
+            Logger.warn(message);
+        }
+
+        @Override
+        public void detail(String message) {
+            RSPLogger.detail(message);
+        }
+
+        @Override
+        public long nowMillis() {
+            return System.currentTimeMillis();
+        }
+
+        @Override
+        public PackDelivery.Cancellable later(long ticks, Runnable task) {
+            BukkitTask scheduled = Bukkit.getScheduler().runTaskLater(ResourcePackManager.plugin, task, ticks);
+            return scheduled::cancel;
+        }
+
+        @Override
+        public void onServerThread(Runnable task) {
+            runOnServerThread(task);
+        }
+
+        @Override
+        public boolean prepareAlternate(String sha1, String lastFailure, Runnable done) {
+            return prepareRemoteAlternate(sha1, lastFailure, done);
+        }
+
+        @Override
+        public boolean progressing(UUID player) {
+            return GamePortHosting.progressing(player);
+        }
+
+        @Override
+        public boolean aborted(UUID player) {
+            return GamePortHosting.lastTransferAborted(player);
         }
     }
 
@@ -435,8 +510,8 @@ public class AutoHost {
      */
     public static void scheduleJoinSend(Player player) {
         UUID id = player.getUniqueId();
-        cancelPlayerTasks(id);
-        DELIVERIES.forget(id); // fresh session
+        cancelJoinTask(id);
+        DELIVERY.newSession(id);
         joinSendDeferred.remove(id);
         rememberPlayerAddress(player);
         long session = playerSessionSequence.incrementAndGet();
@@ -484,23 +559,8 @@ public class AutoHost {
         HostPort claimed = address == null ? loginHosts.remove(player.getUniqueId())
                 : HostPort.parse(address.getHostString(), address.getPort());
         PlayerHostRoutes hostRoutes = playerHostRoutes;
-        addressWaits.remember(player.getUniqueId(), claimed,
+        DELIVERY.waits().remember(player.getUniqueId(), claimed,
                 hostRoutes != null && GamePortHosting.active() ? hostRoutes : null);
-    }
-
-    /**
-     * Looks at a waiting player again, on the server thread: offers them the pack if a route now
-     * exists. Finding the routes starts the check of their address, whose result comes back here.
-     * No route yet leaves them waiting without repeating the not-ready warning.
-     */
-    private static void revisitWaiting(UUID id) {
-        if (!addressWaits.isWaiting(id)) return;
-        Player player = Bukkit.getPlayer(id);
-        if (player == null || !player.isOnline()) return;
-        File pack = Mix.getFinalResourcePack();
-        String sha1 = Mix.getFinalSHA1();
-        if (pack == null || sha1 == null || routesFor(id, sha1).isEmpty()) return;
-        offerPack(player, true);
     }
 
     /** Runs a task on the server thread, or drops it once the plugin is disabled. */
@@ -515,18 +575,7 @@ public class AutoHost {
 
     /** The Minecraft port answers with the current pack: waiting players' addresses can be checked. */
     private static void gamePortListening() {
-        if (GamePortHosting.active() && !NetworkMode.isActive()) addressWaits.hostingStarted();
-    }
-
-    /** Waiting players a finished address check gives a route to. */
-    static List<UUID> playersToWake(PlayerHostRoutes.Entry checked, java.util.Collection<UUID> waiting,
-                                    Map<UUID, HostPort> hosts) {
-        if (checked == null || checked.trust() != PlayerHostRoutes.Trust.TRUSTED) return List.of();
-        List<UUID> woken = new ArrayList<>();
-        for (UUID id : waiting) {
-            if (checked.address().equals(hosts.get(id))) woken.add(id);
-        }
-        return woken;
+        if (GamePortHosting.active() && !NetworkMode.isActive()) DELIVERY.waits().hostingStarted();
     }
 
     /**
@@ -597,7 +646,9 @@ public class AutoHost {
                 + " address(es)" + (offer.pending() ? ", with a check still running" : "") + ".");
         proxyJavaDeliverySeen = true;
         proxyOffers.put(id, offer);
-        if (addressWaits.isWaiting(id) && player.isOnline()) sendResourcePack(player);
+        // A player still waiting for a first route is offered the pack; one who has it on its way, or is
+        // waiting for another route after a failure, gets this route as well.
+        if (player.isOnline()) DELIVERY.routesChanged(id);
     }
 
     /**
@@ -627,23 +678,19 @@ public class AutoHost {
 
     /** Drop a player's delivery bookkeeping when they leave. */
     public static void forgetPlayer(UUID playerId) {
-        addressWaits.forget(playerId);
         playerSessionGenerations.remove(playerId);
-        cancelPlayerTasks(playerId);
-        DELIVERIES.forget(playerId);
+        cancelJoinTask(playerId);
+        DELIVERY.forget(playerId);
         loginHosts.remove(playerId);
         proxyOffers.remove(playerId);
         heldOffers.remove(playerId);
-        waitingForAlternate.remove(playerId);
         joinSendDeferred.remove(playerId);
         GamePortHosting.forget(playerId);
     }
 
-    private static void cancelPlayerTasks(UUID playerId) {
+    private static void cancelJoinTask(UUID playerId) {
         BukkitTask joinTask = joinSendTasks.remove(playerId);
         if (joinTask != null) joinTask.cancel();
-        BukkitTask retryTask = resendTasks.remove(playerId);
-        if (retryTask != null) retryTask.cancel();
     }
 
     /**
@@ -661,76 +708,16 @@ public class AutoHost {
         Player player = event.getPlayer();
         UUID id = player.getUniqueId();
         if (BedrockChecker.isBedrock(player)) {
-            cancelPlayerTasks(id);
-            DELIVERIES.forget(id);
+            cancelJoinTask(id);
+            DELIVERY.newSession(id);
             return;
         }
 
         // Ignore reports for other plugins' packs (we tag ours with RESOURCE_PACK_UUID).
         UUID packId = event.getID();
         if (packId != null && !packId.equals(RESOURCE_PACK_UUID)) return;
-
-        String status = event.getStatus().name();
-        String sha1 = Mix.getFinalSHA1();
-        ClientDeliveries.Decision decision = DELIVERIES.status(id, player.getName(), status,
-                System.currentTimeMillis());
-        if (decision instanceof ClientDeliveries.Send || decision instanceof ClientDeliveries.Exhausted) {
-            RSPLogger.detail("Resource pack " + status + " for " + player.getName() + "; switching route or retrying.");
-            scheduleDecision(player, () -> decision, sha1);
-        } else {
-            if (decision instanceof ClientDeliveries.Stop) cancelPlayerTasks(id);
-            if ("SUCCESSFULLY_LOADED".equals(status)) {
-                ClientDeliveries.Route route = DELIVERIES.currentRoute(id);
-                RSPLogger.detail("Resource pack loaded by " + player.getName()
-                        + (route == null ? "" : " via " + route.label()) + ".");
-            }
-            applyDecision(player, decision, sha1);
-        }
+        DELIVERY.status(id, event.getStatus().name());
     }
-
-    /**
-     * Carries out a resend decision a moment later, as the resend after a failed status always
-     * was: a client that just reported a failure is not ready for the next push on the same tick.
-     * If the pack changed in the meantime the player is simply offered the new one.
-     */
-    private static void scheduleDecision(Player player, java.util.function.Supplier<ClientDeliveries.Decision> decision,
-                                         String sha1) {
-        UUID id = player.getUniqueId();
-        long session = playerSessionGenerations.computeIfAbsent(
-                id, ignored -> playerSessionSequence.incrementAndGet());
-        AtomicReference<BukkitTask> ownTask = new AtomicReference<>();
-        BukkitTask task = Bukkit.getScheduler().runTaskLater(ResourcePackManager.plugin, () -> {
-            try {
-                if (!player.isOnline() || playerSessionGenerations.getOrDefault(id, -1L) != session) return;
-                if (sha1 == null || !sha1.equals(Mix.getFinalSHA1())) {
-                    offerPack(player, true);
-                    return;
-                }
-                applyDecision(player, decision.get(), sha1);
-            } finally {
-                resendTasks.remove(id, ownTask.get());
-            }
-        }, RESEND_DELAY_TICKS);
-        ownTask.set(task);
-        BukkitTask previous = resendTasks.put(id, task);
-        if (previous != null && previous != task) previous.cancel();
-    }
-
-    /** Looks for downloads that stopped moving and moves those clients to another route. */
-    private static void checkStalledDownloads() {
-        long now = System.currentTimeMillis();
-        String sha1 = Mix.getFinalSHA1();
-        for (UUID id : DELIVERIES.downloading()) {
-            Player player = Bukkit.getPlayer(id);
-            if (player == null || !player.isOnline()) continue;
-            ClientDeliveries.Decision decision = DELIVERIES.tick(id, player.getName(), now,
-                    GamePortHosting.progressing(id), GamePortHosting.lastTransferAborted(id));
-            if (decision instanceof ClientDeliveries.NoAction) continue;
-            RSPLogger.detail("Resource pack download stalled for " + player.getName() + ".");
-            applyDecision(player, decision, sha1);
-        }
-    }
-
 
     /**
      * SHA-1 of the pack this JVM last successfully published, used to recognise a reload that
@@ -759,6 +746,12 @@ public class AutoHost {
             GamePortHosting.publish(Mix.getFinalSHA1(), currentPack);
             // Players who joined while there was nothing to serve, the first mix for one.
             gamePortListening();
+            // A new pack reaches every player online, including those whose only route is their own: the first
+            // publication of the lifecycle below reaches everyone only through a route that serves everyone.
+            String sha1 = currentPack == null ? null : Mix.getFinalSHA1();
+            String previous = lastJavaSha1;
+            if (sha1 != null) lastJavaSha1 = sha1;
+            if (previous != null && sha1 != null && !previous.equals(sha1)) runOnServerThread(DELIVERY::packChanged);
         }
 
         // A reload re-runs this path even when the pack did not change, and re-registering costs
@@ -784,7 +777,8 @@ public class AutoHost {
 
         long generation = LIFECYCLE_GENERATION.incrementAndGet();
         LifecycleRun run = new LifecycleRun(generation, cancellation,
-                new RetryWindow(), new RetryWindow(), new ConcurrentHashMap<>(), new AtomicBoolean());
+                new RetryWindow(), new RetryWindow(), new ConcurrentHashMap<>(), new AtomicBoolean(),
+                new RemoteAlternate());
         lifecycleRun = run;
         if (!run.active()) {
             LIFECYCLE_GENERATION.incrementAndGet();
@@ -1502,16 +1496,12 @@ public class AutoHost {
         BEDROCK_PUBLICATION_GENERATION.incrementAndGet();
         bedrockPublicationAuthorized = false;
         for (BukkitTask task : joinSendTasks.values()) task.cancel();
-        for (BukkitTask task : resendTasks.values()) task.cancel();
         joinSendTasks.clear();
-        resendTasks.clear();
         playerSessionGenerations.clear();
-        addressWaits.clearWaiting();
         // A reload disables and enables the plugin with the same players online. The pack is sent
         // again to everyone, as a reload always did, except to players who declined it; where
-        // each player connected stays known.
-        DELIVERIES.restart();
-        waitingForAlternate.clear();
+        // each player connected stays known. Every resend scheduled before is cancelled.
+        DELIVERY.restart();
         joinSendDeferred.clear();
         proxyJavaDeliverySeen = false;
         heldOffers.clear();
@@ -1889,19 +1879,13 @@ public class AutoHost {
         if (firstUpload) {
             broadcastResourcePackSync(run);
             firstUpload = false;
-        } else if (addressWaits.anyWaiting()) {
+        } else {
             // Hosting was re-registered later in this lifecycle (an expired session, for one).
-            // Everyone who already had the pack keeps it; only players held back meanwhile need it.
+            // Everyone who already had the pack keeps it: players held back meanwhile are offered it, and a
+            // delivery under way, or waiting for a route after a failure, gets the route.
             Bukkit.getScheduler().runTask(ResourcePackManager.plugin, () -> {
                 if (!run.active()) return;
-                for (UUID id : addressWaits.waitingNow()) {
-                    Player player = Bukkit.getPlayer(id);
-                    if (player == null || !player.isOnline()) {
-                        addressWaits.served(id);
-                        continue;
-                    }
-                    sendResourcePack(player);
-                }
+                DELIVERY.routesChangedForAll();
             });
         }
     }
@@ -2226,7 +2210,7 @@ public class AutoHost {
                         new com.magmaguy.resourcepackmanager.http.delivery.LocalListeners(
                                 GamePortHosting::boundAddresses),
                         AutoHost::confirmedRouteAuthorities);
-                playerHostRoutes.setOnChecked(addressWaits::checked);
+                playerHostRoutes.setOnChecked(DELIVERY.waits()::checked);
             }
         } else {
             GamePortHosting.stop();
@@ -2234,7 +2218,7 @@ public class AutoHost {
         }
         if (stallWatchTask == null) {
             stallWatchTask = Bukkit.getScheduler().runTaskTimer(ResourcePackManager.plugin,
-                    AutoHost::checkStalledDownloads, STALL_CHECK_PERIOD_TICKS, STALL_CHECK_PERIOD_TICKS);
+                    DELIVERY::checkStalls, STALL_CHECK_PERIOD_TICKS, STALL_CHECK_PERIOD_TICKS);
         }
     }
 
@@ -2268,11 +2252,11 @@ public class AutoHost {
     }
 
     public static List<ClientDeliveries.RouteStats> getClientRouteStats() {
-        return DELIVERIES.stats();
+        return DELIVERY.deliveries().stats();
     }
 
     public static List<String> getRecentClientFailures() {
-        return DELIVERIES.recentFailures();
+        return DELIVERY.deliveries().recentFailures();
     }
 
     public static GamePortPackService.Stats getSamePortStats() {
