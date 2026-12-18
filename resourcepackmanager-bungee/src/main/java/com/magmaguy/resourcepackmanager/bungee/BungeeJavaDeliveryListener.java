@@ -156,6 +156,9 @@ public final class BungeeJavaDeliveryListener implements Listener {
         } else if (failure != null || ++attachAttempts >= MAX_ATTACH_ATTEMPTS) {
             if (served == 0) {
                 delivery.listenerHooked(false, failure != null ? failure : "the proxy opened no listener to attach to");
+            } else if (failure != null) {
+                plugin.getLogger().warning("Java pack hosting serves " + served + " of the proxy's "
+                        + configuredListeners() + " listeners and stopped attaching to the others: " + failure + ".");
             }
             attachTask.cancel();
         }

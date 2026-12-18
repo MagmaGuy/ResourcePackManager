@@ -44,7 +44,8 @@ public final class RouteVerifier {
      * @param reachedAddress whether the outside request got as far as the address: no answer from it,
      *                       a refused connection, no web answer, or an answer from something else.
      *                       False when the name did not resolve, the address was not public, or the
-     *                       check itself could not run.
+     *                       check itself could not run. Also false when the request arrived here and
+     *                       got an answer other than 200: the address leads here, so it is not blamed.
      */
     public record Result(Outcome outcome, String detail, long atMillis, int status, boolean reachedAddress) {
         public Result(Outcome outcome, String detail, long atMillis) {

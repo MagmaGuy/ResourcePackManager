@@ -39,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -574,6 +575,47 @@ class JavaPackDeliveryTest {
         while (!condition.getAsBoolean()) {
             assertTrue(System.currentTimeMillis() < deadline, "condition not reached in time");
             Thread.sleep(25);
+        }
+    }
+
+    @Test
+    void anAddressCheckRunningThroughAReloadWaitsUntilHostingIsAttachedAgain() throws Exception {
+        // One of this proxy's own listeners that accepts and never answers, so the check of an
+        // address on it is still out when the reload comes.
+        try (java.net.ServerSocket stalled = new java.net.ServerSocket(0, 8,
+                java.net.InetAddress.getByName("127.0.0.1"))) {
+            JavaPackDelivery proxy = new JavaPackDelivery(QUIET, (task, delay, interval) -> () -> { },
+                    () -> List.copyOf(backends), () -> 0, List::of, tempDir.resolve("reload").toFile(), KEY,
+                    () -> proxyPort, () -> List.of((InetSocketAddress) listener.localAddress(),
+                    (InetSocketAddress) stalled.getLocalSocketAddress()), true);
+            try {
+                proxy.listenerHooked(true, null);
+                List<HostPort> checked = new CopyOnWriteArrayList<>();
+                proxy.setOnAddressChecked(checked::add);
+                HostPort joined = HostPort.parse("127.0.0.1", stalled.getLocalPort());
+                stalled.setSoTimeout(5000);
+                proxy.playerConnecting(joined);
+                try (java.net.Socket first = stalled.accept()) {
+                    // BungeeCord's greload: the listeners close, then the settings reload.
+                    proxy.listenerHooked(false, null);
+                    proxy.proxySettingsReloaded();
+                }
+                // The check ends with the old settings; nothing is sent while hosting is detached.
+                stalled.setSoTimeout(1500);
+                assertThrows(java.net.SocketTimeoutException.class, stalled::accept,
+                        "no address is checked through a port that serves no pack request");
+                assertTrue(checked.isEmpty(), "nothing is recorded against the address: " + checked);
+
+                proxy.listenerHooked(true, null);
+                stalled.setSoTimeout(5000);
+                try (java.net.Socket again = stalled.accept()) {
+                    assertNotNull(again, "checked again once hosting is attached");
+                }
+                waitFor(() -> checked.contains(joined));
+                assertEquals(1, checked.size(), "reported once, so offers waiting on it are resent");
+            } finally {
+                proxy.stop();
+            }
         }
     }
 }

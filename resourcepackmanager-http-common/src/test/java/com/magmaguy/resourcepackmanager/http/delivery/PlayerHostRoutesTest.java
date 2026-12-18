@@ -457,4 +457,76 @@ class PlayerHostRoutesTest {
         assertEquals("http://other.example.com:25565", routes.trustedBase(second));
         assertEquals(1, told.size(), "the fresh check is reported, so waiting offers are resent");
     }
+
+    @Test
+    void aCheckAReloadMadeStaleWaitsWhileThePortIsNotServed() {
+        List<Runnable> queued = new ArrayList<>();
+        AtomicInteger probes = new AtomicInteger();
+        RouteVerifier.OutsideProbe arrives = url -> {
+            probes.incrementAndGet();
+            assertTrue(verifier.observe(url.substring(url.lastIndexOf('-') + 1)));
+            return new ProbeResult(true, 200, 20, null);
+        };
+        PlayerHostRoutes routes = new PlayerHostRoutes(verifier, queued::add, arrives,
+                listeners("0.0.0.0", Set.of()), List::of, recording, name -> {
+                    throw new UnknownHostException(name);
+                });
+        java.util.concurrent.atomic.AtomicBoolean served = new java.util.concurrent.atomic.AtomicBoolean(true);
+        routes.setPortServed(served::get);
+        List<PlayerHostRoutes.Entry> told = new ArrayList<>();
+        routes.setOnChecked(told::add);
+        HostPort address = HostPort.parse("play.example.com", 25565);
+        routes.prepare(address);
+
+        // BungeeCord's greload: the listeners close, the settings reload, and the new listeners
+        // carry no pack hosting until it attaches again.
+        served.set(false);
+        routes.forgetAll();
+        queued.remove(0).run();
+        assertEquals(1, probes.get());
+        assertTrue(queued.isEmpty(), "no check is sent to a port that serves no pack request");
+        assertTrue(told.isEmpty(), "and nothing is recorded against the address");
+        assertNull(routes.trustedBase(address));
+        assertTrue(routes.snapshot().isEmpty());
+
+        served.set(true);
+        routes.portServedAgain();
+        assertEquals(1, queued.size(), "checked once the port is served again");
+        queued.remove(0).run();
+        assertEquals("http://play.example.com:25565", routes.trustedBase(address));
+        assertEquals(1, told.size(), "and reported, so offers waiting on it are resent");
+        // With its result forgotten, only a leftover wait could start another check.
+        routes.forgetAll();
+        routes.portServedAgain();
+        assertTrue(queued.isEmpty(), "an address waits for one round only");
+    }
+
+    @Test
+    void aStaleCheckThatCannotStartAgainIsStillReported() {
+        List<Runnable> queued = new ArrayList<>();
+        PlayerHostRoutes routes = new PlayerHostRoutes(verifier, queued::add, NEVER_ARRIVES,
+                listeners("0.0.0.0", Set.of()), List::of, recording, name -> {
+                    throw new UnknownHostException(name);
+                });
+        List<PlayerHostRoutes.Entry> told = new ArrayList<>();
+        routes.setOnChecked(told::add);
+        HostPort address = HostPort.parse("play.example.com", 25565);
+        routes.prepare(address);
+        for (int index = 1; index < PlayerHostRoutes.MAX_CHECKS_PER_WINDOW; index++) {
+            routes.prepare(HostPort.parse("h" + index + ".example.com", 25565));
+        }
+        routes.forgetAll();
+        queued.remove(0).run();
+
+        assertEquals(PlayerHostRoutes.MAX_CHECKS_PER_WINDOW - 1, queued.size(), "no check left to start");
+        assertEquals(1, told.size(), "an offer waiting on the address is resent instead of waiting for nothing");
+        PlayerHostRoutes.Entry entry = told.get(0);
+        assertEquals(address, entry.address());
+        assertEquals(PlayerHostRoutes.Trust.UNTRUSTED, entry.trust());
+        assertFalse(entry.checked(), "no request was sent, so the front-end is not blamed");
+
+        // A first check refused the same way stays silent, as before: no offer is waiting on it.
+        routes.prepare(HostPort.parse("new.example.com", 25565));
+        assertEquals(1, told.size());
+    }
 }

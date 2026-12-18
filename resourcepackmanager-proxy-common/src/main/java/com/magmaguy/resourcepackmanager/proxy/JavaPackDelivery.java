@@ -184,6 +184,8 @@ public final class JavaPackDelivery {
                 this::confirmedAuthorities);
         // On a PROXY-protocol listener a player's address is confirmed only through its front-end.
         this.hostRoutes.setProxyProtocolListener(this::proxyProtocol);
+        // A reload can leave the port without pack hosting for a moment; checks wait it out.
+        this.hostRoutes.setPortServed(() -> enabled() && listenerHooked);
         this.hostRoutes.setOnChecked(entry -> {
             // Said once per address: why players who typed it are not served on it.
             if (entry.trust() == PlayerHostRoutes.Trust.UNTRUSTED && reportedAddresses.size() < 64
@@ -222,6 +224,8 @@ public final class JavaPackDelivery {
             logger.warn("Java resource packs cannot be served on the proxy's port: " + failure
                     + ". Backends keep using their own delivery routes.");
         }
+        // Set before, so a check that ends now either sees the port served or is in this round.
+        if (hooked) hostRoutes.portServedAgain();
     }
 
     /**
@@ -264,15 +268,21 @@ public final class JavaPackDelivery {
      * on the next poll instead of after the usual wait.
      */
     public void proxySettingsReloaded() {
-        reloads.incrementAndGet();
+        synchronized (portCheckStore) {
+            reloads.incrementAndGet();
+        }
         service.forgetProxyProtocolSeen();
         // Join addresses confirmed under the old settings may no longer lead here.
         hostRoutes.forgetAll();
+        // Why an address is not used can change with the settings, so it is said again.
+        reportedAddresses.clear();
         nextPublicCheckMillis = 0L;
     }
 
     /** Counts reloads, so a port check that was running during one does not record its result. */
     private final java.util.concurrent.atomic.AtomicLong reloads = new java.util.concurrent.atomic.AtomicLong();
+    /** Held while a port check stores its result and while a reload is counted, so neither splits the other. */
+    private final Object portCheckStore = new Object();
 
     /** Called with an address once its check finished, so offers that waited on it can be resent. */
     public void setOnAddressChecked(Consumer<HostPort> listener) {
@@ -644,11 +654,18 @@ public final class JavaPackDelivery {
         String base = address.httpBase();
         RouteVerifier.Result result = verifier.verifyFromOutside(
                 nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, publicPortProbe);
-        // The proxy reloaded while the check ran; the next poll checks again under the new settings.
-        if (reloads.get() != startedIn) return;
-        RouteVerifier.Result previous = publicCheck;
-        publicBase = base;
-        publicCheck = result;
+        RouteVerifier.Result previous;
+        synchronized (portCheckStore) {
+            // The proxy reloaded while the check ran; the next poll checks again under the new settings.
+            // A reload counted after this stores nothing of its own, then brings the next check forward.
+            if (reloads.get() != startedIn) return;
+            previous = publicCheck;
+            publicBase = base;
+            publicCheck = result;
+            if (result.outcome() == RouteVerifier.Outcome.VERIFIED) {
+                nextPublicCheckMillis = System.currentTimeMillis() + PRIMARY_RECHECK_MILLIS;
+            }
+        }
         if (previous == null || previous.outcome() != result.outcome()) {
             if (result.outcome() == RouteVerifier.Outcome.VERIFIED) {
                 logger.info("Java resource packs are reachable from outside on the proxy's own port (" + base + ").");
@@ -656,9 +673,6 @@ public final class JavaPackDelivery {
                 logger.info("Proxy port check for Java pack delivery: " + result.detail()
                         + ". Players are still served on an address confirmed for them, or by their backend's route.");
             }
-        }
-        if (result.outcome() == RouteVerifier.Outcome.VERIFIED) {
-            nextPublicCheckMillis = System.currentTimeMillis() + PRIMARY_RECHECK_MILLIS;
         }
     }
 

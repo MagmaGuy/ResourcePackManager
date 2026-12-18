@@ -91,6 +91,9 @@ public final class PlayerHostRoutes {
     private final ArrayDeque<Long> outsideChecks = new ArrayDeque<>();
     private volatile java.util.function.Consumer<Entry> onChecked;
     private volatile java.util.function.BooleanSupplier proxyProtocolListener = () -> false;
+    private volatile java.util.function.BooleanSupplier portServed = () -> true;
+    /** Addresses whose check a reload made stale while this server's port was not served. */
+    private final Map<String, HostPort> waiting = new LinkedHashMap<>();
 
     /**
      * @param outsideProbe       checks public addresses from the Internet; may be null
@@ -139,6 +142,35 @@ public final class PlayerHostRoutes {
         }
     }
 
+    /**
+     * Says whether this server's port serves pack requests right now. A reload can take it away
+     * for a moment (BungeeCord binds new listeners, which carry no pack hosting until it attaches
+     * again), and a check run then would fail for that reason alone. A check a reload made stale
+     * is therefore run again only while the port is served; otherwise its address waits for
+     * {@link #portServedAgain()}.
+     */
+    public void setPortServed(java.util.function.BooleanSupplier served) {
+        this.portServed = served == null ? () -> true : served;
+    }
+
+    private boolean portServed() {
+        try {
+            return portServed.getAsBoolean();
+        } catch (RuntimeException unreadable) {
+            return true;
+        }
+    }
+
+    /** This server's port serves pack requests again: addresses a reload left waiting are checked. */
+    public void portServedAgain() {
+        List<HostPort> due;
+        synchronized (this) {
+            due = new ArrayList<>(waiting.values());
+            waiting.clear();
+        }
+        for (HostPort address : due) start(address, true);
+    }
+
     /** Whether a check of this address is still running. */
     public synchronized boolean isChecking(HostPort address) {
         Entry entry = address == null ? null : entries.get(address.authority());
@@ -147,9 +179,18 @@ public final class PlayerHostRoutes {
 
     /** Starts a check of the address unless one is known or running. Never blocks. */
     public void prepare(HostPort address) {
+        start(address, false);
+    }
+
+    /**
+     * @param report true when an offer may be waiting on this address: a check that cannot start
+     *               because none are left is then recorded and reported, so that offer is resent
+     */
+    private void start(HostPort address, boolean report) {
         if (address == null) return;
         long now = System.currentTimeMillis();
         long startedIn;
+        Entry refused;
         synchronized (this) {
             Entry known = entries.get(address.authority());
             if (known != null && known.trust() == Trust.CHECKING && now - known.atMillis() < WINDOW_MILLIS) return;
@@ -157,12 +198,22 @@ public final class PlayerHostRoutes {
             // refusing the check itself, so it is tried again sooner than a confirmed address is.
             long recheckAfter = known != null && known.trust() == Trust.UNTRUSTED ? RETRY_MILLIS : WINDOW_MILLIS;
             if (known != null && now - known.atMillis() < recheckAfter) return;
-            if (!budget(checks, MAX_CHECKS_PER_WINDOW, now)) return;
-            // A confirmed address keeps serving while it is checked again.
-            boolean refreshing = known != null && known.trust() == Trust.TRUSTED
-                    && now - known.atMillis() < TRUST_MILLIS;
-            if (!refreshing) put(new Entry(address, Trust.CHECKING, "check in progress", now));
+            if (budget(checks, MAX_CHECKS_PER_WINDOW, now)) {
+                refused = null;
+                // A confirmed address keeps serving while it is checked again.
+                boolean refreshing = known != null && known.trust() == Trust.TRUSTED
+                        && now - known.atMillis() < TRUST_MILLIS;
+                if (!refreshing) put(new Entry(address, Trust.CHECKING, "check in progress", now));
+            } else {
+                if (!report) return;
+                refused = new Entry(address, Trust.UNTRUSTED, "checks are used up for now", now);
+                put(refused);
+            }
             startedIn = generation;
+        }
+        if (refused != null) {
+            tell(refused);
+            return;
         }
         try {
             io.execute(() -> check(address, startedIn));
@@ -285,16 +336,28 @@ public final class PlayerHostRoutes {
             outcome = entry(address, Trust.UNTRUSTED, "the check could not run");
         }
         boolean stale;
+        boolean held = false;
         synchronized (this) {
             // Settings changed while it ran (a proxy reload): its answer may no longer hold.
             stale = startedIn != generation;
-            if (!stale) put(outcome);
+            if (!stale) {
+                put(outcome);
+            } else if (!portServed()) {
+                // Checked once the port is served again; a check now would fail for that alone.
+                waiting.put(address.authority(), address);
+                while (waiting.size() > MAX_ENTRIES) waiting.remove(waiting.keySet().iterator().next());
+                held = true;
+            }
         }
         if (stale) {
             // Check again under the new settings; that check tells the listener when it finishes.
-            prepare(address);
+            if (!held) start(address, true);
             return;
         }
+        tell(outcome);
+    }
+
+    private void tell(Entry outcome) {
         java.util.function.Consumer<Entry> listener = onChecked;
         if (listener != null) {
             try {

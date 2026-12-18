@@ -480,4 +480,19 @@ class GamePortProxyProtocolTest {
             group = null;
         }
     }
+
+    @Test
+    void aConnectionWithoutTheDecoderFromBeforeAReloadDoesNotUnmarkTheListener() {
+        InetSocketAddress local = new InetSocketAddress("127.0.0.1", 25565);
+        long before = service.proxyProtocolGeneration();
+        service.forgetProxyProtocolSeen();
+        long after = service.proxyProtocolGeneration();
+        service.proxyProtocolSeen(local, after);
+        assertTrue(service.proxyProtocolSeenOn(25565));
+        // A connection the old listener accepted, without a decoder, says nothing about the new one.
+        service.proxyProtocolNotSeen(local, before);
+        assertTrue(service.proxyProtocolSeenOn(25565), "a stale connection must not undo the reloaded listener's mark");
+        service.proxyProtocolNotSeen(local, after);
+        assertFalse(service.proxyProtocolSeenOn(25565), "a connection on the reloaded listener still does");
+    }
 }
