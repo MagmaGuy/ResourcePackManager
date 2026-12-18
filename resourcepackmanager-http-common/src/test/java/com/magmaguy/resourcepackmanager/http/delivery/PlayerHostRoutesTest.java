@@ -383,4 +383,47 @@ class PlayerHostRoutesTest {
         String detail = routes.snapshot().get(0).detail();
         assertFalse(detail.contains("PROXY header"), detail);
     }
+
+    @Test
+    void anAddressIsCheckedOnlyWhenTheRequestGotAsFarAsIt() {
+        PlayerHostRoutes blocked = routes(listeners("0.0.0.0", Set.of()), List.of(),
+                url -> new ProbeResult(false, 0, 3, "FETCH_FAILED"), null);
+        HostPort claim = HostPort.parse("play.example.com", 25565);
+        blocked.prepare(claim);
+        assertTrue(blocked.snapshot().get(0).checked(), "the outside request reached it and got no web answer");
+
+        PlayerHostRoutes checkerDown = routes(listeners("0.0.0.0", Set.of()), List.of(), url -> {
+            throw new java.io.IOException("magmaguy.com is down");
+        }, null);
+        checkerDown.prepare(claim);
+        PlayerHostRoutes.Entry entry = checkerDown.snapshot().get(0);
+        assertEquals(PlayerHostRoutes.Trust.UNTRUSTED, entry.trust());
+        assertFalse(entry.checked(), "no request reached the address, so it says nothing about it: " + entry.detail());
+    }
+
+    @Test
+    void forgettingEverythingDropsConfirmedAddressesAndChecksStillRunning() {
+        List<Runnable> queued = new ArrayList<>();
+        RouteVerifier.OutsideProbe arrives = url -> {
+            assertTrue(verifier.observe(url.substring(url.lastIndexOf('-') + 1)));
+            return new ProbeResult(true, 200, 20, null);
+        };
+        PlayerHostRoutes routes = new PlayerHostRoutes(verifier, queued::add, arrives,
+                listeners("0.0.0.0", Set.of()), List::of, recording, name -> {
+                    throw new UnknownHostException(name);
+                });
+        HostPort first = HostPort.parse("play.example.com", 25565);
+        routes.prepare(first);
+        queued.remove(0).run();
+        assertEquals("http://play.example.com:25565", routes.trustedBase(first));
+
+        HostPort second = HostPort.parse("other.example.com", 25565);
+        routes.prepare(second);
+        // The platform reloads while the second check is still waiting to run.
+        routes.forgetAll();
+        assertNull(routes.trustedBase(first), "confirmed under the old settings, so checked again");
+        queued.remove(0).run();
+        assertNull(routes.trustedBase(second), "a check started before the reload records nothing");
+        assertTrue(routes.snapshot().isEmpty(), routes.snapshot().toString());
+    }
 }

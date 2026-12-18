@@ -296,6 +296,34 @@ class JavaPackDeliveryTest {
     }
 
     @Test
+    void aPortCheckRunningDuringAReloadRecordsNothingAndRunsAgain() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger probes = new java.util.concurrent.atomic.AtomicInteger();
+        delivery.publicIpSource = () -> java.util.Optional.of("127.0.0.1");
+        delivery.publicPortProbe = url -> {
+            // The first check is still out when the platform reloads its settings.
+            if (probes.incrementAndGet() == 1) delivery.proxySettingsReloaded();
+            try {
+                return new com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.ProbeResult(true,
+                        download(url).statusCode(), 1, null);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new java.io.IOException(interrupted);
+            } catch (Exception failure) {
+                throw new java.io.IOException(failure);
+            }
+        };
+        addBackend("lobby", writePack("a.zip", 1, 50_000));
+        delivery.poll();
+        assertEquals(1, probes.get());
+        assertNull(delivery.snapshot().publicCheck(), "a result from before the reload is not kept");
+
+        delivery.poll();
+        assertEquals(2, probes.get(), "checked again on the next poll, not minutes later");
+        assertEquals(com.magmaguy.resourcepackmanager.http.delivery.RouteVerifier.Outcome.VERIFIED,
+                delivery.snapshot().publicCheck().outcome());
+    }
+
+    @Test
     void backendsAreToldWhetherTheProxyPortServesEveryPlayer() throws Exception {
         assertEquals(com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.UNKNOWN,
                 delivery.ownPortState(), "nothing is known before the check ran");

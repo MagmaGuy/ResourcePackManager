@@ -388,7 +388,7 @@ class GamePortProxyProtocolTest {
     void twoListenersOnOnePortDoNotUndoEachOther() {
         InetSocketAddress fronted = new InetSocketAddress("198.51.100.2", 25565);
         InetSocketAddress direct = new InetSocketAddress("192.0.2.9", 25565);
-        service.proxyProtocolSeen(fronted);
+        service.proxyProtocolSeen(fronted, service.proxyProtocolGeneration());
         service.proxyProtocolNotSeen(direct);
         assertTrue(service.proxyProtocolSeenOn(25565), "the listener behind the front-end still requires the header");
         service.proxyProtocolNotSeen(fronted);
@@ -438,5 +438,19 @@ class GamePortProxyProtocolTest {
         for (Socket socket : held) socket.close();
         waitFor(() -> service.stats().active() == 0);
         waitFor(() -> service.addressesLimited() == 0);
+    }
+
+    @Test
+    void aConnectionAcceptedBeforeAReloadDoesNotMarkTheListenerAgain() {
+        InetSocketAddress local = new InetSocketAddress("198.51.100.2", 25565);
+        long before = service.proxyProtocolGeneration();
+        service.proxyProtocolSeen(local, before);
+        assertTrue(service.proxyProtocolSeenOn(25565));
+        service.forgetProxyProtocolSeen();
+        // Its header is decoded only now, after the reload switched the PROXY protocol off.
+        service.proxyProtocolSeen(local, before);
+        assertFalse(service.proxyProtocolSeenOn(25565));
+        service.proxyProtocolSeen(local, service.proxyProtocolGeneration());
+        assertTrue(service.proxyProtocolSeenOn(25565), "a connection accepted after the reload still counts");
     }
 }

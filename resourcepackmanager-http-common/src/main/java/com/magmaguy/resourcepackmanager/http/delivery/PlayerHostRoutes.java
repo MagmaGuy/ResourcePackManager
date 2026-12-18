@@ -85,6 +85,8 @@ public final class PlayerHostRoutes {
     private final PinnedTransport transport;
     private final LocalNameResolver resolver;
     private final Map<String, Entry> entries = new LinkedHashMap<>(16, 0.75f, true);
+    /** Raised by {@link #forgetAll()}; a check started before it does not record its result. */
+    private long generation;
     private final ArrayDeque<Long> checks = new ArrayDeque<>();
     private final ArrayDeque<Long> outsideChecks = new ArrayDeque<>();
     private volatile java.util.function.Consumer<Entry> onChecked;
@@ -160,13 +162,27 @@ public final class PlayerHostRoutes {
                     && now - known.atMillis() < TRUST_MILLIS;
             if (!refreshing) put(new Entry(address, Trust.CHECKING, "check in progress", now));
         }
+        long startedIn;
+        synchronized (this) {
+            startedIn = generation;
+        }
         try {
-            io.execute(() -> check(address));
+            io.execute(() -> check(address, startedIn));
         } catch (RejectedExecutionException shuttingDown) {
             synchronized (this) {
                 entries.remove(address.authority());
             }
         }
+    }
+
+    /**
+     * Forgets every address and what its check found, after the platform reloaded settings that
+     * decide whether a request can reach this server, such as the PROXY protocol. Each address is
+     * checked again the next time a player joins on it.
+     */
+    public synchronized void forgetAll() {
+        entries.clear();
+        generation++;
     }
 
     /** The URL prefix for this address when it was shown to reach this server, otherwise null. */
@@ -263,14 +279,16 @@ public final class PlayerHostRoutes {
         }
     }
 
-    private void check(HostPort address) {
+    private void check(HostPort address, long startedIn) {
         Entry outcome;
         try {
             outcome = carryOut(address, plan(address));
         } catch (RuntimeException failure) {
-            outcome = entry(address, Trust.UNTRUSTED, "the check failed");
+            outcome = entry(address, Trust.UNTRUSTED, "the check could not run");
         }
         synchronized (this) {
+            // Settings changed while it ran (a proxy reload): its answer may no longer hold.
+            if (startedIn != generation) return;
             put(outcome);
         }
         java.util.function.Consumer<Entry> listener = onChecked;
@@ -326,8 +344,12 @@ public final class PlayerHostRoutes {
         RouteVerifier.Result result = verifier.verifyFromOutside(
                 nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, outsideProbe, proxyProtocol());
         boolean verified = result.outcome() == RouteVerifier.Outcome.VERIFIED;
+        // Checked only when the request got as far as the address: an outside checker that could not
+        // be reached, or could not run, says nothing about it.
+        boolean answered = result.outcome() == RouteVerifier.Outcome.BLOCKED
+                || result.outcome() == RouteVerifier.Outcome.WRONG_DESTINATION;
         return new Entry(address, verified ? Trust.TRUSTED : Trust.UNTRUSTED, result.detail(),
-                System.currentTimeMillis(), !verified);
+                System.currentTimeMillis(), answered);
     }
 
     private synchronized boolean outsideBudget() {

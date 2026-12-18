@@ -142,25 +142,35 @@ public final class GamePortPackService implements AutoCloseable {
     }
 
     /** Told by a sniffer whose connection has a PROXY-protocol decoder. */
-    void proxyProtocolSeen(java.net.SocketAddress local) {
+    synchronized void proxyProtocolSeen(java.net.SocketAddress local, long acceptedIn) {
+        // A connection accepted before a reload says nothing about the listener's new settings.
+        if (acceptedIn != proxyProtocolGeneration) return;
         if (local instanceof java.net.InetSocketAddress inet && proxyProtocolAddresses.size() < 64) {
             proxyProtocolAddresses.add(inet);
         }
     }
 
+    /** Raised by {@link #forgetProxyProtocolSeen()}; connections accepted before it no longer count. */
+    private long proxyProtocolGeneration;
+
     /** Forgets every listener seen requiring the header, after the platform reloaded its settings. */
-    public void forgetProxyProtocolSeen() {
+    public synchronized void forgetProxyProtocolSeen() {
         proxyProtocolAddresses.clear();
+        proxyProtocolGeneration++;
+    }
+
+    synchronized long proxyProtocolGeneration() {
+        return proxyProtocolGeneration;
     }
 
     /** Told by a sniffer whose connection has no PROXY-protocol decoder. */
-    void proxyProtocolNotSeen(java.net.SocketAddress local) {
+    synchronized void proxyProtocolNotSeen(java.net.SocketAddress local) {
         if (local instanceof java.net.InetSocketAddress inet) proxyProtocolAddresses.remove(inet);
     }
 
     /** A new handler for one accepted connection. */
     public ChannelHandler newSniffer() {
-        return new GamePortSniffer(this, false);
+        return new GamePortSniffer(this, false, proxyProtocolGeneration());
     }
 
     /** Publishes a pack under its SHA-1. Replaces an earlier entry for the same hash. */

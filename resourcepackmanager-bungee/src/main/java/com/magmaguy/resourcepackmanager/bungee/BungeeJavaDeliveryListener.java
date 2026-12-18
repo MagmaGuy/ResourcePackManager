@@ -141,17 +141,34 @@ public final class BungeeJavaDeliveryListener implements Listener {
         } catch (ReflectiveOperationException | RuntimeException unreadable) {
             failure = "could not attach to the proxy's listeners (" + unreadable.getClass().getSimpleName() + ")";
         }
-        boolean done = !boundAddresses().isEmpty();
-        if (done) {
+        // Done once every listener in the config is served; a listener still binding is waited for.
+        int served = boundAddresses().size();
+        if (served >= configuredListeners()) {
             delivery.listenerHooked(true, null);
             attachTask.cancel();
         } else if (failure != null || ++attachAttempts >= MAX_ATTACH_ATTEMPTS) {
-            delivery.listenerHooked(false, failure != null ? failure : "the proxy opened no listener to attach to");
+            if (served > 0) {
+                delivery.listenerHooked(true, null); // some listener never bound; the ones that did are served
+            } else {
+                delivery.listenerHooked(false, failure != null ? failure : "the proxy opened no listener to attach to");
+            }
             attachTask.cancel();
         }
     }
 
-    /** The proxy's listening channels: the one collection of Netty channels the proxy object holds. */
+    /** How many game listeners the proxy's config opens; at least one. */
+    private int configuredListeners() {
+        try {
+            return Math.max(1, plugin.getProxy().getConfig().getListeners().size());
+        } catch (RuntimeException | LinkageError unreadable) {
+            return 1;
+        }
+    }
+
+    /**
+     * The proxy's listening game channels: the one collection of Netty channels the proxy object
+     * holds, without the UDP query channels it keeps in the same collection.
+     */
     private List<Channel> listenerChannels() throws ReflectiveOperationException {
         Object proxy = plugin.getProxy();
         List<Channel> channels = new ArrayList<>();
@@ -164,7 +181,7 @@ public final class BungeeJavaDeliveryListener implements Listener {
             Object value = field.get(proxy);
             if (value instanceof Collection<?> collection) {
                 for (Object element : new ArrayList<>(collection)) {
-                    if (element instanceof Channel channel) channels.add(channel);
+                    if (element instanceof io.netty.channel.ServerChannel channel) channels.add(channel);
                 }
             }
         }

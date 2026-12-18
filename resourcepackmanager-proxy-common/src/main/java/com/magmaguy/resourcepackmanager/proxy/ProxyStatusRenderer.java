@@ -358,7 +358,7 @@ public final class ProxyStatusRenderer {
         }
         if (notChecked > 0) {
             line.accept("&7Join addresses not checked: " + notChecked + " &8(not usable or not public, this proxy's"
-                    + " own address, or outside checks used up for now)");
+                    + " own address, outside checks used up or unreachable for now, or the check could not run)");
         }
         if (failed.isEmpty()) return;
         failed.sort((a, b) -> Long.compare(b.atMillis(), a.atMillis()));

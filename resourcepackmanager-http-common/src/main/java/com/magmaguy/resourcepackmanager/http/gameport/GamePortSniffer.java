@@ -93,8 +93,12 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
     private UUID playerId;
     private boolean recorded;
 
-    GamePortSniffer(GamePortPackService service, boolean behindProxyProtocol) {
+    /** The service's PROXY-protocol generation when this connection was accepted. */
+    private final long acceptedIn;
+
+    GamePortSniffer(GamePortPackService service, boolean behindProxyProtocol, long acceptedIn) {
         this.service = service;
+        this.acceptedIn = acceptedIn;
         this.behindProxyProtocol = behindProxyProtocol;
         this.positionChecked = behindProxyProtocol;
     }
@@ -109,7 +113,7 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
                 beforeSelf = false;
             } else if (isProxyProtocolDecoder(handler.getValue())) {
                 decoder = true;
-                service.proxyProtocolSeen(ctx.channel().localAddress());
+                service.proxyProtocolSeen(ctx.channel().localAddress(), acceptedIn);
                 if (beforeSelf) behindProxyProtocol = true;
                 break;
             }
@@ -133,7 +137,7 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
                 // bytes after it are the client's own.
                 behindProxyProtocol = true;
                 proxiedClient = sourceAddress(msg);
-                service.proxyProtocolSeen(ctx.channel().localAddress());
+                service.proxyProtocolSeen(ctx.channel().localAddress(), acceptedIn);
             }
             ctx.fireChannelRead(msg);
             return;
@@ -144,10 +148,10 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
             if (decoder != null) {
                 // The PROXY header comes first on this listener. Step behind its decoder so the
                 // first bytes this handler compares are the client's own.
-                service.proxyProtocolSeen(ctx.channel().localAddress());
+                service.proxyProtocolSeen(ctx.channel().localAddress(), acceptedIn);
                 ChannelPipeline pipeline = ctx.pipeline();
                 pipeline.remove(this);
-                pipeline.addAfter(decoder, NAME, new GamePortSniffer(service, true));
+                pipeline.addAfter(decoder, NAME, new GamePortSniffer(service, true, acceptedIn));
                 ctx.fireChannelRead(buffer);
                 return;
             }

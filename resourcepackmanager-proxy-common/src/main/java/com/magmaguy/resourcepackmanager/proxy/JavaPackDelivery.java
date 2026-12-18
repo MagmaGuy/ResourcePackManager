@@ -264,9 +264,15 @@ public final class JavaPackDelivery {
      * on the next poll instead of after the usual wait.
      */
     public void proxySettingsReloaded() {
+        reloads.incrementAndGet();
         service.forgetProxyProtocolSeen();
+        // Join addresses confirmed under the old settings may no longer lead here.
+        hostRoutes.forgetAll();
         nextPublicCheckMillis = 0L;
     }
+
+    /** Counts reloads, so a port check that was running during one does not record its result. */
+    private final java.util.concurrent.atomic.AtomicLong reloads = new java.util.concurrent.atomic.AtomicLong();
 
     /** Called with an address once its check finished, so offers that waited on it can be resent. */
     public void setOnAddressChecked(Consumer<HostPort> listener) {
@@ -602,6 +608,7 @@ public final class JavaPackDelivery {
     }
 
     private void runPublicAddressCheck() {
+        long startedIn = reloads.get();
         nextPublicCheckMillis = System.currentTimeMillis() + PRIMARY_RETRY_MILLIS;
         if (proxyProtocol()) {
             // A direct request cannot pass and only makes the platform's decoder log a failure.
@@ -636,6 +643,8 @@ public final class JavaPackDelivery {
         String base = address.httpBase();
         RouteVerifier.Result result = verifier.verifyFromOutside(
                 nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, publicPortProbe);
+        // The proxy reloaded while the check ran; the next poll checks again under the new settings.
+        if (reloads.get() != startedIn) return;
         RouteVerifier.Result previous = publicCheck;
         publicBase = base;
         publicCheck = result;
