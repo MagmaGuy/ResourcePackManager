@@ -299,6 +299,65 @@ final class DuplicateTexturesTest {
         assertTrue(plan.rewritten().isEmpty());
     }
 
+    /** demo:a and demo:b are the same bytes, demo:c is other content, and a model draws demo:b. */
+    private void aliasedPair(String atlas) {
+        pack.put("assets/demo/textures/a.png", SKIN);
+        pack.put("assets/demo/textures/b.png", SKIN);
+        pack.put("assets/demo/textures/c.png", OTHER);
+        text("assets/demo/models/item.json", "{\"textures\":{\"0\":\"demo:b\"}}");
+        text("assets/minecraft/atlases/blocks.json", atlas);
+    }
+
+    @Test
+    void aKeptNameTheAtlasGivesToAnotherTextureKeepsBothCopies() throws Exception {
+        // Sharing would point the model at demo:a, and the atlas's demo:a is demo:c's pixels.
+        aliasedPair("{\"sources\":[{\"type\":\"single\",\"resource\":\"demo:b\"},"
+                + "{\"type\":\"single\",\"resource\":\"demo:c\",\"sprite\":\"demo:a\"}]}");
+
+        DuplicateTextures.Plan plan = plan();
+
+        assertTrue(plan.removed().isEmpty(), plan.removed().toString());
+        assertTrue(plan.rewritten().isEmpty(), plan.rewritten().keySet().toString());
+    }
+
+    @Test
+    void aRemovedNameTheAtlasGivesToAnotherTextureKeepsBothCopies() throws Exception {
+        // The model draws the atlas's demo:b, which is demo:c's pixels; demo:a would be other pixels.
+        aliasedPair("{\"sources\":[{\"type\":\"single\",\"resource\":\"demo:a\"},"
+                + "{\"type\":\"single\",\"resource\":\"demo:c\",\"sprite\":\"demo:b\"}]}");
+
+        DuplicateTextures.Plan plan = plan();
+
+        assertTrue(plan.removed().isEmpty(), plan.removed().toString());
+        assertTrue(plan.rewritten().isEmpty(), plan.rewritten().keySet().toString());
+    }
+
+    @Test
+    void aKeptNameAFolderScanGivesToAnotherTextureKeepsBothCopies() throws Exception {
+        // A folder scan whose prefix is not its folder names demo:other/a's sprite demo:a.
+        aliasedPair("{\"sources\":[{\"type\":\"single\",\"resource\":\"demo:b\"},"
+                + "{\"type\":\"directory\",\"source\":\"other\",\"prefix\":\"\"}]}");
+        pack.put("assets/demo/textures/other/a.png", OTHER);
+
+        DuplicateTextures.Plan plan = plan();
+
+        assertTrue(plan.removed().isEmpty(), plan.removed().toString());
+        assertTrue(plan.rewritten().isEmpty(), plan.rewritten().keySet().toString());
+    }
+
+    @Test
+    void anAliasElsewhereLeavesOtherPairsShared() throws Exception {
+        twoGoblins();
+        pack.put("assets/demo/textures/c.png", new byte[]{(byte) 0x89, 'P', 'N', 'G', 7});
+        text("assets/minecraft/atlases/blocks.json", "{\"sources\":["
+                + "{\"type\":\"minecraft:single\",\"resource\":\"fmm:entity/goblin_a/skin\"},"
+                + "{\"type\":\"minecraft:single\",\"resource\":\"fmm:entity/goblin_b/hat\"},"
+                + "{\"type\":\"minecraft:single\",\"resource\":\"fmm:entity/goblin_b/skin\"},"
+                + "{\"type\":\"single\",\"resource\":\"demo:c\",\"sprite\":\"demo:unrelated\"}]}");
+
+        assertEquals(Set.of("assets/fmm/textures/entity/goblin_b/skin.png"), plan().removed());
+    }
+
     private DuplicateTextures.Plan plan() throws Exception {
         return DuplicateTextures.plan(pack.keySet(), pack::get);
     }

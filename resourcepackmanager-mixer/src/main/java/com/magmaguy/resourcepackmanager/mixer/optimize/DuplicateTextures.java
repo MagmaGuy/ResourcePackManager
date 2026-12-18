@@ -42,6 +42,11 @@ import java.util.regex.Pattern;
  * by name in some atlas, so that listing can be pointed at the texture that stays. A folder scan that would have
  * picked up the copy must also pick up the texture that stays. And an atlas source of a kind not handled here stops
  * the whole step.</p>
+ *
+ * <p>A name the copy and the texture that stays both answer to must mean that texture in every atlas. A source can
+ * serve one texture under another's name: a {@code single} source with a {@code sprite}, or a folder scan whose
+ * prefix is not its folder. When any name of a group is served that way, sharing could point a model at other
+ * pixels, so the whole group stays as it is.</p>
  */
 public final class DuplicateTextures {
     private static final Pattern TEXTURE = Pattern.compile("assets/([^/]+)/textures/(.+)\\.png");
@@ -110,8 +115,10 @@ public final class DuplicateTextures {
         // 1. Candidate textures, grouped by content. Names are sorted, so the first of a group is the one kept.
         Map<String, List<String>> idsByContent = new LinkedHashMap<>();
         Map<String, String> entryById = new HashMap<>();
+        List<String> textureIds = new ArrayList<>();
         for (String name : names) {
             Matcher texture = TEXTURE.matcher(name);
+            if (texture.matches()) textureIds.add(texture.group(1) + ":" + texture.group(2));
             if (!texture.matches() || texture.group(1).equals("minecraft")) continue;
             String path = texture.group(2);
             if (names.contains(name + ".mcmeta") || BY_CONVENTION.stream().anyMatch(path::startsWith)) continue;
@@ -130,6 +137,8 @@ public final class DuplicateTextures {
         // 2. What the atlases do. An unknown kind of source ends the step; folder scans and listings are noted.
         Set<String> listedByName = new HashSet<>();
         List<String> scannedFolders = new ArrayList<>();
+        // Sprite names some source gives to a texture other than the one of that name.
+        Set<String> servedAsAnother = new HashSet<>();
         for (String name : names) {
             if (!ATLAS.matcher(name).matches()) continue;
             byte[] content = readBounded(reader, name, maxFileBytes);
@@ -142,8 +151,20 @@ public final class DuplicateTextures {
                 if (type.startsWith("minecraft:")) type = type.substring(10);
                 if (type.equals("single")) {
                     if (isPlainSingle(source)) listedByName.add(source.get("resource").getAsString());
+                    else if (string(source.get("sprite")) != null) servedAsAnother.add(withNamespace(string(source.get("sprite"))));
                 } else if (type.equals("directory") && string(source.get("source")) != null) {
-                    scannedFolders.add(string(source.get("source")) + "/");
+                    String folder = string(source.get("source")) + "/";
+                    scannedFolders.add(folder);
+                    String prefix = string(source.get("prefix"));
+                    if (prefix == null) prefix = "";
+                    if (!prefix.equals(folder)) {
+                        for (String id : textureIds) {
+                            int colon = id.indexOf(':');
+                            if (!id.startsWith(folder, colon + 1)) continue;
+                            String sprite = id.substring(0, colon + 1) + prefix + id.substring(colon + 1 + folder.length());
+                            if (!sprite.equals(id)) servedAsAnother.add(sprite);
+                        }
+                    }
                 } else {
                     return Plan.NOTHING;
                 }
@@ -156,6 +177,13 @@ public final class DuplicateTextures {
                     .anyMatch(folder -> copyPath.startsWith(folder) && !keptPath.startsWith(folder));
             if (!listedByName.contains(copy.getKey()) || scanWouldLoseIt) kept.add(copy.getKey());
         }
+        Set<String> aliasedGroups = new HashSet<>();
+        for (Map.Entry<String, String> copy : keptByCopy.entrySet()) {
+            if (servedAsAnother.contains(copy.getKey()) || servedAsAnother.contains(copy.getValue()))
+                aliasedGroups.add(copy.getValue());
+        }
+        keptByCopy.values().removeIf(aliasedGroups::contains);
+        if (keptByCopy.isEmpty()) return Plan.NOTHING;
 
         // 3. Every mention of a copy, anywhere in the pack. One this class cannot rewrite keeps the copy.
         Set<String> namedByAModel = new HashSet<>();
@@ -305,6 +333,11 @@ public final class DuplicateTextures {
         if (resource == null || !("single".equals(type) || "minecraft:single".equals(type))) return false;
         String sprite = string(source.get("sprite"));
         return sprite == null || sprite.equals(resource);
+    }
+
+    /** A resource location as the client reads it: without a namespace it is {@code minecraft}'s. */
+    private static String withNamespace(String id) {
+        return id.indexOf(':') < 0 ? "minecraft:" + id : id;
     }
 
     private static String string(JsonElement element) {
