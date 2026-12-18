@@ -81,6 +81,8 @@ public final class JavaPackDelivery {
     }
 
     private static final class BackendState {
+        /** The backend's name as the platform lists it, for the listener told about its offers. */
+        volatile String name;
         volatile String sha1;
         volatile File file;
         volatile long size;
@@ -129,6 +131,10 @@ public final class JavaPackDelivery {
     private ProxySchedulerAdapter.Cancellable pollTask;
     /** Longest one pack copy may take before its download is closed. */
     volatile long maxFetchMillis = MAX_FETCH_MILLIS;
+    /** Finds this proxy's public IP for the check of its own port; the tests give their own. */
+    volatile Supplier<Optional<String>> publicIpSource = this::detectPublicIp;
+    /** Fetches a URL from outside for the check of this proxy's own port; the tests give their own. */
+    volatile RouteVerifier.OutsideProbe publicPortProbe = this::probeFromOutside;
 
     /**
      * @param sync         supplies the backend HTTP ports learned from announcements
@@ -210,7 +216,11 @@ public final class JavaPackDelivery {
         }
     }
 
-    /** Called with a backend name whenever the proxy's copy of that backend's pack changes. */
+    /**
+     * Called with a backend name whenever what the proxy offers that backend's players changes:
+     * its copy of the backend's pack, or the address on the proxy's own port every player can be
+     * given. The platform sends a new offer to each player on that backend.
+     */
     public void setOnBackendPackChanged(Consumer<String> listener) {
         this.onBackendPackChanged = listener == null ? backend -> { } : listener;
     }
@@ -319,7 +329,9 @@ public final class JavaPackDelivery {
             for (BackendListProvider.Backend backend : listed) {
                 String key = NetworkSync.sanitizeBackendName(backend.name());
                 live.add(key);
-                fetch(backend, backends.computeIfAbsent(key, ignored -> new BackendState()), key);
+                BackendState state = backends.computeIfAbsent(key, ignored -> new BackendState());
+                state.name = backend.name();
+                fetch(backend, state, key);
             }
             backends.keySet().removeIf(name -> !live.contains(name));
             republish();
@@ -506,10 +518,38 @@ public final class JavaPackDelivery {
      * proxy. When they do, players whose own address could not be confirmed still get a route.
      */
     private void checkPublicAddress() {
+        String usableBefore = usablePublicBase();
+        try {
+            runPublicAddressCheck();
+        } finally {
+            String usableAfter = usablePublicBase();
+            if (!java.util.Objects.equals(usableBefore, usableAfter)) offersChangedForEveryBackend();
+        }
+    }
+
+    /** The address on this proxy's own port every player can be given, or null. */
+    private String usablePublicBase() {
+        RouteVerifier.Result check = publicCheck;
+        String base = publicBase;
+        return base != null && check != null && check.outcome() == RouteVerifier.Outcome.VERIFIED ? base : null;
+    }
+
+    /**
+     * Offers already sent were made without the route that just appeared, or name one that just
+     * went away. A player whose own address could not be confirmed may have no other route.
+     */
+    private void offersChangedForEveryBackend() {
+        for (BackendState state : backends.values()) {
+            String name = state.name;
+            if (name != null && state.sha1 != null) onBackendPackChanged.accept(name);
+        }
+    }
+
+    private void runPublicAddressCheck() {
         nextPublicCheckMillis = System.currentTimeMillis() + PRIMARY_RETRY_MILLIS;
         Optional<String> ip;
         try {
-            ip = MagmaguyRspClient.isRemoteRelayDisabled() ? Optional.empty() : hoster().detectPublicIp();
+            ip = publicIpSource.get();
         } catch (RuntimeException failure) {
             ip = Optional.empty();
         }
@@ -523,7 +563,7 @@ public final class JavaPackDelivery {
         if (address == null) return;
         String base = address.httpBase();
         RouteVerifier.Result result = verifier.verifyFromOutside(
-                nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, this::probeFromOutside);
+                nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, publicPortProbe);
         RouteVerifier.Result previous = publicCheck;
         publicBase = base;
         publicCheck = result;
@@ -541,10 +581,12 @@ public final class JavaPackDelivery {
     }
 
     private List<String> confirmedAuthorities() {
-        RouteVerifier.Result check = publicCheck;
-        String base = publicBase;
-        if (base == null || check == null || check.outcome() != RouteVerifier.Outcome.VERIFIED) return List.of();
-        return List.of(base.substring("http://".length()));
+        String base = usablePublicBase();
+        return base == null ? List.of() : List.of(base.substring("http://".length()));
+    }
+
+    private Optional<String> detectPublicIp() {
+        return MagmaguyRspClient.isRemoteRelayDisabled() ? Optional.empty() : hoster().detectPublicIp();
     }
 
     private MagmaguyRspClient.ProbeResult probeFromOutside(String url) throws IOException {

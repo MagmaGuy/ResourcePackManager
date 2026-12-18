@@ -211,6 +211,58 @@ class JavaPackDeliveryTest {
     }
 
     @Test
+    void aPublicRouteConfirmedAfterTheOfferWentOutIsOfferedToPlayersAlreadyThere() throws Exception {
+        UUID player = UUID.randomUUID();
+        // The player is on lobby already, connected through an address that does not lead here.
+        HostPort unusable = HostPort.parse("127.0.0.1", 1);
+        List<ProxyRouteMessage> sentToLobby = new CopyOnWriteArrayList<>();
+        // What the Velocity and BungeeCord plugins do with these two events.
+        delivery.setOnBackendPackChanged(backend -> {
+            if (backend.equals("lobby")) sentToLobby.add(offer(player, unusable, backend));
+        });
+        delivery.setOnAddressChecked(address -> {
+            if (address.equals(unusable)) sentToLobby.add(offer(player, unusable, "lobby"));
+        });
+        delivery.playerConnecting(unusable);
+        waitFor(() -> !offer(player, unusable, "lobby").pending());
+        sentToLobby.clear();
+        // The proxy's own port can be reached from outside, on loopback here.
+        String publicBase = "http://127.0.0.1:" + proxyPort;
+        delivery.publicIpSource = () -> java.util.Optional.of("127.0.0.1");
+        delivery.publicPortProbe = url -> {
+            try {
+                long started = System.nanoTime();
+                int status = download(url).statusCode();
+                return new com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.ProbeResult(true, status,
+                        (System.nanoTime() - started) / 1_000_000L, null);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new java.io.IOException(interrupted);
+            } catch (Exception failure) {
+                throw new java.io.IOException(failure);
+            }
+        };
+
+        // One poll copies the backend's new pack, which sends the offer, and only then confirms
+        // the proxy's own port.
+        addBackend("lobby", writePack("a.zip", 1, 50_000));
+        delivery.poll();
+
+        assertEquals(publicBase, delivery.snapshot().publicBase());
+        assertEquals(com.magmaguy.resourcepackmanager.http.delivery.RouteVerifier.Outcome.VERIFIED,
+                delivery.snapshot().publicCheck().outcome());
+        assertFalse(sentToLobby.isEmpty());
+        assertTrue(sentToLobby.get(0).baseUrls().isEmpty(), "the first offer had no route yet");
+        ProxyRouteMessage last = sentToLobby.get(sentToLobby.size() - 1);
+        assertEquals(List.of(publicBase), last.baseUrls(), "the player is told about the confirmed port");
+
+        // Later polls change nothing, so nothing more is sent.
+        int sent = sentToLobby.size();
+        delivery.poll();
+        assertEquals(sent, sentToLobby.size());
+    }
+
+    @Test
     void anAddressThatDoesNotLeadToThisProxyIsNeverOffered() throws Exception {
         addBackend("lobby", writePack("a.zip", 1, 50_000));
         delivery.poll();
