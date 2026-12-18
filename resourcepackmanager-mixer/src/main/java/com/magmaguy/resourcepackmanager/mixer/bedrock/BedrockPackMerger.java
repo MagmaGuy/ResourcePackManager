@@ -81,12 +81,16 @@ public final class BedrockPackMerger {
      * ({@code animations/rspm_items_<digest>.animation.json}) into when its pack is optimised.
      * Each name carries a digest of the content, so two backends never collide on a path, but they
      * can define the same identifier; {@link #mergeItemDefinitionFiles} makes one file of each
-     * kind with every identifier defined once.
+     * kind with every identifier defined once. Only a file with exactly that name, 16 lower-case hex
+     * digits, and exactly the converter's document shape is taken apart; anything else under the
+     * prefix is another pack's file and is copied like any other.
      */
     public static final String MERGED_ITEM_PREFIX = "rspm_items_";
     private static final String MERGED_GEOMETRY_SUFFIX = ".geo.json";
     private static final String MERGED_ANIMATION_DIR = "animations/";
     private static final String MERGED_ANIMATION_SUFFIX = ".animation.json";
+    private static final java.util.regex.Pattern MERGED_ITEM_NAME = java.util.regex.Pattern.compile(
+            java.util.regex.Pattern.quote(MERGED_ITEM_PREFIX) + "[0-9a-f]{16}");
     private static final Gson COMPACT_GSON = new GsonBuilder().disableHtmlEscaping().create();
 
     /**
@@ -200,6 +204,8 @@ public final class BedrockPackMerger {
             //    indices so the warn message names the conflicting backends.
             Map<String, Integer> lastWriterByRelPath = new LinkedHashMap<>();
             int[] minEngineVersion = null;
+            // The converter's own merged item files are combined in 4c, not copied.
+            ItemDefinitions itemDefinitions = collectItemDefinitionFiles(unzippedDirs);
 
             for (int i = 0; i < unzippedDirs.size(); i++) {
                 File packDir = unzippedDirs.get(i);
@@ -222,7 +228,8 @@ public final class BedrockPackMerger {
                         if (rel.equals(MANIFEST_NAME)) return FileVisitResult.CONTINUE;
                         if (rel.equals(ITEM_TEXTURE_REL)) return FileVisitResult.CONTINUE;
                         if (rel.equals(SOUND_DEFINITIONS_REL)) return FileVisitResult.CONTINUE;
-                        if (isMergedItemFile(rel)) return FileVisitResult.CONTINUE;
+                        if (itemDefinitions.files().contains(file.toAbsolutePath().normalize()))
+                            return FileVisitResult.CONTINUE;
 
                         File target = new File(stagingDir, rel);
                         if (target.exists()) {
@@ -246,7 +253,7 @@ public final class BedrockPackMerger {
             //     defined. Merged before path compaction, which rewrites the sound paths in it.
             mergeSoundDefinitions(unzippedDirs, stagingDir);
             // 4c. And the backends' merged item geometry and animation files.
-            mergeItemDefinitionFiles(unzippedDirs, stagingDir);
+            mergeItemDefinitionFiles(itemDefinitions, stagingDir);
 
             // 5. Compact any long backend-supplied paths before the manifest digest.
             compactLongPackPaths(stagingDir);
@@ -793,30 +800,41 @@ public final class BedrockPackMerger {
     }
 
     /**
-     * Heuristic for "is this unzipped Bedrock pack actually carrying content, or
-     * is it just a manifest-only shell?" Returns true iff any of the well-known
-     * Bedrock content directories exists and is non-empty under the pack root.
-     * Used to decide whether to skip the merge entirely (when every input is a
-     * shell). Conservative — false negatives (calling a real pack empty) would
-     * silently drop content, so we err toward marking packs as having content
-     * whenever in doubt.
+     * Whether a pack path is where the converter writes a merged item file:
+     * {@code models/entity/rspm_items_<16 hex>.geo.json} or
+     * {@code animations/rspm_items_<16 hex>.animation.json}. The file still has to have the
+     * converter's shape before the merger takes it apart.
      */
     static boolean isMergedItemFile(String rel) {
         String name = rel.substring(rel.lastIndexOf('/') + 1);
-        if (!name.startsWith(MERGED_ITEM_PREFIX)) return false;
-        return (rel.equals(ENTITY_MODEL_PREFIX + name) && name.endsWith(MERGED_GEOMETRY_SUFFIX))
-                || (rel.equals(MERGED_ANIMATION_DIR + name) && name.endsWith(MERGED_ANIMATION_SUFFIX));
+        String stem;
+        if (rel.equals(ENTITY_MODEL_PREFIX + name) && name.endsWith(MERGED_GEOMETRY_SUFFIX)) {
+            stem = name.substring(0, name.length() - MERGED_GEOMETRY_SUFFIX.length());
+        } else if (rel.equals(MERGED_ANIMATION_DIR + name) && name.endsWith(MERGED_ANIMATION_SUFFIX)) {
+            stem = name.substring(0, name.length() - MERGED_ANIMATION_SUFFIX.length());
+        } else {
+            return false;
+        }
+        return MERGED_ITEM_NAME.matcher(stem).matches();
+    }
+
+    /** The definitions of every backend's merged item files, and those files, which the union skips. */
+    private record ItemDefinitions(Map<String, Map<String, JsonElement>> geometries,
+                                   Map<String, Map<String, JsonElement>> animations,
+                                   java.util.Set<Path> files) {
     }
 
     /**
-     * Combines every backend's {@code rspm_items_*} geometry file into one per format version, and
-     * likewise the animation files. An identifier two backends both define keeps the later
-     * backend's definition, the same rule as a plain file both backends ship. A file that does not
-     * parse is copied as it is, which is what the file-level union would have done.
+     * Reads every backend's {@code rspm_items_*} geometry and animation files, in backend order.
+     * A file joins only when it has the generated name and exactly the shape the converter writes:
+     * {@code format_version} and a {@code minecraft:geometry} array of geometries that each have a
+     * {@code description.identifier}, or {@code format_version} and an {@code animations} object.
+     * Any other file is left to the plain file union, so nothing of it is dropped.
      */
-    private void mergeItemDefinitionFiles(List<File> unzippedDirs, File stagingDir) throws IOException {
+    private ItemDefinitions collectItemDefinitionFiles(List<File> unzippedDirs) {
         Map<String, Map<String, JsonElement>> geometries = new LinkedHashMap<>();
         Map<String, Map<String, JsonElement>> animations = new LinkedHashMap<>();
+        java.util.Set<Path> accepted = new java.util.HashSet<>();
         for (File packDir : unzippedDirs) {
             if (packDir == null) continue;
             for (String directory : List.of(ENTITY_MODEL_PREFIX, MERGED_ANIMATION_DIR)) {
@@ -824,17 +842,24 @@ public final class BedrockPackMerger {
                 if (files == null) continue;
                 Arrays.sort(files, Comparator.comparing(File::getName));
                 for (File file : files) {
-                    String rel = directory + file.getName();
-                    if (!file.isFile() || !isMergedItemFile(rel)) continue;
-                    if (!collectItemDefinitions(file.toPath(), geometries, animations)) {
-                        File target = new File(stagingDir, rel);
-                        Files.createDirectories(target.getParentFile().toPath());
-                        Files.copy(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                    }
+                    if (!file.isFile() || !isMergedItemFile(directory + file.getName())) continue;
+                    if (collectItemDefinitions(file.toPath(), geometries, animations))
+                        accepted.add(file.toPath().toAbsolutePath().normalize());
                 }
             }
         }
-        for (Map.Entry<String, Map<String, JsonElement>> format : geometries.entrySet()) {
+        return new ItemDefinitions(geometries, animations, accepted);
+    }
+
+    /**
+     * Writes one geometry file per format version, and likewise one animation file. The converter
+     * names each definition after a digest of its format version and body, so an identifier two
+     * backends both define has the same body on both. Should the bodies still differ (a definition
+     * that kept its own per-model identifier), the later backend's wins, the rule for a plain file
+     * both backends ship, and a warning names the identifier.
+     */
+    private void mergeItemDefinitionFiles(ItemDefinitions definitions, File stagingDir) throws IOException {
+        for (Map.Entry<String, Map<String, JsonElement>> format : definitions.geometries().entrySet()) {
             com.google.gson.JsonArray array = new com.google.gson.JsonArray();
             for (JsonElement geometry : format.getValue().values()) array.add(geometry);
             JsonObject root = new JsonObject();
@@ -842,7 +867,7 @@ public final class BedrockPackMerger {
             root.add("minecraft:geometry", array);
             writeMergedItemFile(stagingDir, ENTITY_MODEL_PREFIX, MERGED_GEOMETRY_SUFFIX, root);
         }
-        for (Map.Entry<String, Map<String, JsonElement>> format : animations.entrySet()) {
+        for (Map.Entry<String, Map<String, JsonElement>> format : definitions.animations().entrySet()) {
             JsonObject members = new JsonObject();
             for (Map.Entry<String, JsonElement> animation : format.getValue().entrySet())
                 members.add(animation.getKey(), animation.getValue());
@@ -853,32 +878,52 @@ public final class BedrockPackMerger {
         }
     }
 
-    private static boolean collectItemDefinitions(Path file,
-                                                  Map<String, Map<String, JsonElement>> geometries,
-                                                  Map<String, Map<String, JsonElement>> animations) {
+    private boolean collectItemDefinitions(Path file,
+                                           Map<String, Map<String, JsonElement>> geometries,
+                                           Map<String, Map<String, JsonElement>> animations) {
+        JsonObject root;
         try {
-            JsonObject root = JsonParser.parseString(Files.readString(file, StandardCharsets.UTF_8)).getAsJsonObject();
-            String formatVersion = root.get("format_version").getAsString();
-            if (root.has("minecraft:geometry")) {
-                Map<String, JsonElement> byIdentifier = new LinkedHashMap<>();
-                for (JsonElement geometry : root.getAsJsonArray("minecraft:geometry")) {
-                    byIdentifier.put(geometry.getAsJsonObject().getAsJsonObject("description")
-                            .get("identifier").getAsString(), geometry);
-                }
-                geometries.computeIfAbsent(formatVersion, ignored -> new LinkedHashMap<>()).putAll(byIdentifier);
-                return true;
-            }
-            if (root.has("animations")) {
-                Map<String, JsonElement> byIdentifier = new LinkedHashMap<>();
-                for (Map.Entry<String, JsonElement> animation : root.getAsJsonObject("animations").entrySet())
-                    byIdentifier.put(animation.getKey(), animation.getValue());
-                animations.computeIfAbsent(formatVersion, ignored -> new LinkedHashMap<>()).putAll(byIdentifier);
-                return true;
-            }
-            return false;
+            JsonElement parsed = JsonParser.parseString(Files.readString(file, StandardCharsets.UTF_8));
+            if (!parsed.isJsonObject()) return false;
+            root = parsed.getAsJsonObject();
         } catch (IOException | RuntimeException unreadable) {
             return false;
         }
+        if (root.size() != 2 || !isString(root.get("format_version"))) return false;
+        String formatVersion = root.get("format_version").getAsString();
+        Map<String, JsonElement> byIdentifier = new LinkedHashMap<>();
+        Map<String, Map<String, JsonElement>> target;
+        if (root.has("minecraft:geometry") && root.get("minecraft:geometry").isJsonArray()) {
+            for (JsonElement geometry : root.getAsJsonArray("minecraft:geometry")) {
+                if (!geometry.isJsonObject()) return false;
+                JsonElement description = geometry.getAsJsonObject().get("description");
+                if (description == null || !description.isJsonObject()
+                        || !isString(description.getAsJsonObject().get("identifier"))) return false;
+                byIdentifier.put(description.getAsJsonObject().get("identifier").getAsString(), geometry);
+            }
+            target = geometries;
+        } else if (root.has("animations") && root.get("animations").isJsonObject()) {
+            for (Map.Entry<String, JsonElement> animation : root.getAsJsonObject("animations").entrySet()) {
+                if (!animation.getValue().isJsonObject()) return false;
+                byIdentifier.put(animation.getKey(), animation.getValue());
+            }
+            target = animations;
+        } else {
+            return false;
+        }
+        Map<String, JsonElement> known = target.computeIfAbsent(formatVersion, ignored -> new LinkedHashMap<>());
+        for (Map.Entry<String, JsonElement> definition : byIdentifier.entrySet()) {
+            JsonElement previous = known.put(definition.getKey(), definition.getValue());
+            if (previous != null && !previous.equals(definition.getValue())) {
+                logger.warn("[BedrockPackMerger] Two backends define item " + definition.getKey()
+                        + " differently; the later backend's definition is kept.");
+            }
+        }
+        return true;
+    }
+
+    private static boolean isString(JsonElement element) {
+        return element != null && element.isJsonPrimitive() && element.getAsJsonPrimitive().isString();
     }
 
     private static void writeMergedItemFile(File stagingDir, String directory, String suffix, JsonObject root)
@@ -895,6 +940,15 @@ public final class BedrockPackMerger {
         Files.write(target.toPath(), bytes);
     }
 
+    /**
+     * Heuristic for "is this unzipped Bedrock pack actually carrying content, or
+     * is it just a manifest-only shell?" Returns true iff any of the well-known
+     * Bedrock content directories exists and is non-empty under the pack root.
+     * Used to decide whether to skip the merge entirely (when every input is a
+     * shell). Conservative — false negatives (calling a real pack empty) would
+     * silently drop content, so we err toward marking packs as having content
+     * whenever in doubt.
+     */
     private static boolean hasRealContent(File packDir) {
         if (packDir == null || !packDir.isDirectory()) return false;
         for (String rel : REAL_CONTENT_DIRS) {

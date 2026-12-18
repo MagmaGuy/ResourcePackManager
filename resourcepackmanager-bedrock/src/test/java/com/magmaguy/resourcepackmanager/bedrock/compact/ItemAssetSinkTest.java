@@ -13,6 +13,7 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -20,27 +21,101 @@ class ItemAssetSinkTest {
     @TempDir
     Path directory;
 
+    private static final String CONTENT_GEOMETRY = "geometry\\.s\\.[a-p][0-9a-f]{11}";
+    private static final String CONTENT_ANIMATION = "animation\\.s\\.[a-p][0-9a-f]{11}";
+
     @Test
-    void geometriesThatDifferOnlyInTheirIdentifierShareTheFirstOne() throws Exception {
+    void geometriesThatDifferOnlyInTheirIdentifierShareOneContentIdentifier() throws Exception {
         try (ItemAssetSink sink = new ItemAssetSink(directory)) {
-            assertEquals("geometry.r.a", sink.geometry(geometry("geometry.r.a", 16, 4.0)));
-            assertEquals("geometry.r.a", sink.geometry(geometry("geometry.r.b", 16, 4.0)));
+            String shared = sink.geometry(geometry("geometry.r.a", 16, 4.0));
+            assertTrue(shared.matches(CONTENT_GEOMETRY), shared);
+            assertEquals(shared, sink.geometry(geometry("geometry.r.b", 16, 4.0)));
             ItemAssetSink.Result result = sink.finish();
             assertEquals(2, result.geometries());
             assertEquals(1, result.distinctGeometries());
             JsonObject merged = read(single(result.files(), ".geo.json"));
             assertEquals(1, merged.getAsJsonArray("minecraft:geometry").size());
             assertEquals("1.21.0", merged.get("format_version").getAsString());
-            assertEquals(geometry("geometry.r.a", 16, 4.0).getAsJsonArray("minecraft:geometry").get(0),
+            assertEquals(geometry(shared, 16, 4.0).getAsJsonArray("minecraft:geometry").get(0),
                     merged.getAsJsonArray("minecraft:geometry").get(0));
+        }
+    }
+
+    @Test
+    void theSameBodyGetsTheSameIdentifierInEveryPackWhicheverModelBroughtItFirst() throws Exception {
+        String[] identifiers = new String[2];
+        String[] animations = new String[2];
+        JsonElement hold = JsonParser.parseString("{\"loop\":true,\"bones\":{\"bone\":{\"rotation\":[-90.0,0,0]}}}");
+        for (int run = 0; run < 2; run++) {
+            try (ItemAssetSink sink = new ItemAssetSink(Files.createDirectory(directory.resolve("run" + run)))) {
+                identifiers[run] = sink.geometry(geometry(run == 0 ? "geometry.r.a" : "geometry.r.z", 16, 4.0));
+                animations[run] = sink.animation("1.8.0", run == 0 ? "animation.r.a.hold" : "animation.r.z.hold", hold);
+            }
+        }
+        assertEquals(identifiers[0], identifiers[1]);
+        assertEquals(animations[0], animations[1]);
+        assertTrue(animations[0].matches(CONTENT_ANIMATION), animations[0]);
+    }
+
+    @Test
+    void theSameBodyUnderTwoFormatVersionsGetsTwoIdentifiers() throws Exception {
+        JsonElement hold = JsonParser.parseString("{\"loop\":true,\"bones\":{\"bone\":{\"rotation\":[-90.0,0,0]}}}");
+        try (ItemAssetSink sink = new ItemAssetSink(directory)) {
+            String older = sink.animation("1.8.0", "animation.r.a.hold", hold);
+            String newer = sink.animation("1.10.0", "animation.r.b.hold", hold);
+            assertNotEquals(older, newer);
+            JsonObject geometry = geometry("geometry.r.a", 16, 4.0);
+            JsonObject newerGeometry = geometry("geometry.r.b", 16, 4.0);
+            newerGeometry.addProperty("format_version", "1.16.0");
+            assertNotEquals(sink.geometry(geometry), sink.geometry(newerGeometry));
+            ItemAssetSink.Result result = sink.finish();
+            assertEquals(4, result.files().size(), "one file per kind and format version");
+            for (Path file : result.files()) {
+                JsonObject root = read(file);
+                if (root.has("animations")) {
+                    String format = root.get("format_version").getAsString();
+                    assertEquals(java.util.Set.of(format.equals("1.8.0") ? older : newer),
+                            root.getAsJsonObject("animations").keySet());
+                }
+            }
+        }
+    }
+
+    @Test
+    void aShortIdentifierNeverJoinsTwoBodies() throws Exception {
+        // One character of digest: sixteen identifiers, so seventeen distinct bodies must clash.
+        try (ItemAssetSink sink = new ItemAssetSink(directory, 1)) {
+            java.util.Map<String, String> bodyByIdentifier = new java.util.HashMap<>();
+            java.util.Set<String> own = new java.util.HashSet<>();
+            for (int i = 0; i < 40; i++) {
+                JsonElement body = JsonParser.parseString("{\"loop\":true,\"animation_length\":" + i + "}");
+                String ownIdentifier = "animation.r.m" + i + ".hold";
+                String identifier = sink.animation("1.8.0", ownIdentifier, body);
+                if (identifier.equals(ownIdentifier)) own.add(identifier);
+                else assertTrue(identifier.matches("animation\\.s\\.[a-p]"), identifier);
+                String previous = bodyByIdentifier.putIfAbsent(identifier, body.toString());
+                assertTrue(previous == null, identifier + " given to two bodies");
+                // The same body again is answered with the identifier it got the first time.
+                assertEquals(identifier, sink.animation("1.8.0", "animation.r.other" + i + ".hold", body));
+            }
+            ItemAssetSink.Result result = sink.finish();
+            assertTrue(own.size() >= 40 - 16, "at most sixteen bodies get a content identifier: " + own.size());
+            assertEquals(own.size(), result.identifierClashes());
+            assertEquals(40, result.distinctAnimations());
+            JsonObject animations = read(single(result.files(), ".animation.json")).getAsJsonObject("animations");
+            assertEquals(bodyByIdentifier.keySet(), animations.keySet());
+            for (String identifier : animations.keySet())
+                assertEquals(bodyByIdentifier.get(identifier), animations.get(identifier).toString());
         }
     }
 
     @Test
     void geometriesThatDifferOnlyInTextureSizeStaySeparate() throws Exception {
         try (ItemAssetSink sink = new ItemAssetSink(directory)) {
-            assertEquals("geometry.r.a", sink.geometry(geometry("geometry.r.a", 16, 4.0)));
-            assertEquals("geometry.r.b", sink.geometry(geometry("geometry.r.b", 32, 4.0)));
+            String small = sink.geometry(geometry("geometry.r.a", 16, 4.0));
+            String large = sink.geometry(geometry("geometry.r.b", 32, 4.0));
+            assertNotEquals(small, large);
+            assertTrue(large.matches(CONTENT_GEOMETRY), large);
             ItemAssetSink.Result result = sink.finish();
             assertEquals(2, result.distinctGeometries());
             assertEquals(2, read(single(result.files(), ".geo.json")).getAsJsonArray("minecraft:geometry").size());
@@ -54,8 +129,7 @@ class ItemAssetSinkTest {
                     .getAsJsonObject();
             JsonObject decimal = JsonParser.parseString("{\"loop\":true,\"bones\":{\"bone\":{\"scale\":[1.0,1.0,2.0]}}}")
                     .getAsJsonObject();
-            assertEquals("animation.a", sink.animation("1.8.0", "animation.a", whole));
-            assertEquals("animation.b", sink.animation("1.8.0", "animation.b", decimal));
+            assertNotEquals(sink.animation("1.8.0", "animation.a", whole), sink.animation("1.8.0", "animation.b", decimal));
         }
     }
 
@@ -64,10 +138,11 @@ class ItemAssetSinkTest {
         JsonElement head = JsonParser.parseString("{\"loop\":true,\"bones\":{\"bone\":{\"position\":[0,20.0,0]}}}");
         JsonElement hand = JsonParser.parseString("{\"loop\":true,\"bones\":{\"bone\":{\"rotation\":[-90.0,0,0]}}}");
         try (ItemAssetSink sink = new ItemAssetSink(directory)) {
-            assertEquals("animation.r.a.head", sink.animation("1.8.0", "animation.r.a.head", head));
-            assertEquals("animation.r.a.hold", sink.animation("1.8.0", "animation.r.a.hold", hand));
-            assertEquals("animation.r.a.head", sink.animation("1.8.0", "animation.r.b.head", head));
-            assertEquals("animation.r.c.head", sink.animation("1.10.0", "animation.r.c.head", head));
+            String headId = sink.animation("1.8.0", "animation.r.a.head", head);
+            String handId = sink.animation("1.8.0", "animation.r.a.hold", hand);
+            assertEquals(headId, sink.animation("1.8.0", "animation.r.b.head", head));
+            String newerHeadId = sink.animation("1.10.0", "animation.r.c.head", head);
+            assertNotEquals(headId, newerHeadId);
             ItemAssetSink.Result result = sink.finish();
             assertEquals(4, result.animations());
             assertEquals(3, result.distinctAnimations());
@@ -75,8 +150,8 @@ class ItemAssetSinkTest {
             assertEquals(2, files.size());
             JsonObject first = read(files.get(0));
             assertEquals("1.8.0", first.get("format_version").getAsString());
-            assertEquals(head, first.getAsJsonObject("animations").get("animation.r.a.head"));
-            assertEquals(hand, first.getAsJsonObject("animations").get("animation.r.a.hold"));
+            assertEquals(head, first.getAsJsonObject("animations").get(headId));
+            assertEquals(hand, first.getAsJsonObject("animations").get(handId));
             assertEquals(2, first.getAsJsonObject("animations").size());
         }
     }

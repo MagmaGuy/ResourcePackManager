@@ -83,6 +83,43 @@ class BedrockPackMergerItemFilesTest {
         assertEquals(false, BedrockPackMerger.isMergedItemFile("models/entity/fmm/rspm_items_x.geo.json"));
         assertEquals(false, BedrockPackMerger.isMergedItemFile("animations/ghoul.animation.json"));
         assertEquals(false, BedrockPackMerger.isMergedItemFile("attachables/rspm_items_x.json"));
+        assertEquals(false, BedrockPackMerger.isMergedItemFile("animations/rspm_items_custom.animation.json"));
+        assertEquals(false, BedrockPackMerger.isMergedItemFile("models/entity/rspm_items_0123456789ABCDEF.geo.json"));
+        assertEquals(false, BedrockPackMerger.isMergedItemFile("models/entity/rspm_items_0123456789abcdef0.geo.json"));
+    }
+
+    @Test
+    void anotherPluginsFileUnderTheSamePrefixIsCopiedAsItIs() throws Exception {
+        String custom = "{\"format_version\":\"1.8.0\",\"animations\":{\"animation.other.a\":{\"loop\":true}},"
+                + "\"animation_controllers\":{\"controller.animation.other\":{}}}";
+        File other = pack("other", Map.of("animations/rspm_items_custom.animation.json", custom));
+        File optimised = pack("optimised", Map.of(
+                "animations/rspm_items_bbbbbbbbbbbbbbbb.animation.json", animations("animation.s.shared", 3.0, "animation.s.second", 4.0)));
+
+        Map<String, String> files = read(new BedrockPackMerger(SILENT).merge(List.of(other, optimised),
+                directory.resolve("merged.zip").toFile(), UUID.nameUUIDFromBytes(new byte[]{2})));
+
+        assertEquals(custom, files.get("animations/rspm_items_custom.animation.json"));
+        assertEquals(2, files.keySet().stream().filter(name -> name.startsWith("animations/")).count(), files.keySet().toString());
+    }
+
+    @Test
+    void aGeneratedNameWithAnotherShapeIsCopiedAsItIs() throws Exception {
+        // The generated name, but a root member the converter never writes.
+        String extra = "{\"format_version\":\"1.21.0\",\"minecraft:geometry\":[" + geometry("geometry.s.extra", 16)
+                + "],\"debug\":{\"note\":\"kept\"}}";
+        // The generated name, but a geometry without an identifier.
+        String anonymous = "{\"format_version\":\"1.21.0\",\"minecraft:geometry\":[{\"bones\":[]}]}";
+        File first = pack("first", Map.of("models/entity/rspm_items_cccccccccccccccc.geo.json", extra));
+        File second = pack("second", Map.of("models/entity/rspm_items_dddddddddddddddd.geo.json", anonymous,
+                "models/entity/rspm_items_eeeeeeeeeeeeeeee.geo.json", geometries("geometry.s.one", 16, "geometry.s.two", 16)));
+
+        Map<String, String> files = read(new BedrockPackMerger(SILENT).merge(List.of(first, second),
+                directory.resolve("merged.zip").toFile(), UUID.nameUUIDFromBytes(new byte[]{3})));
+
+        assertEquals(extra, files.get("models/entity/rspm_items_cccccccccccccccc.geo.json"));
+        assertEquals(anonymous, files.get("models/entity/rspm_items_dddddddddddddddd.geo.json"));
+        assertEquals(3, files.keySet().stream().filter(name -> name.startsWith("models/entity/")).count(), files.keySet().toString());
     }
 
     private static String geometries(String firstId, int firstWidth, String secondId, int secondWidth) {

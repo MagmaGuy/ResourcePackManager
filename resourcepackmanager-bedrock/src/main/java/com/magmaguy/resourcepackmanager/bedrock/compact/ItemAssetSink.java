@@ -34,9 +34,17 @@ import java.util.UUID;
  * share the same three hold and head animations, and many geometries differ only in their
  * identifier. Two definitions share when everything but the identifier is equal as JSON text: the
  * whole geometry (texture size, bounds, bones, cubes, UVs, locators) or the whole animation body.
- * The first one submitted keeps its identifier, and every later equal one is answered with that
- * identifier, which the caller writes into its attachable. So what an attachable resolves to is the
- * same as before apart from the name.</p>
+ * Each distinct definition is stored once under a content identifier, {@code geometry.s.<id>} or
+ * {@code animation.s.<id>}, where {@code <id>} is {@value #ID_LENGTH} characters of a SHA-256 of
+ * its format version and body; the caller writes that identifier into its attachable. So what an
+ * attachable resolves to is the same as before apart from the name.</p>
+ *
+ * <p>Content identifiers keep a proxy safe: it merges its backends' files by identifier, and an
+ * identifier now means the same body on every backend. They live in namespace {@code s}, apart from
+ * the per-model {@code geometry.r.<model>} and {@code animation.r.<model>.<name>} a backend with the
+ * setting off writes, so the two never meet. Should two different bodies of one pack ever shorten to
+ * the same identifier, the later one keeps its own per-model identifier instead, and a warning says
+ * so: a short identifier never joins two bodies.</p>
  *
  * <p>Definitions are streamed to a temporary file as they arrive, so a large pack is never held in
  * memory; only a digest per distinct definition is kept. Each merged file is named after a digest
@@ -51,33 +59,50 @@ public final class ItemAssetSink implements Closeable {
     public static final String GEOMETRY_SUFFIX = ".geo.json";
     public static final String ANIMATION_DIR = "animations/";
     public static final String ANIMATION_SUFFIX = ".animation.json";
+    /** Namespace of content identifiers; the per-model identifiers use {@code r}. */
+    public static final String CONTENT_NAMESPACE = "s";
+    /** Characters of the digest in a content identifier: 48 bits. */
+    public static final int ID_LENGTH = 12;
     private static final Gson COMPACT = new GsonBuilder().disableHtmlEscaping().create();
 
     private final Path packRoot;
     private final Map<String, MergedFile> geometryOutputs = new LinkedHashMap<>();
     private final Map<String, MergedFile> animationOutputs = new LinkedHashMap<>();
     private final List<MergedFile> outputs = new ArrayList<>();
+    /** Full digest of a distinct definition to the identifier it is stored under. */
     private final Map<String, String> canonicalGeometry = new HashMap<>();
     private final Map<String, String> canonicalAnimation = new HashMap<>();
+    /** Content identifier to the full digest of the body it was given to. */
+    private final Map<String, String> contentIdentifiers = new HashMap<>();
+    private final int idLength;
+    private int fallbacks;
     private int geometries;
     private int animations;
     private IOException failure;
     private boolean finished;
 
     public ItemAssetSink(Path packRoot) {
+        this(packRoot, ID_LENGTH);
+    }
+
+    /** With content identifiers of {@code idLength} characters; the tests shorten them to force a clash. */
+    ItemAssetSink(Path packRoot, int idLength) {
+        if (idLength < 1 || idLength > 64) throw new IllegalArgumentException("idLength " + idLength);
         this.packRoot = packRoot;
+        this.idLength = idLength;
     }
 
     /** What the sink collected, for the log and the tests. */
     public record Result(int geometries, int distinctGeometries, int animations, int distinctAnimations,
-                         List<Path> files) {
+                         List<Path> files, int identifierClashes) {
     }
 
     /**
      * Takes one geometry file's root object: {@code format_version} and a {@code minecraft:geometry}
      * array holding exactly one geometry with a {@code description.identifier}.
      *
-     * @return the identifier attachables should use for it: its own, or that of the first equal one
+     * @return the identifier attachables should use for it: a content identifier, or its own when
+     *         that content identifier already names another body
      * @throws IllegalArgumentException when the object does not have that shape
      */
     public String geometry(JsonObject root) {
@@ -99,29 +124,61 @@ public final class ItemAssetSink implements Closeable {
         body.getAsJsonObject("description").remove("identifier");
         String key = digest(formatVersion + '\0' + COMPACT.toJson(body));
         geometries++;
-        String canonical = canonicalGeometry.putIfAbsent(key, identifier);
+        String canonical = canonicalGeometry.get(key);
         if (canonical != null) return canonical;
+        String stored = identifierFor("geometry", key, identifier);
+        canonicalGeometry.put(key, stored);
+        JsonObject named = geometry.deepCopy();
+        named.getAsJsonObject("description").addProperty("identifier", stored);
         output(geometryOutputs, formatVersion, GEOMETRY_DIR, GEOMETRY_SUFFIX,
                 "{\"format_version\":" + COMPACT.toJson(formatVersion) + ",\"minecraft:geometry\":[", "]}")
-                .add(COMPACT.toJson(geometry));
-        return identifier;
+                .add(COMPACT.toJson(named));
+        return stored;
     }
 
     /**
      * Takes one animation, as it would appear under {@code animations} in a file of the given
      * format version.
      *
-     * @return the identifier attachables should use for it: its own, or that of the first equal one
+     * @param identifier the animation's own per-model identifier, kept only if its content
+     *                   identifier already names another body
+     * @return the identifier attachables should use for it
      */
     public String animation(String formatVersion, String identifier, JsonElement body) {
         String key = digest(formatVersion + '\0' + COMPACT.toJson(body));
         animations++;
-        String canonical = canonicalAnimation.putIfAbsent(key, identifier);
+        String canonical = canonicalAnimation.get(key);
         if (canonical != null) return canonical;
+        String stored = identifierFor("animation", key, identifier);
+        canonicalAnimation.put(key, stored);
         output(animationOutputs, formatVersion, ANIMATION_DIR, ANIMATION_SUFFIX,
                 "{\"format_version\":" + COMPACT.toJson(formatVersion) + ",\"animations\":{", "}}")
-                .add(COMPACT.toJson(identifier) + ":" + COMPACT.toJson(body));
-        return identifier;
+                .add(COMPACT.toJson(stored) + ":" + COMPACT.toJson(body));
+        return stored;
+    }
+
+    /**
+     * The content identifier for a distinct body of the given kind, or {@code own} when that content
+     * identifier already belongs to another body of this pack.
+     */
+    private String identifierFor(String kind, String key, String own) {
+        String content = contentIdentifier(kind, key, idLength);
+        String holder = contentIdentifiers.putIfAbsent(content, key);
+        if (holder == null) return content;
+        fallbacks++;
+        com.magmaguy.resourcepackmanager.bedrock.BedrockLog.warn("[BedrockConverter] Two different item "
+                + kind + " bodies shorten to " + content + "; " + own + " keeps its own identifier");
+        return own;
+    }
+
+    /**
+     * {@code <kind>.s.<id>}: the first {@code length} hex digits of {@code hexDigest}, the first one
+     * written as a letter ({@code 0-f} as {@code a-p}) so the name never starts with a digit, as
+     * {@code BedrockShortName} does for model names.
+     */
+    static String contentIdentifier(String kind, String hexDigest, int length) {
+        char first = (char) ('a' + Character.digit(hexDigest.charAt(0), 16));
+        return kind + "." + CONTENT_NAMESPACE + "." + first + hexDigest.substring(1, length);
     }
 
     /** Completes the merged files and gives them their names. */
@@ -132,7 +189,7 @@ public final class ItemAssetSink implements Closeable {
         for (MergedFile output : outputs) files.add(output.finish());
         finished = true;
         return new Result(geometries, canonicalGeometry.size(), animations, canonicalAnimation.size(),
-                List.copyOf(files));
+                List.copyOf(files), fallbacks);
     }
 
     /** Removes the merged files unless {@link #finish()} completed. */

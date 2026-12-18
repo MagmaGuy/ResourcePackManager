@@ -227,7 +227,7 @@ class CompactBedrockPackEquivalenceTest {
         return !name.startsWith("textures/entity/") || !file.equals("atlas.png");
     }
 
-    private record Converted(Path zip, Path root, List<String> files, Path mappingsFile,
+    record Converted(Path zip, Path root, List<String> files, Path mappingsFile,
                              Map<String, Map<String, String>> cache) {
         Converted(Path zip, Path root, List<String> files, Path mappingsFile) {
             this(zip, root, files, mappingsFile, new HashMap<>());
@@ -382,6 +382,11 @@ class CompactBedrockPackEquivalenceTest {
     // ------------------------------------------------------------------ conversion
 
     private Converted convert(Path java, boolean optimize, String name) throws IOException {
+        return convert(directory, java, optimize, name);
+    }
+
+    /** Converts {@code java} into {@code directory/out-<name>} and unzips the Bedrock pack. */
+    static Converted convert(Path directory, Path java, boolean optimize, String name) throws IOException {
         File out = Files.createDirectories(directory.resolve("out-" + name)).toFile();
         MixerLogger silent = new MixerLogger() {
             @Override public void info(String message) { }
@@ -401,7 +406,12 @@ class CompactBedrockPackEquivalenceTest {
         waitForCleanup(out.toPath());
 
         Path zip = out.toPath().resolve(BedrockConversion.BEDROCK_PACK_NAME + ".zip");
-        Path root = Files.createDirectories(directory.resolve("unzipped-" + name));
+        return unzip(zip, Files.createDirectories(directory.resolve("unzipped-" + name)),
+                out.toPath().resolve(BedrockConversion.GEYSER_MAPPINGS_NAME));
+    }
+
+    /** Reads a Bedrock pack zip as a client does; {@code mappingsFile} may be null. */
+    static Converted unzip(Path zip, Path root, Path mappingsFile) throws IOException {
         List<String> files = new ArrayList<>();
         // A streaming reader, as a client that does not seek to the central directory reads it.
         try (ZipInputStream in = new ZipInputStream(Files.newInputStream(zip))) {
@@ -414,7 +424,7 @@ class CompactBedrockPackEquivalenceTest {
                 files.add(entry.getName());
             }
         }
-        return new Converted(zip, root, files, out.toPath().resolve(BedrockConversion.GEYSER_MAPPINGS_NAME));
+        return new Converted(zip, root, files, mappingsFile);
     }
 
     private static void waitForCleanup(Path out) throws IOException {
