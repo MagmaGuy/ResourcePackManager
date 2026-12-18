@@ -39,10 +39,20 @@ public final class RouteVerifier {
         UNKNOWN
     }
 
-    /** @param status the HTTP status the outside probe got, or 0 when it got none */
-    public record Result(Outcome outcome, String detail, long atMillis, int status) {
+    /**
+     * @param status         the HTTP status the outside probe got, or 0 when it got none
+     * @param reachedAddress whether the outside request got as far as the address: no answer from it,
+     *                       a refused connection, no web answer, or an answer from something else.
+     *                       False when the name did not resolve, the address was not public, or the
+     *                       check itself could not run.
+     */
+    public record Result(Outcome outcome, String detail, long atMillis, int status, boolean reachedAddress) {
         public Result(Outcome outcome, String detail, long atMillis) {
-            this(outcome, detail, atMillis, 0);
+            this(outcome, detail, atMillis, 0, false);
+        }
+
+        public Result(Outcome outcome, String detail, long atMillis, int status) {
+            this(outcome, detail, atMillis, status, false);
         }
 
         /** Whether the outside probe was served the URL (200 or 206). */
@@ -173,14 +183,14 @@ public final class RouteVerifier {
         if (reason == null) {
             return new Result(Outcome.WRONG_DESTINATION, "the address answered an outside request with HTTP "
                     + answer.status() + ", but that request never arrived at this server", System.currentTimeMillis(),
-                    answer.status());
+                    answer.status(), true);
         }
         return switch (reason) {
-            case "CONNECT_TIMEOUT" -> result(Outcome.BLOCKED,
+            case "CONNECT_TIMEOUT" -> reached(
                     "no answer from outside: the port is closed, filtered or not forwarded");
-            case "CONNECT_FAILED" -> result(Outcome.BLOCKED,
+            case "CONNECT_FAILED" -> reached(
                     "connection refused from outside: nothing listens on that address and port");
-            case "FETCH_FAILED" -> result(Outcome.BLOCKED, throughFrontEnd
+            case "FETCH_FAILED" -> reached(throughFrontEnd
                     ? "the front-end at this address accepts connections but passes no web request on; it may"
                             + " forward only Minecraft traffic. This server's port only accepts connections that"
                             + " carry the PROXY header the front-end adds, so downloads have to come through it too"
@@ -203,6 +213,11 @@ public final class RouteVerifier {
 
     private static Result result(Outcome outcome, String detail) {
         return new Result(outcome, detail, System.currentTimeMillis());
+    }
+
+    /** The outside request reached the address and was not served there. */
+    private static Result reached(String detail) {
+        return new Result(Outcome.BLOCKED, detail, System.currentTimeMillis(), 0, true);
     }
 
     private static String detail(String message) {

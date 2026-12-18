@@ -120,7 +120,7 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         }
         // A connection without one means the listener no longer requires the header, as after a
         // reload that switched the PROXY protocol off.
-        if (!decoder) service.proxyProtocolNotSeen(ctx.channel().localAddress());
+        if (!decoder) service.proxyProtocolNotSeen(ctx.channel().localAddress(), acceptedIn);
         ctx.fireChannelActive();
     }
 

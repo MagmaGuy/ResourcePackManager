@@ -48,6 +48,8 @@ public final class BungeeJavaDeliveryListener implements Listener {
     private final List<Channel> attached = new ArrayList<>();
     private ScheduledTask attachTask;
     private int attachAttempts;
+    /** Whether this round of attaching already told delivery that the port is served. */
+    private boolean hookedReported;
     private volatile boolean throttleUnavailable;
 
     BungeeJavaDeliveryListener(Plugin plugin, JavaPackDelivery delivery) {
@@ -78,6 +80,7 @@ public final class BungeeJavaDeliveryListener implements Listener {
     private synchronized void scheduleAttach() {
         if (attachTask != null) attachTask.cancel();
         attachAttempts = 0;
+        hookedReported = false;
         attachTask = plugin.getProxy().getScheduler().schedule(plugin, this::attach, 1, 2, TimeUnit.SECONDS);
     }
 
@@ -141,15 +144,17 @@ public final class BungeeJavaDeliveryListener implements Listener {
         } catch (ReflectiveOperationException | RuntimeException unreadable) {
             failure = "could not attach to the proxy's listeners (" + unreadable.getClass().getSimpleName() + ")";
         }
-        // Done once every listener in the config is served; a listener still binding is waited for.
+        // Served as soon as one listener is; attempts go on until every listener in the config is,
+        // so one that binds late is still attached and one that never binds costs nothing.
         int served = boundAddresses().size();
-        if (served >= configuredListeners()) {
+        if (served > 0 && !hookedReported) {
+            hookedReported = true;
             delivery.listenerHooked(true, null);
+        }
+        if (served >= configuredListeners()) {
             attachTask.cancel();
         } else if (failure != null || ++attachAttempts >= MAX_ATTACH_ATTEMPTS) {
-            if (served > 0) {
-                delivery.listenerHooked(true, null); // some listener never bound; the ones that did are served
-            } else {
+            if (served == 0) {
                 delivery.listenerHooked(false, failure != null ? failure : "the proxy opened no listener to attach to");
             }
             attachTask.cancel();
@@ -159,7 +164,12 @@ public final class BungeeJavaDeliveryListener implements Listener {
     /** How many game listeners the proxy's config opens; at least one. */
     private int configuredListeners() {
         try {
-            return Math.max(1, plugin.getProxy().getConfig().getListeners().size());
+            int count = 0;
+            for (ListenerInfo listener : plugin.getProxy().getConfig().getListeners()) {
+                // Only network listeners can carry pack downloads; a unix-socket listener is not counted.
+                if (listener.getSocketAddress() instanceof InetSocketAddress) count++;
+            }
+            return Math.max(1, count);
         } catch (RuntimeException | LinkageError unreadable) {
             return 1;
         }

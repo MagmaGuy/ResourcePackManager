@@ -389,9 +389,9 @@ class GamePortProxyProtocolTest {
         InetSocketAddress fronted = new InetSocketAddress("198.51.100.2", 25565);
         InetSocketAddress direct = new InetSocketAddress("192.0.2.9", 25565);
         service.proxyProtocolSeen(fronted, service.proxyProtocolGeneration());
-        service.proxyProtocolNotSeen(direct);
+        service.proxyProtocolNotSeen(direct, service.proxyProtocolGeneration());
         assertTrue(service.proxyProtocolSeenOn(25565), "the listener behind the front-end still requires the header");
-        service.proxyProtocolNotSeen(fronted);
+        service.proxyProtocolNotSeen(fronted, service.proxyProtocolGeneration());
         assertFalse(service.proxyProtocolSeenOn(25565));
     }
 
@@ -452,5 +452,32 @@ class GamePortProxyProtocolTest {
         assertFalse(service.proxyProtocolSeenOn(25565));
         service.proxyProtocolSeen(local, service.proxyProtocolGeneration());
         assertTrue(service.proxyProtocolSeenOn(25565), "a connection accepted after the reload still counts");
+    }
+
+    @Test
+    void aHeaderDecodedAfterAReloadOnAnOlderConnectionDoesNotMarkTheListener() throws Exception {
+        for (boolean decoderFirst : new boolean[]{false, true}) {
+            int port = listen(decoderFirst);
+            try (Socket early = new Socket("127.0.0.1", port)) {
+                // Accepted before the reload. Velocity's order marks the listener on accept already.
+                if (!decoderFirst) waitFor(() -> service.proxyProtocolSeenOn(port));
+                Thread.sleep(200);
+                service.forgetProxyProtocolSeen();
+                early.getOutputStream().write((HEADER + "\u0010\u0000").getBytes(StandardCharsets.ISO_8859_1));
+                early.getOutputStream().flush();
+                Thread.sleep(400);
+                assertFalse(service.proxyProtocolSeenOn(port),
+                        "the old connection's header says nothing about the reloaded listener; decoderFirst=" + decoderFirst);
+                try (Socket late = new Socket("127.0.0.1", port)) {
+                    late.getOutputStream().write((HEADER + "\u0010\u0000").getBytes(StandardCharsets.ISO_8859_1));
+                    late.getOutputStream().flush();
+                    waitFor(() -> service.proxyProtocolSeenOn(port));
+                }
+            }
+            stop();
+            service = new GamePortPackService(nonce -> pending.contains(nonce));
+            listener = null;
+            group = null;
+        }
     }
 }

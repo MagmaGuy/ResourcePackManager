@@ -149,6 +149,7 @@ public final class PlayerHostRoutes {
     public void prepare(HostPort address) {
         if (address == null) return;
         long now = System.currentTimeMillis();
+        long startedIn;
         synchronized (this) {
             Entry known = entries.get(address.authority());
             if (known != null && known.trust() == Trust.CHECKING && now - known.atMillis() < WINDOW_MILLIS) return;
@@ -161,9 +162,6 @@ public final class PlayerHostRoutes {
             boolean refreshing = known != null && known.trust() == Trust.TRUSTED
                     && now - known.atMillis() < TRUST_MILLIS;
             if (!refreshing) put(new Entry(address, Trust.CHECKING, "check in progress", now));
-        }
-        long startedIn;
-        synchronized (this) {
             startedIn = generation;
         }
         try {
@@ -286,10 +284,16 @@ public final class PlayerHostRoutes {
         } catch (RuntimeException failure) {
             outcome = entry(address, Trust.UNTRUSTED, "the check could not run");
         }
+        boolean stale;
         synchronized (this) {
             // Settings changed while it ran (a proxy reload): its answer may no longer hold.
-            if (startedIn != generation) return;
-            put(outcome);
+            stale = startedIn != generation;
+            if (!stale) put(outcome);
+        }
+        if (stale) {
+            // Check again under the new settings; that check tells the listener when it finishes.
+            prepare(address);
+            return;
         }
         java.util.function.Consumer<Entry> listener = onChecked;
         if (listener != null) {
@@ -344,12 +348,10 @@ public final class PlayerHostRoutes {
         RouteVerifier.Result result = verifier.verifyFromOutside(
                 nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, outsideProbe, proxyProtocol());
         boolean verified = result.outcome() == RouteVerifier.Outcome.VERIFIED;
-        // Checked only when the request got as far as the address: an outside checker that could not
-        // be reached, or could not run, says nothing about it.
-        boolean answered = result.outcome() == RouteVerifier.Outcome.BLOCKED
-                || result.outcome() == RouteVerifier.Outcome.WRONG_DESTINATION;
+        // Checked only when the request got as far as the address: a name that does not resolve, an
+        // address that is not public, or an outside checker that could not run says nothing about it.
         return new Entry(address, verified ? Trust.TRUSTED : Trust.UNTRUSTED, result.detail(),
-                System.currentTimeMillis(), answered);
+                System.currentTimeMillis(), !verified && result.reachedAddress());
     }
 
     private synchronized boolean outsideBudget() {

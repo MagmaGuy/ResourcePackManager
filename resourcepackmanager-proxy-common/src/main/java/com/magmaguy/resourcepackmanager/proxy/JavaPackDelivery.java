@@ -608,8 +608,9 @@ public final class JavaPackDelivery {
     }
 
     private void runPublicAddressCheck() {
-        long startedIn = reloads.get();
+        // Scheduled first, so a reload that lands in between still brings the next check forward.
         nextPublicCheckMillis = System.currentTimeMillis() + PRIMARY_RETRY_MILLIS;
+        long startedIn = reloads.get();
         if (proxyProtocol()) {
             // A direct request cannot pass and only makes the platform's decoder log a failure.
             publicBase = null;

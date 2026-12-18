@@ -399,6 +399,31 @@ class PlayerHostRoutesTest {
         PlayerHostRoutes.Entry entry = checkerDown.snapshot().get(0);
         assertEquals(PlayerHostRoutes.Trust.UNTRUSTED, entry.trust());
         assertFalse(entry.checked(), "no request reached the address, so it says nothing about it: " + entry.detail());
+
+        for (String neverReached : new String[]{"ENOTFOUND", "PRIVATE_HOST_REJECTED", "SOMETHING_NEW"}) {
+            PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of()), List.of(),
+                    url -> new ProbeResult(false, 0, 3, neverReached), null);
+            routes.prepare(claim);
+            assertFalse(routes.snapshot().get(0).checked(), neverReached);
+        }
+        for (String reached : new String[]{"CONNECT_TIMEOUT", "CONNECT_FAILED"}) {
+            PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of()), List.of(),
+                    url -> new ProbeResult(false, 0, 3, reached), null);
+            routes.prepare(claim);
+            assertTrue(routes.snapshot().get(0).checked(), reached);
+        }
+        // Something else answered at the address: the request reached it.
+        PlayerHostRoutes elsewhere = routes(listeners("0.0.0.0", Set.of()), List.of(),
+                url -> new ProbeResult(true, 200, 3, null), null);
+        elsewhere.prepare(claim);
+        assertTrue(elsewhere.snapshot().get(0).checked());
+        // It arrived here but was refused: the address works, so it is not blamed.
+        PlayerHostRoutes arrivedRefused = routes(listeners("0.0.0.0", Set.of()), List.of(), url -> {
+            assertTrue(verifier.observe(url.substring(url.lastIndexOf('-') + 1)));
+            return new ProbeResult(true, 404, 3, null);
+        }, null);
+        arrivedRefused.prepare(claim);
+        assertFalse(arrivedRefused.snapshot().get(0).checked());
     }
 
     @Test
@@ -424,6 +449,12 @@ class PlayerHostRoutesTest {
         assertNull(routes.trustedBase(first), "confirmed under the old settings, so checked again");
         queued.remove(0).run();
         assertNull(routes.trustedBase(second), "a check started before the reload records nothing");
-        assertTrue(routes.snapshot().isEmpty(), routes.snapshot().toString());
+        // It starts a fresh check under the new settings, which reports when it finishes.
+        assertEquals(1, queued.size(), "the address is checked again");
+        List<PlayerHostRoutes.Entry> told = new ArrayList<>();
+        routes.setOnChecked(told::add);
+        queued.remove(0).run();
+        assertEquals("http://other.example.com:25565", routes.trustedBase(second));
+        assertEquals(1, told.size(), "the fresh check is reported, so waiting offers are resent");
     }
 }

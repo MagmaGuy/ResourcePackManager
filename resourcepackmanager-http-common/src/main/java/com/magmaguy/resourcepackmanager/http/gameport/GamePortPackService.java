@@ -164,7 +164,8 @@ public final class GamePortPackService implements AutoCloseable {
     }
 
     /** Told by a sniffer whose connection has no PROXY-protocol decoder. */
-    synchronized void proxyProtocolNotSeen(java.net.SocketAddress local) {
+    synchronized void proxyProtocolNotSeen(java.net.SocketAddress local, long acceptedIn) {
+        if (acceptedIn != proxyProtocolGeneration) return;
         if (local instanceof java.net.InetSocketAddress inet) proxyProtocolAddresses.remove(inet);
     }
 
