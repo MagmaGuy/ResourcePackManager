@@ -101,6 +101,14 @@ public record BackendAddressMessage(UUID player, long issuedAtMillis, String hos
             trimmed = trimmed.substring(1, trimmed.length() - 1);
         }
         String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
+        if (lower.indexOf(':') < 0) {
+            // An international name is checked, and used, in the form DNS resolves.
+            try {
+                lower = java.net.IDN.toASCII(lower).toLowerCase(java.util.Locale.ROOT);
+            } catch (IllegalArgumentException notAName) {
+                return null;
+            }
+        }
         return switch (NetAddresses.kind(lower)) {
             case LITERAL -> {
                 InetAddress address = NetAddresses.literal(lower);

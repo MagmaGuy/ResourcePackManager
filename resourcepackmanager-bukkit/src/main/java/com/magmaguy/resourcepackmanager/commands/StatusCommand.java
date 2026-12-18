@@ -241,19 +241,23 @@ public class StatusCommand extends AdvancedCommand {
         String lastSelfHostCheck = AutoHost.getLastSelfHostCheck();
         Logger.sendMessage(sender, "&7Last self-host check: &f"
                 + (lastSelfHostCheck == null ? "&8(not run since startup)" : lastSelfHostCheck));
-        long nextCheck = AutoHost.getNextSelfHostCheckMillis();
-        if (nextCheck >= 0 && selfUrl == null) {
-            long minutes = Math.max(0L, (nextCheck - System.currentTimeMillis() + 59_999L) / 60_000L);
-            Logger.sendMessage(sender, "&7Next self-host check: &fin " + (minutes == 0 ? "under a minute" : minutes + " min")
-                    + " &8(a failed check is retried, so opening a port needs no restart)");
-        }
+        // Shown only while a retry will actually run (network mode, preferSelfHost, magmaguy.com serving).
+        String nextCheckLine = NetworkSelfHostHint.nextCheckLine(AutoHost.getNextSelfHostCheckMillis(),
+                System.currentTimeMillis());
+        if (nextCheckLine != null) Logger.sendMessage(sender, nextCheckLine);
         if (NetworkMode.isActive()) {
-            String listed = AutoHost.getProxyListedHost();
-            Logger.sendMessage(sender, "&7Address the proxy lists for this backend: " + (listed == null
-                    ? "&8(not received yet; the proxy sends it when a player joins this server)"
-                    : "&f" + listed + (com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage
-                    .selfHostCandidate(listed) == null ? " &8(private, not used as the pack link)"
-                    : " &8(tried by the self-host check)")));
+            List<String> listedHosts = AutoHost.getProxyListedHosts();
+            if (listedHosts.isEmpty()) {
+                Logger.sendMessage(sender, "&7Address the proxy lists for this backend: "
+                        + "&8(not received yet; the proxy sends it when a player joins this server)");
+            }
+            for (String listed : listedHosts) {
+                Logger.sendMessage(sender, "&7Address the proxy lists for this backend: &f" + listed + " "
+                        + NetworkSelfHostHint.proxyHostNote(listed, DefaultConfig.isAutoHost(),
+                        DefaultConfig.isSelfHostEnabled(), DefaultConfig.isSelfHostForce(),
+                        DefaultConfig.isPreferSelfHost(), externalHostCfg != null && !externalHostCfg.isBlank(),
+                        externalUrlCfg != null && !externalUrlCfg.isBlank()));
+            }
         }
         Logger.sendMessage(sender, "");
 
@@ -377,9 +381,11 @@ public class StatusCommand extends AdvancedCommand {
         String externalUrlSetting = DefaultConfig.getSelfHostExternalUrl();
         if (DefaultConfig.isSelfHostEnabled() && !DefaultConfig.isSelfHostForce()
                 && (externalUrlSetting == null || externalUrlSetting.isBlank())) {
-            for (String hint : NetworkSelfHostHint.lines(DefaultConfig.getSelfHostExternalHost(), network,
-                    selfUrl != null, AutoHost.getProxyPortState(),
-                    AutoHost.getSelfHostServerPort(), AutoHost.getProxyListedHost())) {
+            boolean servedFromMagmaguy = done && selfUrl == null && AutoHost.getRspUUID() != null;
+            for (String hint : NetworkSelfHostHint.lines(new NetworkSelfHostHint.State(network, servedFromMagmaguy,
+                    AutoHost.isSelfHostCheckFailed(), AutoHost.getProxyPortState(),
+                    DefaultConfig.getSelfHostExternalHost(), AutoHost.getSelfHostServerPort(),
+                    AutoHost.getProxyListedHosts(), AutoHost.getNextSelfHostCheckMillis() >= 0))) {
                 Logger.sendMessage(sender, hint);
             }
         }

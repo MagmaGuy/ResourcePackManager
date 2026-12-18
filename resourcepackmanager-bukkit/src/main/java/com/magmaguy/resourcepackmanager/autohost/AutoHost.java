@@ -115,13 +115,10 @@ public class AutoHost {
     private static volatile List<SelfHostRouteReport> selfHostRouteReports = List.of();
     /** When a failed self-host check runs again. */
     private static final SelfHostRecheck SELF_HOST_RECHECK = new SelfHostRecheck();
-    /** The host the proxy's server list gives for this backend, as the proxy last said; null before it did. */
-    private static volatile String proxyListedHost;
-    /** What the proxy last said about the check of its own port. */
-    private static volatile BackendAddressMessage.ProxyPort proxyPortState = BackendAddressMessage.ProxyPort.UNKNOWN;
-    private record HeldAddress(UUID player, String payload) {}
-    /** The latest address message that arrived before this backend had a key to check it with. */
-    private static volatile HeldAddress heldAddress;
+    /** The hosts proxies list for this backend and what they last said about their own port. */
+    private static final ProxyAddressBook PROXY_ADDRESSES = new ProxyAddressBook();
+    /** The last reason the pack web server could not start, so a retry repeats the warning only on a change. */
+    private static volatile String lastSelfHostServerFailure;
     private static BukkitTask stallWatchTask;
 
     // Timeout settings for HTTP requests (in seconds)
@@ -675,28 +672,27 @@ public class AutoHost {
      * Anything not signed with this network's key, or meant for another player, is dropped.
      */
     public static void acceptProxyAddress(Player player, String payload) {
-        UUID id = player.getUniqueId();
-        String key = NetworkMode.getNetworkKey();
-        if (key == null || key.isBlank()) {
-            // Arrives right behind the key; kept as received until the key is there to check it.
-            if (payload != null && payload.length() <= MAX_HELD_OFFER_CHARS) heldAddress = new HeldAddress(id, payload);
-            return;
-        }
-        BackendAddressMessage message = BackendAddressMessage.decode(payload, key, id, System.currentTimeMillis());
-        if (message == null) {
-            RSPLogger.detail("Ignored an address message on the proxy channel for " + player.getName()
+        // Arrives right behind the key; one that comes first is kept as received until the key is there.
+        ProxyAddressBook.Outcome outcome = PROXY_ADDRESSES.offer(player.getUniqueId(), payload,
+                NetworkMode.getNetworkKey(), System.currentTimeMillis());
+        String host = PROXY_ADDRESSES.latestHost();
+        switch (outcome) {
+            case REJECTED -> RSPLogger.detail("Ignored an address message on the proxy channel for " + player.getName()
                     + ": it is not signed with this network's key, or is not for this player.");
-            return;
+            case NOT_PUBLIC -> RSPLogger.detail("The proxy reaches this backend at " + host
+                    + ", which is not a public address, so it is not used for the pack link.");
+            case NEW_CANDIDATE -> {
+                RSPLogger.detail("The proxy reaches this backend at " + host
+                        + "; the self-host check tries it as this backend's public address too.");
+                // Only a host not tried before: two proxies listing different hosts do not restart the retries.
+                if (selfHostedUrl == null) SELF_HOST_RECHECK.newCandidate();
+            }
+            case FULL -> RSPLogger.detail("The proxy reaches this backend at " + host + ", but "
+                    + ProxyAddressBook.MAX_HOSTS + " addresses from proxies are tried already; /rspm reload starts"
+                    + " over from this one.");
+            default -> {
+            }
         }
-        proxyPortState = message.proxyPort();
-        String previous = proxyListedHost;
-        proxyListedHost = message.host();
-        if (java.util.Objects.equals(previous, message.host())) return;
-        String candidate = BackendAddressMessage.selfHostCandidate(message.host());
-        RSPLogger.detail("The proxy reaches this backend at " + message.host() + (candidate == null
-                ? ", which is not a public address, so it is not used for the pack link."
-                : "; the self-host check tries it as this backend's public address too."));
-        if (candidate != null && selfHostedUrl == null) SELF_HOST_RECHECK.newCandidate();
     }
 
     /** Offers that arrived before this backend had a key to check them with, as received. */
@@ -714,8 +710,7 @@ public class AutoHost {
             Player player = Bukkit.getPlayer(id);
             if (payload != null && player != null && player.isOnline()) acceptProxyRoute(player, payload);
         }
-        HeldAddress held = heldAddress;
-        heldAddress = null;
+        ProxyAddressBook.Held held = PROXY_ADDRESSES.takeHeld();
         if (held != null) {
             Player player = Bukkit.getPlayer(held.player());
             if (player != null && player.isOnline()) acceptProxyAddress(player, held.payload());
@@ -836,6 +831,8 @@ public class AutoHost {
         done = false;
         rspUUID = null;
         SELF_HOST_RECHECK.reset();
+        PROXY_ADDRESSES.newLifecycle();
+        lastSelfHostServerFailure = null;
         // Reset the public-IP cache so /rspm reload re-detects (admin may have
         // moved the server to a new network between boots / reloads).
         cachedPublicIp = null;
@@ -942,8 +939,28 @@ public class AutoHost {
 
     /** Whether a failed self-host check is run again while players are served another way. */
     private static boolean selfHostRecheckApplies(LifecycleRun run) {
-        return !run.remoteUploadRejected().get() && resolveJavaHostingRoute(DefaultConfig.isSelfHostForce(),
-                DefaultConfig.isPreferSelfHost(), DefaultConfig.isSelfHostEnabled()) == JavaHostingRoute.SELF_HOST_FIRST;
+        return selfHostRecheckApplies(NetworkMode.isActive(), run.remoteUploadRejected().get(),
+                DefaultConfig.isSelfHostForce(), DefaultConfig.isPreferSelfHost(), DefaultConfig.isSelfHostEnabled());
+    }
+
+    /**
+     * Failed self-host checks are retried only on a backend behind an RSPM proxy that prefers self-hosting and
+     * has magmaguy.com serving its players. A standalone server checks once per lifecycle: its teardown closes
+     * the pack web server, so each retry would bind the port again, and each asks magmaguy.com for an outside
+     * request for the whole uptime. A pack over the upload limit already retries through its own loop.
+     */
+    static boolean selfHostRecheckApplies(boolean network, boolean uploadRejected, boolean selfHostForce,
+                                          boolean preferSelfHost, boolean selfHostEnabled) {
+        return network && !uploadRejected
+                && resolveJavaHostingRoute(selfHostForce, preferSelfHost, selfHostEnabled) == JavaHostingRoute.SELF_HOST_FIRST;
+    }
+
+    /**
+     * Whether a retry of the self-host check will actually run: one is planned, delivery is done (the retry
+     * runs in the keep-alive branch), self-hosting is not in use yet, and retries apply here.
+     */
+    static boolean selfHostRetryPlanned(boolean planned, boolean done, boolean selfHostInUse, boolean applies) {
+        return planned && done && !selfHostInUse && applies;
     }
 
     /**
@@ -955,9 +972,13 @@ public class AutoHost {
         Optional<String> detectedIp = cachedPublicIp;
         if (detectedIp != null && detectedIp.isEmpty()) cachedPublicIp = null;
         RSPLogger.detail("Running the self-host check again.");
-        if (tryVerifiedSelfHost(run, false, true) && run.active()) {
+        boolean passed = tryVerifiedSelfHost(run, false, true);
+        if (!run.active()) return;
+        if (passed) {
             RSPLogger.outcome("Self-hosting passes its checks now; players joining from here on get the pack from "
                     + selfHostedUrl + ".");
+        } else {
+            SELF_HOST_RECHECK.failed();
         }
     }
 
@@ -967,11 +988,58 @@ public class AutoHost {
      */
     private static void addSelfHostRoute(LifecycleRun run, String url, String label) {
         if (!run.active()) return;
-        selfHostedUrl = url;
+        // The label first: a reader that sees the new URL then sees its label too.
         primarySelfLabel = label;
+        selfHostedUrl = url;
         Bukkit.getScheduler().runTask(ResourcePackManager.plugin, () -> {
             if (run.active()) DELIVERY.routesChangedForAll();
         });
+    }
+
+    /** What a self-host check does with its result. */
+    enum SelfHostApply {
+        /** First check passed: self-hosting becomes the delivery and the pack is sent to online players. */
+        COMMIT(true, false),
+        /** A retry passed: the route is added for players still waiting; nobody is sent the pack again. */
+        ADD_ROUTE(false, true),
+        /** First check failed: self-hosting is torn down and the caller moves on to magmaguy.com. */
+        TEAR_DOWN(false, false),
+        /** A retry failed: the delivery players have, and {@code done}, stay as they are. */
+        KEEP_DELIVERY(false, true);
+
+        private final boolean resendsPack;
+        private final boolean keepsDoneAndRemote;
+
+        SelfHostApply(boolean resendsPack, boolean keepsDoneAndRemote) {
+            this.resendsPack = resendsPack;
+            this.keepsDoneAndRemote = keepsDoneAndRemote;
+        }
+
+        boolean resendsPack() {
+            return resendsPack;
+        }
+
+        boolean keepsDoneAndRemote() {
+            return keepsDoneAndRemote;
+        }
+    }
+
+    static SelfHostApply selfHostApply(boolean recheck, boolean passed) {
+        if (passed) return recheck ? SelfHostApply.ADD_ROUTE : SelfHostApply.COMMIT;
+        return recheck ? SelfHostApply.KEEP_DELIVERY : SelfHostApply.TEAR_DOWN;
+    }
+
+    /**
+     * The route used unchecked when magmaguy.com can neither host the pack nor run the outside check: the first
+     * this server could download through its public URL. A host from the proxy's server list is never used this
+     * way: it can resolve privately inside the host's network or work only through NAT loopback, so this
+     * server reaching it says nothing about players reaching it.
+     */
+    static SelfHostRouteReport unverifiedFallback(List<SelfHostRouteReport> reports) {
+        for (SelfHostRouteReport report : reports) {
+            if (report.provenFromHere() && !report.fromProxy()) return report;
+        }
+        return null;
     }
 
     /** How the Java pack reaches players this lifecycle. */
@@ -1047,6 +1115,9 @@ public class AutoHost {
             if (!run.active()) return;
             announceDelivery(run, "automatic hosting", MagmaguyRspClient.BASE_URL + rspUUID);
             done = true;
+            // The self-host check above failed. Where retries apply, the next one runs while magmaguy.com serves
+            // players; the startup attempts before this point do not count toward the backoff.
+            if (selfHostRecheckApplies(run)) SELF_HOST_RECHECK.failed();
             sendToOnlinePlayersIfFirstUpload(run);
         } else if (run.active()) {
             fallbackToSelfHost(run);
@@ -1155,10 +1226,8 @@ public class AutoHost {
      */
     private static boolean tryVerifiedSelfHost(LifecycleRun run, boolean remoteUnavailable, boolean recheck) {
         boolean passed = runSelfHostCheck(run, remoteUnavailable, recheck);
-        if (run.active()) {
-            if (passed) SELF_HOST_RECHECK.passed();
-            else if (DefaultConfig.isSelfHostEnabled() && !DefaultConfig.isSelfHostForce()) SELF_HOST_RECHECK.failed();
-        }
+        // A failure is recorded where a retry will actually run: see recheckSelfHost and checkFileExistence.
+        if (passed && run.active()) SELF_HOST_RECHECK.passed();
         return passed;
     }
 
@@ -1182,12 +1251,12 @@ public class AutoHost {
         String host = null;
         String detected = null;
         String configuredHost = DefaultConfig.getSelfHostExternalHost();
-        String listedCandidate = NetworkMode.isActive() && (configuredHost == null || configuredHost.isBlank())
-                ? BackendAddressMessage.selfHostCandidate(proxyListedHost) : null;
+        List<String> listedCandidates = NetworkMode.isActive() && (configuredHost == null || configuredHost.isBlank())
+                ? PROXY_ADDRESSES.candidates() : List.of();
         if (externalUrl == null) {
             detected = resolveExternalHost(run);
             if (!run.active()) return false;
-            hosts = SelfHostCandidates.hosts(configuredHost, detected, listedCandidate).stream()
+            hosts = SelfHostCandidates.fromProxies(configuredHost, detected, listedCandidates).stream()
                     .filter(candidate -> !isNonRoutableHost(candidate)).toList();
             if (hosts.isEmpty()) {
                 RSPLogger.detail("Self-host check: local pack link is not public"
@@ -1195,7 +1264,7 @@ public class AutoHost {
                 lastSelfHostCheck = "failed: no public address for the pack link" + formatOptionalDetail(detected)
                         + ". Set selfHostExternalHost or selfHostExternalUrl.";
                 selfHostRouteReports = List.of();
-                tearDownSelfHost(recheck);
+                tearDownSelfHost(selfHostApply(recheck, false).keepsDoneAndRemote());
                 return false;
             }
             host = hosts.get(0);
@@ -1213,7 +1282,8 @@ public class AutoHost {
             SelfHostRouteReport report = checkRoute(run, SAME_PORT_LABEL,
                     base + GamePortPackService.packPath(sha1),
                     "http://" + localListenerHost() + ":" + port + GamePortPackService.packPath(sha1),
-                    nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, pack);
+                    nonce -> base + GamePortPackService.VERIFY_PREFIX + nonce, pack)
+                    .withFromProxy(fromProxy(host, listedCandidates, detected));
             if (!run.active()) return false;
             reports.add(report);
             if (report.accepted()) chosen = report;
@@ -1221,22 +1291,24 @@ public class AutoHost {
         if (chosen == null && ensureSelfHostServer(run) && selfPortUrl != null) {
             PackHttpServer server = selfHostServer;
             int port = server == null ? -1 : server.port();
-            List<String[]> routes = new ArrayList<>();
+            record CandidateRoute(String label, String url, boolean fromProxy) {
+            }
+            List<CandidateRoute> routes = new ArrayList<>();
             if (externalUrl != null) {
-                routes.add(new String[]{"selfHostExternalUrl", selfPortUrl});
+                routes.add(new CandidateRoute("selfHostExternalUrl", selfPortUrl, false));
             } else if (server != null) {
                 for (String candidate : hosts) {
-                    boolean listedByProxy = candidate.equalsIgnoreCase(listedCandidate)
-                            && (detected == null || !candidate.equalsIgnoreCase(detected.trim()));
-                    routes.add(new String[]{"self-host port " + port
-                            + (listedByProxy ? ", address from the proxy" : ""), server.urlOn(candidate)});
+                    boolean listedByProxy = fromProxy(candidate, listedCandidates, detected);
+                    routes.add(new CandidateRoute("self-host port " + port
+                            + (listedByProxy ? ", address from the proxy" : ""), server.urlOn(candidate), listedByProxy));
                 }
             }
-            for (String[] route : routes) {
-                String url = route[1];
-                SelfHostRouteReport report = checkRoute(run, route[0], url,
+            for (CandidateRoute route : routes) {
+                String url = route.url();
+                SelfHostRouteReport report = checkRoute(run, route.label(), url,
                         "http://127.0.0.1:" + port + "/rspm.zip",
-                        nonce -> RouteVerifier.withQueryNonce(url, nonce), pack);
+                        nonce -> RouteVerifier.withQueryNonce(url, nonce), pack)
+                        .withFromProxy(route.fromProxy());
                 if (!run.active()) return false;
                 reports.add(report);
                 if (report.accepted()) {
@@ -1246,31 +1318,26 @@ public class AutoHost {
             }
         }
         if (!run.active()) return false;
-        boolean unverifiedFallback = false;
+        boolean usedUnverifiedFallback = false;
         if (chosen == null && remoteUnavailable) {
-            for (SelfHostRouteReport report : reports) {
-                if (report.provenFromHere()) {
-                    chosen = report;
-                    unverifiedFallback = true;
-                    break;
-                }
-            }
+            chosen = unverifiedFallback(reports);
+            usedUnverifiedFallback = chosen != null;
         }
         selfHostRouteReports = List.copyOf(reports);
         if (chosen == null) {
             RSPLogger.detail("Self-host check: no self-hosted route passed. This is OK.");
             lastSelfHostCheck = reports.isEmpty() ? "failed: no self-hosted route could be set up."
                     : "failed: " + describeFailures(reports);
-            tearDownSelfHost(recheck);
+            tearDownSelfHost(selfHostApply(recheck, false).keepsDoneAndRemote());
             return false;
         }
         if (SAME_PORT_LABEL.equals(chosen.label())) closeUnusedSelfHostServer();
-        if (recheck) {
-            addSelfHostRoute(run, chosen.url(), chosen.label());
-        } else {
+        if (selfHostApply(recheck, true).resendsPack()) {
             commitSelfHost(run, chosen.url(), chosen.label());
+        } else {
+            addSelfHostRoute(run, chosen.url(), chosen.label());
         }
-        if (unverifiedFallback) {
+        if (usedUnverifiedFallback) {
             Logger.warn("magmaguy.com can't be reached, so the resource pack is self-hosted at " + chosen.url()
                     + " after this server downloaded it from that address. Players outside your network can't"
                     + " download it if the port isn't open to them.");
@@ -1281,6 +1348,15 @@ public class AutoHost {
         RSPLogger.detail("Self-host checks passed; using " + chosen.label() + " at " + chosen.url());
         lastSelfHostCheck = "passed, " + chosen.label() + " at " + chosen.url() + " (" + chosen.note() + ")";
         return true;
+    }
+
+    /** Whether a candidate host came from a proxy's server list and not from this server's own detection. */
+    private static boolean fromProxy(String candidate, List<String> listedCandidates, String detected) {
+        if (candidate == null || (detected != null && candidate.equalsIgnoreCase(detected.trim()))) return false;
+        for (String listed : listedCandidates) {
+            if (candidate.equalsIgnoreCase(listed)) return true;
+        }
+        return false;
     }
 
     /** Runs the three checks of {@link #tryVerifiedSelfHost} on one route. */
@@ -2152,9 +2228,13 @@ public class AutoHost {
                 return false;
             }
             selfPortUrl = url;
+            lastSelfHostServerFailure = null;
             return true;
         } catch (IOException e) {
-            Logger.warn("Self-host fallback failed: " + e.getMessage());
+            // A retry that hits the same failure again stays quiet; a new reason is reported.
+            String failure = String.valueOf(e.getMessage());
+            if (!failure.equals(lastSelfHostServerFailure)) Logger.warn("Self-host fallback failed: " + e.getMessage());
+            lastSelfHostServerFailure = failure;
             lastSelfHostCheck = "failed: could not start the pack web server" + formatOptionalDetail(e.getMessage()) + ".";
             return false;
         }
@@ -2173,8 +2253,9 @@ public class AutoHost {
      */
     private static void commitSelfHost(LifecycleRun run, String url, String label) {
         if (!run.active()) return;
-        selfHostedUrl = url;
+        // The label first: a reader that sees the new URL then sees its label too.
         primarySelfLabel = label;
+        selfHostedUrl = url;
         announceDelivery(run, SAME_PORT_LABEL.equals(label) ? "self-hosting on the Minecraft port" : "self-hosting", url);
         done = true;
         broadcastResourcePackSync(run);
@@ -2426,14 +2507,20 @@ public class AutoHost {
         return new int[]{current, proxyOffers.size(), proxyJavaDeliverySeen ? 1 : 0};
     }
 
-    /** The host the proxy's server list gives for this backend, or null when no proxy said so yet. */
-    public static String getProxyListedHost() {
-        return proxyListedHost;
+    /** The hosts proxies' server lists give for this backend, oldest first; empty before any proxy said so. */
+    public static List<String> getProxyListedHosts() {
+        return PROXY_ADDRESSES.hosts();
     }
 
     /** What the proxy last said about the check of its own port. */
     public static BackendAddressMessage.ProxyPort getProxyPortState() {
-        return proxyPortState;
+        return PROXY_ADDRESSES.portState();
+    }
+
+    /** Whether the latest self-host check of this lifecycle ran and found no route. */
+    public static boolean isSelfHostCheckFailed() {
+        String check = lastSelfHostCheck;
+        return check != null && check.startsWith("failed");
     }
 
     /** The port this backend's pack web server listens on, or -1 when none runs. */
@@ -2442,9 +2529,12 @@ public class AutoHost {
         return server == null ? -1 : server.port();
     }
 
-    /** When a failed self-host check runs again, or a negative value when none is planned. */
+    /** When a failed self-host check runs again, or a negative value when none will run. */
     public static long getNextSelfHostCheckMillis() {
-        return SELF_HOST_RECHECK.nextAttemptMillis();
+        LifecycleRun run = lifecycleRun;
+        long next = SELF_HOST_RECHECK.nextAttemptMillis();
+        boolean applies = run != null && run.active() && selfHostRecheckApplies(run);
+        return selfHostRetryPlanned(next >= 0, done, selfHostedUrl != null, applies) ? next : -1L;
     }
 
     public static List<PlayerHostRoutes.Entry> getPlayerAddressChecks() {

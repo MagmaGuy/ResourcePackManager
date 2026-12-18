@@ -19,18 +19,25 @@ final class SelfHostCandidates {
     private SelfHostCandidates() {
     }
 
+    /** {@link #fromProxies} with at most one proxy-listed host. */
+    static List<String> hosts(String configuredHost, String detectedHost, String proxyListed) {
+        return fromProxies(configuredHost, detectedHost, proxyListed == null ? List.of() : List.of(proxyListed));
+    }
+
     /**
      * @param configuredHost {@code selfHostExternalHost}; when set it is the only host, as the admin asked
      * @param detectedHost   the auto-detected public address, or null
-     * @param proxyListed    the host the proxy's server list gives for this backend, or null
+     * @param proxyListed    the hosts the proxies' server lists give for this backend, oldest first
      */
-    static List<String> hosts(String configuredHost, String detectedHost, String proxyListed) {
+    static List<String> fromProxies(String configuredHost, String detectedHost, List<String> proxyListed) {
         if (configuredHost != null && !configuredHost.isBlank()) return List.of(configuredHost.trim());
         List<String> hosts = new ArrayList<>();
         if (detectedHost != null && !AutoHost.isNonRoutableHost(detectedHost)) hosts.add(detectedHost.trim());
-        String listed = BackendAddressMessage.selfHostCandidate(proxyListed);
-        if (listed != null && hosts.stream().noneMatch(host -> host.toLowerCase(Locale.ROOT).equals(listed))) {
-            hosts.add(listed);
+        for (String host : proxyListed) {
+            String listed = BackendAddressMessage.selfHostCandidate(host);
+            if (listed != null && hosts.stream().noneMatch(known -> known.toLowerCase(Locale.ROOT).equals(listed))) {
+                hosts.add(listed);
+            }
         }
         return List.copyOf(hosts);
     }

@@ -126,8 +126,24 @@ public final class NetAddresses {
             if (first == 0x20 && (raw[1] & 0xff) == 0x01 && (raw[2] & 0xff) == 0x0d && (raw[3] & 0xff) == 0xb8) {
                 return false;                                        // documentation 2001:db8::/32
             }
+            // Tunnel prefixes carry an IPv4 address that decides where the traffic ends up.
+            if (first == 0x20 && (raw[1] & 0xff) == 0x02) {          // 6to4 2002::/16
+                return isPublic(ipv4(raw[2], raw[3], raw[4], raw[5]));
+            }
+            if (first == 0x20 && (raw[1] & 0xff) == 0x01 && raw[2] == 0 && raw[3] == 0) { // Teredo 2001::/32
+                return isPublic(ipv4(raw[4], raw[5], raw[6], raw[7]))
+                        && isPublic(ipv4((byte) ~raw[12], (byte) ~raw[13], (byte) ~raw[14], (byte) ~raw[15]));
+            }
             return (first & 0xe0) == 0x20;                           // global unicast 2000::/3
         }
         return false;
+    }
+
+    private static InetAddress ipv4(byte a, byte b, byte c, byte d) {
+        try {
+            return InetAddress.getByAddress(new byte[]{a, b, c, d});
+        } catch (UnknownHostException impossible) {
+            return null;
+        }
     }
 }

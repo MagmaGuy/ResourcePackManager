@@ -72,4 +72,28 @@ class BackendAddressMessageTest {
             assertNull(BackendAddressMessage.selfHostCandidate(skipped), skipped);
         }
     }
+
+    @Test
+    void tunnelAddressesThatCarryAPrivateIpv4AreNotPublic() {
+        // 6to4 2002:WWXX:YYZZ::/48 embeds the IPv4 address WW.XX.YY.ZZ.
+        assertNull(BackendAddressMessage.selfHostCandidate("2002:c0a8:0101::1"), "6to4 of 192.168.1.1");
+        assertNull(BackendAddressMessage.selfHostCandidate("2002:0a00:0001::1"), "6to4 of 10.0.0.1");
+        assertEquals("2002:c633:714::1", BackendAddressMessage.selfHostCandidate("2002:c633:714::1"),
+                "6to4 of the public 198.51.7.20");
+        // Teredo 2001:0::/32 carries the server IPv4 in bits 32-63 and the client IPv4, inverted, in the last 32.
+        assertEquals("2001:0:c633:714::3ff5:fefe", BackendAddressMessage.selfHostCandidate("2001:0:c633:714::3ff5:fefe"),
+                "Teredo with public server 198.51.7.20 and public client 192.10.1.1");
+        assertNull(BackendAddressMessage.selfHostCandidate("2001:0:c633:714::3f57:fefe"),
+                "Teredo client 192.168.1.1");
+        assertNull(BackendAddressMessage.selfHostCandidate("2001:0:0a00:0001::3e3c:f8f6"),
+                "Teredo server 10.0.0.1");
+    }
+
+    @Test
+    void internationalNamesAreCheckedInTheirAsciiForm() {
+        assertEquals("xn--bcher-kva.de", BackendAddressMessage.selfHostCandidate("bücher.de"));
+        assertEquals("xn--bcher-kva.de", BackendAddressMessage.selfHostCandidate("BÜCHER.de"));
+        assertNull(BackendAddressMessage.selfHostCandidate("bücher.lan"), "a private suffix stays private");
+        assertNull(BackendAddressMessage.selfHostCandidate("bücher"), "a single label stays private");
+    }
 }

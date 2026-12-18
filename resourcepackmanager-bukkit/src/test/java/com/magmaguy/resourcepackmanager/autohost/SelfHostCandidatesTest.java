@@ -46,6 +46,13 @@ class SelfHostCandidatesTest {
     }
 
     @Test
+    void everyHostTheProxiesListedIsTried() {
+        assertEquals(List.of("203.0.113.50", "198.51.7.20", "play.example.net"),
+                SelfHostCandidates.fromProxies(null, "203.0.113.50",
+                        List.of("198.51.7.20", "172.18.0.3", "play.example.net", "203.0.113.50")));
+    }
+
+    @Test
     void theSameHostIsCheckedOnce() {
         assertEquals(List.of("198.51.7.20"), SelfHostCandidates.hosts(null, "198.51.7.20", "198.51.7.20"));
         assertEquals(List.of("play.example.net"), SelfHostCandidates.hosts(null, "play.example.net", "PLAY.example.net"));
