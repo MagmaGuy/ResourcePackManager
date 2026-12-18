@@ -4,6 +4,7 @@ import com.magmaguy.resourcepackmanager.http.NetworkKeyResolver;
 import com.magmaguy.resourcepackmanager.http.PackHttpServer;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -296,6 +297,7 @@ public final class ProxyStatusRenderer {
             line.accept("&7  Players are offered the pack on the address they joined with once that address");
             line.accept("&7  passes its check (Player addresses below). An address that fails means the front-end");
             line.accept("&7  there does not pass web (HTTP) requests on; those players get their backend's route.");
+            renderFailedJoinAddresses(line);
         } else if (javaDelivery.publicCheck() == null) {
             line.accept("&7Outside check: &8(not run yet)");
         } else {
@@ -336,6 +338,35 @@ public final class ProxyStatusRenderer {
         line.accept("&7Player addresses: &a" + confirmed + " confirmed&7, " + rejected
                 + " not used &8(not confirmed as leading to this proxy)&7; offers sent: " + javaDelivery.offersSent());
         line.accept("");
+    }
+
+    /** Most join addresses listed by name when their check failed behind a front-end. */
+    static final int FAILED_ADDRESSES_SHOWN = 3;
+
+    /**
+     * Behind a front-end the join address is the only route on this proxy's port, so an address
+     * that failed is named with its reason and the two ways to fix it.
+     */
+    private void renderFailedJoinAddresses(Consumer<String> line) {
+        List<com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes.Entry> failed = new ArrayList<>();
+        for (var entry : javaDelivery.addresses()) {
+            if (entry.trust() == com.magmaguy.resourcepackmanager.http.delivery.PlayerHostRoutes.Trust.UNTRUSTED) {
+                failed.add(entry);
+            }
+        }
+        if (failed.isEmpty()) return;
+        failed.sort((a, b) -> Long.compare(b.atMillis(), a.atMillis()));
+        line.accept("&e⚠ Join addresses that failed their check, so this proxy does not serve the pack on them:");
+        for (var entry : failed.subList(0, Math.min(FAILED_ADDRESSES_SHOWN, failed.size()))) {
+            line.accept("&7  &f" + entry.address().authority() + "&7: " + entry.detail());
+        }
+        if (failed.size() > FAILED_ADDRESSES_SHOWN) {
+            line.accept("&7  and " + (failed.size() - FAILED_ADDRESSES_SHOWN) + " more");
+        }
+        line.accept("&7  Fix: have the front-end pass web (HTTP) requests on to this port, with the PROXY header.");
+        line.accept("&7  If it only passes Minecraft, let each backend serve its own pack: set selfHostExternalHost");
+        line.accept("&7  on the backend to an address that reaches its self-host port, and open that port");
+        line.accept("&7  (/rspm status on the backend says how).");
     }
 
     // ---- helpers ----
