@@ -55,8 +55,25 @@ final class DuplicateTexturesInMixTest {
         }
     }
 
+    /** Sharing is switched off (see {@link DuplicateTextures#ENABLED}): the optimised archive keeps every copy. */
+    @Test
+    void optimizedArchiveKeepsEveryCopyWhileSharingIsOff() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(DuplicateTextures.ENABLED);
+        MixOutput output = mix("optimized-unshared", true);
+
+        try (ZipFile zip = new ZipFile(output.mergedZip())) {
+            assertNotNull(zip.getEntry(KEPT));
+            assertNotNull(zip.getEntry(COPY), "the second copy is published as the pack shipped it");
+            assertEquals("fmm:entity/goblin_b/skin", textureOf(zip, MODEL_B));
+            String atlas = new String(read(zip, "assets/minecraft/atlases/blocks.json"), StandardCharsets.UTF_8);
+            assertTrue(atlas.contains("goblin_b/skin"), "the atlas still lists the copy: " + atlas);
+        }
+    }
+
     @Test
     void optimizedArchiveHoldsOneCopyAndBothModelsUseIt() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(DuplicateTextures.ENABLED,
+                "duplicate-texture sharing is switched off; see DuplicateTextures.ENABLED");
         MixOutput output = mix("optimized", true);
 
         try (ZipFile zip = new ZipFile(output.mergedZip())) {

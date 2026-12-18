@@ -51,6 +51,18 @@ import java.util.regex.Pattern;
  * holds count.</p>
  */
 public final class DuplicateTextures {
+    /**
+     * Whether the published Java pack shares duplicate textures. Off: the plan below puts one texture's name in the
+     * place of another's in models and atlases, and equal bytes do not make two names interchangeable. A name also
+     * decides which atlases a sprite is in (an item model whose layers end up in two atlases does not bake), a file
+     * can be in the pack under a name the client rejects, and special item renderers, registries and the server
+     * can name a texture without any file in the pack saying so. An independent review kept finding such cases.
+     * The step is to come back narrower: only for textures a known producer owns, such as FreeMinecraftModels'
+     * entity skins, and by pointing the copy's {@code single} source at the kept file under the copy's own sprite
+     * name, so that no model and no sprite name changes.
+     */
+    public static final boolean ENABLED = false;
+
     private static final Pattern TEXTURE = Pattern.compile("assets/([^/]+)/textures/(.+)\\.png");
     private static final Pattern MODEL = Pattern.compile("(?:[^/]+/)?assets/[^/]+/models/.+\\.json");
     private static final Pattern ATLAS = Pattern.compile("(?:[^/]+/)?assets/[^/]+/atlases/[^/]+\\.json");

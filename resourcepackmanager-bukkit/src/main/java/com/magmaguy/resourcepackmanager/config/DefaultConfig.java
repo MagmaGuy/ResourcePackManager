@@ -163,11 +163,10 @@ public class DefaultConfig extends ConfigurationFile {
         optimizeResourcePack = ConfigurationEngine.setBoolean(
                 List.of(
                         "Makes the Java and Bedrock resource packs smaller to download without changing how anything",
-                        "looks or sounds. Textures are recompressed with every pixel kept, a texture several models",
-                        "carry a copy of is included once, and the zip carries less bookkeeping per file. In the",
-                        "Bedrock pack, item models and animations that are the same are stored once and the files",
-                        "carry no layout whitespace. FreeMinecraftModels model parts, which only armor stands wear,",
-                        "share one plain inventory icon there instead of one picture each.",
+                        "looks or sounds. Textures are recompressed with every pixel kept and the zip carries less",
+                        "bookkeeping per file. In the Bedrock pack, item models and animations that are the same are",
+                        "stored once and the files carry no layout whitespace. FreeMinecraftModels model parts, which",
+                        "only armor stands wear, share one plain inventory icon there instead of one picture each.",
                         "Changing this setting changes the packs once, so players download them one more time."),
                 fileConfiguration, "optimizeResourcePack", true);
         compressSounds = ConfigurationEngine.setBoolean(

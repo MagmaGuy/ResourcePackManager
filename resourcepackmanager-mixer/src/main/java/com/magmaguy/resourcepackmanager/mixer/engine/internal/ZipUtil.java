@@ -151,7 +151,7 @@ public final class ZipUtil {
         // write syscalls. Buffering is pure overhead removal; it cannot change the bytes.
         Path rewrites = null;
         try {
-            if (optimized) {
+            if (optimized && com.magmaguy.resourcepackmanager.mixer.optimize.DuplicateTextures.ENABLED) {
                 rewrites = Files.createTempDirectory("rspm-rewrites-");
                 entries = shareDuplicateTextures(entries, rewrites);
                 checkCancelled(cancellationRequested);
