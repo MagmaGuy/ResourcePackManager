@@ -556,6 +556,7 @@ public class AutoHost {
      * network's key, or meant for another player, is dropped.
      */
     public static void acceptProxyRoute(Player player, String payload) {
+        if (!acceptsProxyRoutes(DefaultConfig.isAutoHost(), DefaultConfig.isSelfHostForce())) return;
         UUID id = player.getUniqueId();
         String key = NetworkMode.getNetworkKey();
         if (key == null || key.isBlank()) {
@@ -581,6 +582,14 @@ public class AutoHost {
         proxyJavaDeliverySeen = true;
         proxyOffers.put(id, offer);
         if (awaitingPack.contains(id) && player.isOnline()) sendResourcePack(player);
+    }
+
+    /**
+     * Whether this backend sends Java packs and so keeps the proxy's offers. Matches where the plugin registers
+     * the quit listener that forgets them; with Java delivery off an offer would never be used or removed.
+     */
+    static boolean acceptsProxyRoutes(boolean autoHost, boolean selfHostForce) {
+        return autoHost || selfHostForce;
     }
 
     /** Offers that arrived before this backend had a key to check them with, as received. */

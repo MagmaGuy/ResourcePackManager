@@ -44,6 +44,15 @@ class AutoHostRoutingTest {
     }
 
     @Test
+    void proxyOffersAreKeptOnlyWhereThisBackendSendsJavaPacks() {
+        // Exactly where PlayerManager, whose quit handler drops them, is registered.
+        assertFalse(AutoHost.acceptsProxyRoutes(false, false),
+                "with Java delivery off nothing would ever remove a stored offer");
+        assertTrue(AutoHost.acceptsProxyRoutes(true, false));
+        assertTrue(AutoHost.acceptsProxyRoutes(false, true));
+    }
+
+    @Test
     void teardownClosesTheServerOnlyOutsideNetworkMode() {
         assertTrue(AutoHost.shouldCloseServerOnTeardown(false),
                 "Standalone teardown must release the speculative HTTP listener");
