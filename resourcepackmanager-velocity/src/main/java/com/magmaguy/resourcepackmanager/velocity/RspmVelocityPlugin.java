@@ -33,7 +33,7 @@ import java.nio.file.Path;
 @Plugin(
         id = "resourcepackmanager",
         name = "ResourcePackManager",
-        version = "2.4.17",
+        version = "2.4.18",
         description = "Network-side companion to ResourcePackManager. Serves each backend's Java pack on the proxy's port and delivers the merged pack to Bedrock clients via Geyser.",
         authors = {"MagmaGuy"},
         dependencies = {
