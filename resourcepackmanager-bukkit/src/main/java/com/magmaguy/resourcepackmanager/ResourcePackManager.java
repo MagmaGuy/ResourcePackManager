@@ -218,7 +218,16 @@ public class ResourcePackManager extends JavaPlugin {
         // cheap to register unconditionally and stays silent otherwise.
         Bukkit.getPluginManager().registerEvents(
                 new com.magmaguy.resourcepackmanager.network.ProxyLinkWarningListener(), this);
+        com.magmaguy.magmacore.nightbreak.NightbreakSetup.notice("Pack hosting unavailable",
+                "Players cannot receive a pack from this server. Check the hosting report and review the configured address.",
+                "Show delivery report", player -> player.hasPermission("resourcepackmanager.*")
+                        && (DefaultConfig.isAutoHost() || DefaultConfig.isSelfHostForce())
+                        && AutoHost.getSelfHostedUrl() == null && AutoHost.getRspUUID() == null
+                        && (AutoHost.isDone() || AutoHost.isRemoteUploadRejected()),
+                player -> player.performCommand("rspm status"));
         com.magmaguy.magmacore.nightbreak.NightbreakSetup.notice("Bedrock proxy missing ResourcePackManager",
+                "Bedrock players cannot receive packs. Install the proxy extension on your proxy and restart it.",
+                "Show installation steps",
                 player -> player.isOp() && com.magmaguy.resourcepackmanager.network.ProxyLinkWarning.bedrockProxyLinkMissing(),
                 com.magmaguy.resourcepackmanager.network.ProxyLinkWarning::warnPlayer);
 
@@ -237,6 +246,20 @@ public class ResourcePackManager extends JavaPlugin {
                 NIGHTBREAK_PLUGIN_SPEC,
                 player -> NightbreakSetupControls.openPluginSetupShell(this, player, NIGHTBREAK_PLUGIN_SPEC),
                 sender -> ReloadCommand.reloadPlugin(sender));
+        commandManager.registerCommand(new com.magmaguy.magmacore.command.AdvancedCommand(java.util.List.of()) {
+            {
+                setPermission("resourcepackmanager.*");
+                setUsage("/rspm");
+                setDescription("Open ResourcePackManager or show status from console.");
+                setSenderType(com.magmaguy.magmacore.command.SenderType.ANY);
+            }
+
+            @Override
+            public void execute(com.magmaguy.magmacore.command.CommandData data) {
+                if (!com.magmaguy.magmacore.nightbreak.NightbreakSetup.openGuide(data.getCommandSender(), false))
+                    new StatusCommand().execute(data);
+            }
+        });
         commandManager.registerCommand(new ReloadCommand());
         commandManager.registerCommand(new VerboseLoggingCommand());
         commandManager.registerCommand(new DataComplianceRequestCommand());
