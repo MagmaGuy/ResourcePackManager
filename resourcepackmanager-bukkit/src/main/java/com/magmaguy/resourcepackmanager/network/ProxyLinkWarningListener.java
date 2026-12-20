@@ -2,12 +2,11 @@ package com.magmaguy.resourcepackmanager.network;
 
 import com.magmaguy.easyminecraftgoals.thirdparty.BedrockChecker;
 
-import com.magmaguy.resourcepackmanager.ResourcePackManager;
+import com.magmaguy.magmacore.nightbreak.NightbreakSetup;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
-import org.bukkit.scheduler.BukkitRunnable;
 
 /**
  * Re-surfaces the {@link ProxyLinkWarning} to operators as they connect, so
@@ -33,27 +32,7 @@ public class ProxyLinkWarningListener implements Listener {
             ProxyLinkWarning.noteBedrockBehindUnlinkedProxy();
         }
 
-        if (!ProxyLinkWarning.bedrockProxyLinkMissing()) return;
-        boolean bedrock = BedrockChecker.isBedrock(player);
-        // Ops always get it; a joining Bedrock player is the live symptom, so
-        // warn an online op then too even if that Bedrock player is not one.
-        if (!player.isOp() && !bedrock) return;
-        final Player recipient = player.isOp() ? player : firstOnlineOpOrNull();
-        if (recipient == null) return;
-        new BukkitRunnable() {
-            @Override
-            public void run() {
-                if (!recipient.isOnline()) return;
-                if (!ProxyLinkWarning.bedrockProxyLinkMissing()) return;
-                ProxyLinkWarning.warnPlayer(recipient);
-            }
-        }.runTaskLater(ResourcePackManager.plugin, 60L);
-    }
-
-    private static Player firstOnlineOpOrNull() {
-        return ResourcePackManager.plugin.getServer().getOnlinePlayers().stream()
-                .filter(Player::isOp)
-                .findFirst()
-                .orElse(null);
+        if (ProxyLinkWarning.bedrockProxyLinkMissing() && BedrockChecker.isBedrock(player))
+            NightbreakSetup.refreshNotices();
     }
 }

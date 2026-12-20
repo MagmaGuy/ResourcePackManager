@@ -61,17 +61,6 @@ public class ResourcePackManager extends JavaPlugin {
         return getFile();
     }
 
-    /**
-     * Covers the /reload case: ops already online get no fresh join event, so
-     * re-surface the proxy-missing-RSPM banner to any online op directly.
-     */
-    private void warnOnlineOpsIfProxyLinkMissing() {
-        if (!com.magmaguy.resourcepackmanager.network.ProxyLinkWarning.bedrockProxyLinkMissing()) return;
-        getServer().getOnlinePlayers().stream()
-                .filter(org.bukkit.entity.Player::isOp)
-                .forEach(com.magmaguy.resourcepackmanager.network.ProxyLinkWarning::warnPlayer);
-    }
-
     @Override
     public void onEnable() {
         Bukkit.getLogger().info("\n" +
@@ -224,12 +213,14 @@ public class ResourcePackManager extends JavaPlugin {
 
         initializationContext.step("Event Listeners");
         // The pack delivery listeners are registered in onEnable, before the saved pack is published.
-        Bukkit.getPluginManager().registerEvents(new ItemsAdderWarningListener(), this);
+        ItemsAdderWarningListener.register();
         // Self-gates on the proxy-missing-RSPM + Bedrock condition, so it is
         // cheap to register unconditionally and stays silent otherwise.
         Bukkit.getPluginManager().registerEvents(
                 new com.magmaguy.resourcepackmanager.network.ProxyLinkWarningListener(), this);
-        warnOnlineOpsIfProxyLinkMissing();
+        com.magmaguy.magmacore.nightbreak.NightbreakSetup.notice("Bedrock proxy missing ResourcePackManager",
+                player -> player.isOp() && com.magmaguy.resourcepackmanager.network.ProxyLinkWarning.bedrockProxyLinkMissing(),
+                com.magmaguy.resourcepackmanager.network.ProxyLinkWarning::warnPlayer);
 
         initializationContext.step("Geyser Bridge");
         GeyserBridgeInstaller.register();

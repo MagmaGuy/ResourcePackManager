@@ -1,51 +1,26 @@
 package com.magmaguy.resourcepackmanager.itemsadder;
 
 import com.magmaguy.magmacore.util.ChatColorConverter;
-import com.magmaguy.resourcepackmanager.ResourcePackManager;
+import com.magmaguy.magmacore.nightbreak.NightbreakSetup;
 import net.md_5.bungee.api.chat.ClickEvent;
 import net.md_5.bungee.api.chat.ComponentBuilder;
 import net.md_5.bungee.api.chat.HoverEvent;
 import net.md_5.bungee.api.chat.TextComponent;
 import net.md_5.bungee.api.chat.hover.content.Text;
 import org.bukkit.entity.Player;
-import org.bukkit.event.EventHandler;
-import org.bukkit.event.Listener;
-import org.bukkit.event.player.PlayerJoinEvent;
-import org.bukkit.scheduler.BukkitRunnable;
 
-/**
- * Listens for OP player joins and warns them if ItemsAdder needs configuration.
- */
-public class ItemsAdderWarningListener implements Listener {
-
-    @EventHandler
-    public void onPlayerJoin(PlayerJoinEvent event) {
-        Player player = event.getPlayer();
-
-        // Only warn OP players
-        if (!player.isOp()) return;
-
-        // Check if this player has dismissed the warning
-        if (ItemsAdderDismissedConfig.hasDismissed(player.getUniqueId())) return;
-
-        // Check if ItemsAdder needs configuration
-        if (!ItemsAdderDetector.needsConfiguration()) return;
-
-        // Delay the warning slightly to let the player fully join
-        new BukkitRunnable() {
-            @Override
-            public void run() {
-                if (!player.isOnline()) return;
-
-                sendWarning(player);
-            }
-        }.runTaskLater(ResourcePackManager.plugin, 60L); // 3 seconds after join
+/** Contributes a single item to the shared admin overview. */
+public class ItemsAdderWarningListener {
+    public static void register() {
+        NightbreakSetup.notice("Configure ItemsAdder", player -> player.isOp()
+                && !ItemsAdderDismissedConfig.hasDismissed(player.getUniqueId())
+                && ItemsAdderDetector.needsConfiguration(), ItemsAdderWarningListener::sendWarning);
     }
 
     /**
      * Send the warning title and chat message to the player.
      */
-    private void sendWarning(Player player) {
+    private static void sendWarning(Player player) {
         // Send title/subtitle
         player.sendTitle(
                 ChatColorConverter.convert("&c&lItemsAdder Detected"),
