@@ -79,7 +79,7 @@ import java.util.zip.ZipFile;
  * the {@link BedrockConverterContext}.</p>
  */
 public class BedrockConversion {
-    public static final String OUTPUT_REVISION = "fmm-bones-map-under-bone-carrier-v1";
+    public static final String OUTPUT_REVISION = "fmm-dismount-hints-v1";
     /** Revision of the optimizeResourcePack passes; bump it when they can make different bytes. */
     public static final String COMPACT_REVISION = "compact-v2";
 

@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 public final class BedrockEntityBundleImporter {
@@ -37,6 +38,7 @@ public final class BedrockEntityBundleImporter {
     private static final int GEYSER_PATH_WARNING_LENGTH = 80;
     private static final String ENTITY_TEXTURE_PREFIX = "textures/entity/";
     private static final String ENTITY_MODEL_PREFIX = "models/entity/";
+    private static final Pattern FMM_ENTITY = Pattern.compile("entity/([a-z0-9._-]+)\\.entity\\.json");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
 
     private static final Set<String> ALLOWED_TOP_LEVEL = Set.of(
@@ -106,6 +108,8 @@ public final class BedrockEntityBundleImporter {
 
         Map<String, String> pathRewrites = buildLongPathRewrites(bundleRoot, sources);
         Map<String, String> referenceRewrites = buildReferenceRewrites(pathRewrites);
+        boolean fmm = "freeminecraftmodels".equals(bundleRoot.getParent().getFileName().toString());
+        StringBuilder dismountHints = new StringBuilder();
 
         for (Path source : sources) {
             if (isCancelled(cancellationRequested)) return copied.get();
@@ -149,9 +153,30 @@ public final class BedrockEntityBundleImporter {
             } finally {
                 Files.deleteIfExists(temporary);
             }
+            // FMM exports entity/<modelId>.entity.json and any model can be summoned as a mount.
+            // Bedrock looks up the original entity identifier even when Geyser needs a shorter file path.
+            if (fmm && relativeName.startsWith("entity/")) {
+                var match = FMM_ENTITY.matcher(relativeName);
+                if (match.matches()) dismountHints.append("action.hint.exit.freeminecraftmodels:")
+                        .append(match.group(1)).append("=Sneak to dismount\n");
+            }
             copied.incrementAndGet();
         }
+        if (!dismountHints.isEmpty()) {
+            Path texts = Files.createDirectories(bedrockPackRoot.resolve("texts"));
+            writeText(texts.resolve("en_US.lang"), dismountHints.toString());
+            writeText(texts.resolve("languages.json"), "[\"en_US\"]\n");
+        }
         return copied.get();
+    }
+
+    private static void writeText(Path destination, String content) throws IOException {
+        if (Files.exists(destination)) {
+            if (!Files.readString(destination).equals(content))
+                throw new IOException("Conflicting Bedrock entity bundle output " + destination);
+            return;
+        }
+        Files.writeString(destination, content, java.nio.file.StandardOpenOption.CREATE_NEW);
     }
 
     private static Map<String, String> buildLongPathRewrites(Path bundleRoot, List<Path> sources) {
