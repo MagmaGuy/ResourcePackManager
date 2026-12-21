@@ -2,6 +2,7 @@ package com.magmaguy.resourcepackmanager.autohost;
 
 import com.magmaguy.easyminecraftgoals.thirdparty.BedrockChecker;
 
+import com.magmaguy.magmacore.nightbreak.NightbreakSetup;
 import com.magmaguy.magmacore.util.Logger;
 import com.magmaguy.resourcepackmanager.ResourcePackManager;
 import com.magmaguy.resourcepackmanager.bedrock.BedrockConversion;
@@ -517,6 +518,8 @@ public class AutoHost {
      */
     public static void scheduleJoinSend(Player player) {
         UUID id = player.getUniqueId();
+        if ((DefaultConfig.isAutoHost() || DefaultConfig.isSelfHostForce()) && !BedrockChecker.isBedrock(player))
+            NightbreakSetup.packModels(player, false);
         cancelJoinTask(id);
         DELIVERY.newSession(id);
         joinSendDeferred.remove(id);
@@ -757,7 +760,13 @@ public class AutoHost {
         // Ignore reports for other plugins' packs (we tag ours with RESOURCE_PACK_UUID).
         UUID packId = event.getID();
         if (packId != null && !packId.equals(RESOURCE_PACK_UUID)) return;
-        DELIVERY.status(id, event.getStatus().name());
+        String status = event.getStatus().name();
+        DELIVERY.status(id, status);
+        switch (status) {
+            case "SUCCESSFULLY_LOADED" -> NightbreakSetup.packModels(player, true);
+            case "DECLINED", "FAILED_DOWNLOAD", "FAILED_RELOAD", "INVALID_URL", "DISCARDED" ->
+                    NightbreakSetup.packModels(player, false);
+        }
     }
 
     /**
