@@ -13,9 +13,12 @@ import org.geysermc.geyser.api.entity.property.type.GeyserBooleanEntityProperty;
 import org.geysermc.geyser.api.entity.property.type.GeyserFloatEntityProperty;
 import org.geysermc.geyser.api.entity.property.type.GeyserIntEntityProperty;
 import org.geysermc.geyser.api.entity.type.GeyserEntity;
+import org.geysermc.geyser.api.event.bedrock.SessionInitializeEvent;
+import org.geysermc.geyser.api.event.bedrock.SessionLoadResourcePacksEvent;
 import org.geysermc.geyser.api.event.java.ServerSpawnEntityEvent;
 import org.geysermc.geyser.api.event.lifecycle.GeyserDefineEntitiesEvent;
 import org.geysermc.geyser.api.event.lifecycle.GeyserDefineEntityPropertiesEvent;
+import org.geysermc.geyser.api.event.lifecycle.GeyserDefineResourcePacksEvent;
 import org.geysermc.geyser.api.extension.Extension;
 import org.geysermc.geyser.api.extension.ExtensionLogger;
 import org.geysermc.geyser.api.util.Identifier;
@@ -77,6 +80,7 @@ import java.util.zip.ZipFile;
 public class RspmGeyserBridgeCore {
     public static final int MAX_PROPERTY_VALUE = 1_000_000;
     public static final int MIN_PROPERTY_VALUE = -1_000_000;
+    static final int BEDROCK_26_70 = 2259; // Shared by 26.70 and 26.71.
 
     private static final List<Path> BEDROCK_PACK_PATHS = List.of(
             // Velocity's default data directory is lowercase.
@@ -143,6 +147,19 @@ public class RspmGeyserBridgeCore {
                 event -> extension.guarded(() -> onDefineEntityProperties(event)));
         extension.eventBus().subscribe(ServerSpawnEntityEvent.class,
                 event -> extension.guarded(() -> onServerSpawnEntity(event)));
+        // Login can be too late. Geyser may start the Bedrock world before Java authentication.
+        extension.eventBus().subscribe(SessionInitializeEvent.class, event -> {
+            if (event.connection() instanceof GeyserSession session && session.protocolVersion() == BEDROCK_26_70) {
+                try {
+                    VoxelShapeFallback.install(session.getUpstream().getSession().getPeer().getChannel().pipeline());
+                } catch (RuntimeException | LinkageError failure) {
+                    logger().warning("Could not install the Bedrock 26.70 voxel registry fallback: " + failure);
+                }
+            }
+        });
+        var sounds = new GeyserSoundFallback(extension);
+        extension.eventBus().subscribe(GeyserDefineResourcePacksEvent.class, sounds::prepare);
+        extension.eventBus().subscribe(SessionLoadResourcePacksEvent.class, sounds::register);
         versionedEventsSubscribed = true;
     }
 
