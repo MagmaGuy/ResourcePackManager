@@ -888,6 +888,9 @@ public class AutoHost {
         // The routes 404 cleanly until the underlying files appear.
         if (networkModeActive) {
             startBackendHttpServerIfNeeded(run);
+            // Direct proxy delivery needs the local key too. Resolve it and report an unlinked
+            // backend at startup even when no relay or registry task will run.
+            NetworkMode.getNetworkKey();
             startBedrockRelayUploadTask(run);
         }
 
