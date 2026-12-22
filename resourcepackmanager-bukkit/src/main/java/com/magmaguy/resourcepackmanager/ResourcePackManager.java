@@ -224,8 +224,7 @@ public class ResourcePackManager extends JavaPlugin {
                 "Players cannot receive a pack from this server. Check the hosting report and review the configured address.",
                 "Show delivery report", player -> player.hasPermission("resourcepackmanager.*")
                         && (DefaultConfig.isAutoHost() || DefaultConfig.isSelfHostForce())
-                        && AutoHost.getSelfHostedUrl() == null && AutoHost.getRspUUID() == null
-                        && (AutoHost.isDone() || AutoHost.isRemoteUploadRejected()),
+                        && AutoHost.isPackUndeliverable(player),
                 player -> player.performCommand("rspm status"));
         com.magmaguy.magmacore.nightbreak.NightbreakSetup.notice("Bedrock proxy missing ResourcePackManager",
                 "Bedrock players cannot receive packs. Install the proxy extension on your proxy and restart it.",

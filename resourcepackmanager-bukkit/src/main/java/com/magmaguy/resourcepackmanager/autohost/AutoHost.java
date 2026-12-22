@@ -2016,12 +2016,12 @@ public class AutoHost {
             String networkKey = NetworkMode.getNetworkKey();
             if (relayClient == null || id == null || networkKey == null || networkKey.isBlank()) return false;
 
-            if (!DefaultConfig.isRemoteHosting()) {
-                // Port discovery needs only the internal listener, never a pack, mappings or relay deletes.
-                PackHttpServer server = selfHostServer;
-                if (server != null) announceBackendEndpoint(relayClient, networkKey, server.port());
-                return true;
-            }
+            // The proxy fetches the Java pack and plugin updates from this port too, so announcing it
+            // needs only the internal listener, never Bedrock output, mappings or relay deletes.
+            PackHttpServer server = selfHostServer;
+            if (server != null) announceBackendEndpoint(relayClient, networkKey, server.port());
+            if (!DefaultConfig.isRemoteHosting()) return true;
+            if (!run.active() || requestedGeneration != BEDROCK_PUBLICATION_GENERATION.get()) return false;
 
             if (!bedrockPublicationAuthorized) {
                 run.relayReceipts().clear();
@@ -2041,10 +2041,6 @@ public class AutoHost {
                         retry = !deletion.confirmed() && deletion.retryable();
                     }
                 } else {
-                    PackHttpServer server = selfHostServer;
-                    if (server != null) announceBackendEndpoint(relayClient, networkKey, server.port());
-                    if (!run.active() || requestedGeneration != BEDROCK_PUBLICATION_GENERATION.get()) return false;
-
                     try {
                         // The ZIP embeds the complete set manifest and is uploaded
                         // last as the commit artifact. Until it changes, a new
@@ -2142,8 +2138,7 @@ public class AutoHost {
     private static void warnPackNotReady(Player player) {
         // A pack over the automatic hosting limit is never uploaded, so only working self-hosting
         // can deliver it and no amount of waiting will.
-        LifecycleRun run = lifecycleRun;
-        boolean blocked = run != null && run.remoteUploadRejected().get() && selfHostedUrl == null;
+        boolean blocked = isRemoteUploadRejected() && selfHostedUrl == null;
         // Operator-facing: loud console banner so it's hard to miss.
         Logger.warn("=====================================================================");
         Logger.warn("⚠  RSPM: '" + player.getName() + "' joined before the resource pack is ready.");
@@ -2325,6 +2320,11 @@ public class AutoHost {
             }
             selfPortUrl = url;
             lastSelfHostServerFailure = null;
+            if (NetworkMode.isActive()) {
+                // The port was taken when the plugin started. The proxy uses the same server.
+                registerBedrockOutputRoutes(server);
+                requestRelayReconcile(run, BEDROCK_PUBLICATION_GENERATION.get());
+            }
             return true;
         } catch (IOException e) {
             // A retry that hits the same failure again stays quiet; a new reason is reported.
@@ -2405,13 +2405,13 @@ public class AutoHost {
             // Bedrock players will not get its content in the merged pack.
             Logger.warn("[ERROR] Backend HTTP server failed to bind on port " + port
                     + ": " + e.getMessage());
-            Logger.warn("[ERROR] This backend's Bedrock resource pack will NOT reach the proxy directly.");
+            Logger.warn("[ERROR] The proxy gets no packs from this backend, neither directly nor through magmaguy.com.");
             Logger.warn("[ERROR] If another process is using port " + port + ", set selfHostPort to a different value");
             Logger.warn("[ERROR] in plugins/ResourcePackManager/config.yml, OR change networkHttpOffset-v2 to push");
-            Logger.warn("[ERROR] the auto-derived port away from the collision.");
-            // The relay-upload path can still deliver Bedrock output through magmaguy.com
-            // if direct backend HTTP is impossible, but the local server should bind cleanly
-            // for the fastest same-host/same-network path.
+            Logger.warn("[ERROR] the auto-derived port away from the collision (then change network-http-offset-v2");
+            Logger.warn("[ERROR] on the proxy too). Restart this server afterwards.");
+            // The relay cannot stand in: a proxy uses relay files only for a backend it knows by
+            // its port announcement, and there is no port to announce.
         }
     }
 
@@ -2574,6 +2574,12 @@ public class AutoHost {
     public static boolean isRemoteUploadRejected() {
         LifecycleRun run = lifecycleRun;
         return run != null && run.remoteUploadRejected().get();
+    }
+
+    /** Whether this player cannot be sent the pack and waiting does not help: magmaguy.com refuses its size and nothing else serves it. */
+    public static boolean isPackUndeliverable(Player player) {
+        String sha1 = Mix.getFinalSHA1();
+        return sha1 != null && isRemoteUploadRejected() && routesFor(player.getUniqueId(), sha1).isEmpty();
     }
 
     public static List<ClientDeliveries.RouteStats> getClientRouteStats() {
