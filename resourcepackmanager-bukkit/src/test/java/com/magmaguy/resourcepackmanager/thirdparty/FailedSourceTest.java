@@ -153,14 +153,98 @@ final class FailedSourceTest {
         for (int tick = 0; tick < 5; tick++) server.asyncTimer.run();
         assertTrue(server.asyncTasks.isEmpty(), "not asked again at once");
 
-        Field lastDownload = ThirdPartyResourcePack.class.getDeclaredField("lastDownloadNanos");
-        lastDownload.setAccessible(true);
-        lastDownload.setLong(pack, System.nanoTime() - java.util.concurrent.TimeUnit.MINUTES.toNanos(6));
+        rewind(pack, "lastAttemptNanos");
         server.asyncTimer.run();
         assertEquals(1, server.asyncTasks.size());
         server.asyncTasks.poll().run();
         runUntilMerged();
         assertEquals("back", merged("broken.txt"));
+    }
+
+    @Test
+    void anEmptiedFolderKeepsItsLastGoodCopy() throws Exception {
+        for (boolean cluster : new boolean[]{false, true}) {
+            String name = cluster ? "Cluster" : "Folder";
+            Path pack = plugins.resolve(name + "/resource_pack/" + (cluster ? "part/assets" : "assets"));
+            Path file = Files.createDirectories(pack).resolve(name + ".txt");
+            Files.writeString(file, "first");
+            ThirdPartyResourcePack source = new ThirdPartyResourcePack(name, name + "/resource_pack", null, false, cluster, null);
+            runUntilMerged();
+            String entry = "assets/" + name + ".txt";
+            assertEquals("first", merged(entry), server.warnings::toString);
+
+            // The folders stay, as after a clean-up that a plugin did not finish.
+            Files.delete(file);
+            rewind(source, "lastObservationNanos");
+            runUntilMerged();
+            assertEquals("first", merged(entry), server.warnings::toString);
+
+            Files.writeString(file, "second");
+            rewind(source, "lastObservationNanos");
+            runUntilMerged();
+            assertEquals("second", merged(entry), server.warnings::toString);
+        }
+    }
+
+    @Test
+    void aZipWithADamagedEntryDoesNotReplaceTheLastGoodCopy() throws Exception {
+        Path source = plugins.resolve("Broken/pack.zip");
+        zip(source, "broken.txt", "first");
+        good();
+        new ThirdPartyResourcePack("Broken", "Broken/pack.zip", null, true, false, null);
+        runUntilMerged();
+
+        // The file list is intact, so the zip opens; the content of broken.txt cannot be unpacked.
+        byte[] damaged = zip("broken.txt", "second");
+        int content = new String(damaged, java.nio.charset.StandardCharsets.ISO_8859_1).indexOf("broken.txt") + "broken.txt".length();
+        java.util.Arrays.fill(damaged, content, content + 4, (byte) 0xFF);
+        Files.write(source, damaged);
+        runUntilMerged();
+        assertEquals("good", merged("good.txt"));
+        assertEquals("first", merged("broken.txt"), server.warnings::toString);
+    }
+
+    /** The file itself never changes here, so only another attempt can show that the obstacle is gone. */
+    @Test
+    void aLocalPackThatCouldNotBeCopiedIsMergedOnceItCan() throws Exception {
+        zip(plugins.resolve("Broken/pack.zip"), "broken.txt", "local");
+        Path obstacle = Files.createDirectories(plugins.resolve("ResourcePackManager/mixer/Broken_resource_pack.zip"));
+        Files.writeString(obstacle.resolve("in-the-way.txt"), "x");
+        good();
+        ThirdPartyResourcePack pack = new ThirdPartyResourcePack("Broken", "Broken/pack.zip", null, true, false, null);
+        runUntilMerged();
+        assertEquals("good", merged("good.txt"));
+        assertNull(merged("broken.txt"));
+
+        Files.delete(obstacle.resolve("in-the-way.txt"));
+        Files.delete(obstacle);
+        for (int tick = 0; tick < 5; tick++) server.asyncTimer.run();
+        assertTrue(server.asyncTasks.isEmpty(), "not tried again at once");
+        rewind(pack, "lastAttemptNanos");
+        runUntilMerged();
+        assertEquals("local", merged("broken.txt"), server.warnings::toString);
+    }
+
+    @Test
+    void anApiPackMissingDuringTheReloadRejoinsWhenItsFileIsBack() throws Exception {
+        Path source = plugins.resolve("Broken/pack.zip");
+        zip(source, "broken.txt", "first");
+        ResourcePackManagerAPI.registerLocalResourcePack("Broken", "Broken/pack.zip", false, false, true, null);
+        good();
+        runUntilMerged();
+
+        Files.delete(source);
+        ThirdPartyResourcePack.shutdown();
+        server.asyncTimer = null;
+        good();
+        ThirdPartyResourcePack.restoreApiRegistrations(ResourcePackManagerAPI.thirdPartyResourcePackHashMap);
+        runUntilMerged();
+        assertEquals("good", merged("good.txt"));
+        assertEquals("first", merged("broken.txt"));
+
+        zip(source, "broken.txt", "second");
+        runUntilMerged();
+        assertEquals("second", merged("broken.txt"), server.warnings::toString);
     }
 
     @Test
@@ -198,6 +282,13 @@ final class FailedSourceTest {
     private ThirdPartyResourcePack download() {
         return new ThirdPartyResourcePack("Broken", null,
                 "http://127.0.0.1:" + http.getAddress().getPort() + "/pack.zip", true, false, null);
+    }
+
+    /** As if six minutes had passed since the moment kept in {@code field}. */
+    private static void rewind(ThirdPartyResourcePack pack, String field) throws ReflectiveOperationException {
+        Field moment = ThirdPartyResourcePack.class.getDeclaredField(field);
+        moment.setAccessible(true);
+        moment.setLong(pack, System.nanoTime() - java.util.concurrent.TimeUnit.MINUTES.toNanos(6));
     }
 
     private static boolean prepare() {
