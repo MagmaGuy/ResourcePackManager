@@ -54,12 +54,14 @@ public final class NetworkKeyResolver {
      * <p><b>Migration seed only</b> — see the class docs. Returns {@code null}
      * when the file is absent or unreadable, which is a normal, supported state
      * and means the caller should mint (proxy) or request provisioning
-     * (backend), never silently invent a key.</p>
+     * (backend), never silently invent a key. An empty file counts as absent:
+     * anyone could compute the key it would give.</p>
      */
     public static String deriveFromFloodgateKey(Path keyPemPath) {
         if (keyPemPath == null || !Files.isRegularFile(keyPemPath)) return null;
         try {
             byte[] bytes = Files.readAllBytes(keyPemPath);
+            if (bytes.length == 0) return null;
             MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
             byte[] hash = sha256.digest(bytes);
             long msb = 0L, lsb = 0L;

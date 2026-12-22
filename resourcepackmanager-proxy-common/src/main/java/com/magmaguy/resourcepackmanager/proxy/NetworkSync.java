@@ -2,6 +2,7 @@ package com.magmaguy.resourcepackmanager.proxy;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.magmaguy.resourcepackmanager.bridge.UniversalPluginJarInspector;
 import com.magmaguy.resourcepackmanager.http.ExecutableUpdateProof;
 import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
 import com.magmaguy.resourcepackmanager.http.NetworkAccessToken;
@@ -142,6 +143,9 @@ public final class NetworkSync {
 
     /** Per-backend HTTP timeout. Tight enough that a dead backend doesn't stall a poll. */
     private static final Duration PER_BACKEND_TIMEOUT = Duration.ofSeconds(5);
+
+    /** Far above any pack a client accepts; only keeps an endless answer from filling the disk. */
+    private static final long MAX_PACK_ANSWER_BYTES = 1024L * 1024L * 1024L;
 
     /**
      * When magmaguy.com's relay list is unreachable, don't block every 5s poll on
@@ -1419,9 +1423,7 @@ public final class NetworkSync {
             Files.createDirectories(staged.toPath().toAbsolutePath().getParent());
             HttpResponse<Path> response;
             try {
-                response = http.send(request.build(), HttpResponse.BodyHandlers.ofFile(
-                        staged.toPath(), StandardOpenOption.CREATE,
-                        StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING));
+                response = http.send(request.build(), toFile(staged.toPath(), MAX_PACK_ANSWER_BYTES));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 lastFetchOutcomes.put(outcomeKey,
@@ -1585,10 +1587,7 @@ public final class NetworkSync {
             HttpResponse<Path> resp;
             try {
                 resp = http.send(reqBuilder.build(),
-                        HttpResponse.BodyHandlers.ofFile(
-                                tmp,
-                                java.nio.file.StandardOpenOption.WRITE,
-                                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING));
+                        toFile(tmp, UniversalPluginJarInspector.MAX_JAR_BYTES));
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 clearExecutableUpdateAuthRetry(path, outcomeKey);
@@ -1738,6 +1737,52 @@ public final class NetworkSync {
                 }
             }
         }
+    }
+
+    /**
+     * {@link HttpResponse.BodyHandlers#ofFile}, except that an answer over {@code maxBytes} fails the
+     * request. Whoever answers on a backend's port decides how much is sent, before anything is checked.
+     */
+    static HttpResponse.BodyHandler<Path> toFile(Path file, long maxBytes) {
+        return response -> new HttpResponse.BodySubscriber<>() {
+            private final HttpResponse.BodySubscriber<Path> target = HttpResponse.BodySubscribers.ofFile(
+                    file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+            private java.util.concurrent.Flow.Subscription subscription;
+            private long remaining = maxBytes;
+
+            @Override
+            public java.util.concurrent.CompletionStage<Path> getBody() {
+                return target.getBody();
+            }
+
+            @Override
+            public void onSubscribe(java.util.concurrent.Flow.Subscription subscription) {
+                this.subscription = subscription;
+                target.onSubscribe(subscription);
+            }
+
+            @Override
+            public void onNext(List<java.nio.ByteBuffer> buffers) {
+                if (remaining < 0) return;
+                for (java.nio.ByteBuffer buffer : buffers) remaining -= buffer.remaining();
+                if (remaining >= 0) {
+                    target.onNext(buffers);
+                    return;
+                }
+                subscription.cancel();
+                target.onError(new IOException("the answer is larger than " + maxBytes + " bytes"));
+            }
+
+            @Override
+            public void onError(Throwable failure) {
+                if (remaining >= 0) target.onError(failure);
+            }
+
+            @Override
+            public void onComplete() {
+                if (remaining >= 0) target.onComplete();
+            }
+        };
     }
 
     private boolean shouldAttemptExecutableUpdate(String sanitizedBackendName, Instant now) {

@@ -29,6 +29,12 @@ class NetworkKeyResolverTest {
         assertDoesNotThrow(() -> UUID.fromString(firstKey));
     }
 
+    /** Anyone can compute the key of an empty file, and the key decides whose updates a proxy installs. */
+    @Test
+    void anEmptyFloodgateKeyGivesNoNetworkKey(@TempDir Path tempDir) throws Exception {
+        assertNull(NetworkKeyResolver.deriveFromFloodgateKey(Files.createFile(tempDir.resolve("key.pem"))));
+    }
+
     @Test
     void shortHashForRelayProducesStableOpaquePathToken() {
         String key = "11111111-2222-3333-4444-555555555555";

@@ -111,6 +111,52 @@ class ProxyPluginUpdateProofTest {
     }
 
     @Test
+    void aProvenJarOfAnOlderVersionIsNotInstalled() throws Exception {
+        Path older = NetworkSyncFeatureTest.makeUniversal(temp.resolve("backend/older.jar"), "2.2.8", "older");
+        HttpServer backend = server(older, nonce -> prove(NETWORK_KEY, nonce, older));
+        try {
+            poll(backend.getAddress().getPort(), 3);
+        } finally {
+            backend.stop(0);
+        }
+        assertNothingInstalled();
+    }
+
+    @Test
+    void anAnswerWithoutAnEndIsCutOff() throws Exception {
+        HttpServer endless = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        endless.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, 0);
+                while (true) exchange.getResponseBody().write(new byte[8192]);
+            }
+        });
+        endless.start();
+        Path file = temp.resolve("answer.part");
+        try (var client = java.net.http.HttpClient.newHttpClient()) {
+            var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(
+                    "http://127.0.0.1:" + endless.getAddress().getPort() + "/")).build();
+            var failure = assertThrows(java.io.IOException.class,
+                    () -> client.send(request, NetworkSync.toFile(file, 100_000)));
+            assertTrue(failure.getMessage().contains("larger than 100000 bytes"), failure::toString);
+        } finally {
+            endless.stop(0);
+        }
+        assertTrue(Files.size(file) <= 100_000);
+        Files.delete(file);
+    }
+
+    @Test
+    void aProxyWithoutANetworkKeyInstallsNothing() throws Exception {
+        String nonce = ExecutableUpdateProof.newNonce();
+        for (String missing : new String[]{null, "", "  "}) {
+            assertFalse(coordinator(missing).accept(new ProxyPluginUpdateCoordinator.Offer(
+                    "backend", offered, nonce, prove(NETWORK_KEY, nonce, offered))));
+        }
+        assertNothingInstalled();
+    }
+
+    @Test
     void aCandidateCachedByAnOlderVersionNeedsAProofToo() throws Exception {
         Path cached = temp.resolve("work/plugin-update-candidates/backend.jar");
         Files.createDirectories(cached.getParent());
