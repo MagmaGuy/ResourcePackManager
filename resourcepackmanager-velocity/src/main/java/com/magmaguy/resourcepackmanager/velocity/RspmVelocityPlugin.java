@@ -193,7 +193,7 @@ public final class RspmVelocityPlugin {
                 scheduler,
                 backendList,
                 workingDir,
-                config.networkHttpOffset(),
+                config,
                 mixerLogger,
                 geyserPluginDir,
                 effectiveKey,

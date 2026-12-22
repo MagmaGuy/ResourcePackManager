@@ -134,6 +134,10 @@ public final class NetworkSync {
         return networkHttpOffset;
     }
 
+    RspmProxyConfig config() {
+        return config;
+    }
+
     /** Per-backend HTTP timeout. Tight enough that a dead backend doesn't stall a poll. */
     private static final Duration PER_BACKEND_TIMEOUT = Duration.ofSeconds(5);
 
@@ -179,6 +183,7 @@ public final class NetworkSync {
     private final BackendListProvider backendList;
     private final File workingDir;
     private final int networkHttpOffset;
+    private final RspmProxyConfig config;
     private final MixerLogger mixerLogger;
     private final File geyserPluginDir;
     private final Consumer<MergedPack> onMergedPackReady;
@@ -309,11 +314,27 @@ public final class NetworkSync {
             String networkKey,
             Consumer<MergedPack> onMergedPackReady,
             Predicate<Path> onPluginUpdateCandidate) {
+        this(logger, scheduler, backendList, workingDir, RspmProxyConfig.defaults(networkHttpOffset),
+                mixerLogger, geyserPluginDir, networkKey, onMergedPackReady, onPluginUpdateCandidate);
+    }
+
+    public NetworkSync(
+            ProxyLogger logger,
+            ProxySchedulerAdapter scheduler,
+            BackendListProvider backendList,
+            File workingDir,
+            RspmProxyConfig config,
+            MixerLogger mixerLogger,
+            File geyserPluginDir,
+            String networkKey,
+            Consumer<MergedPack> onMergedPackReady,
+            Predicate<Path> onPluginUpdateCandidate) {
         this.logger = logger;
         this.scheduler = scheduler;
         this.backendList = backendList;
         this.workingDir = workingDir;
-        this.networkHttpOffset = networkHttpOffset;
+        this.config = config;
+        this.networkHttpOffset = config.networkHttpOffset();
         this.mixerLogger = mixerLogger;
         this.geyserPluginDir = geyserPluginDir;
         this.networkKey = networkKey;
@@ -393,7 +414,9 @@ public final class NetworkSync {
         participation.start();
         lifecycleGeneration.incrementAndGet();
         logger.info("NetworkSync starting (poll interval " + intervalMillis + " ms, network-http-offset "
-                + networkHttpOffset + " - endpoint announcements preferred, fallback HTTP port = mcPort + offset)");
+                + networkHttpOffset + (config.endpointRegistry()
+                ? " - endpoint announcements preferred, fallback HTTP port = mcPort + offset)"
+                : " - registry off, HTTP port = mcPort + offset)"));
         pollTask = scheduler.scheduleRepeating(this::pollOnce, initialDelayMillis, intervalMillis);
     }
 
@@ -616,6 +639,7 @@ public final class NetworkSync {
             // entered and the relay entries (if any) idle for 30 min and
             // TTL-expire on the hoster.
             if (anyDirectFetchFailedHard
+                    && config.remoteHosting()
                     && !MagmaguyRspClient.isRemoteRelayDisabled()
                     && networkKey != null
                     && !networkKey.isBlank()) {
@@ -804,11 +828,15 @@ public final class NetworkSync {
             }
             logger.warn("⚠ Most common fixes:");
             logger.warn("⚠   • CONNECT_FAILED on every backend → the proxy cannot reach the");
-            logger.warn("⚠     announced/fallback HTTP port. Check that the proxy can reach");
+            logger.warn("⚠     backend HTTP port. Check that the proxy can reach");
             logger.warn("⚠     the backend address from its own network namespace and that a");
             logger.warn("⚠     firewall is not blocking the shown HTTP URL.");
-            logger.warn("⚠     Backends announce their exact RSPM HTTP port automatically;");
-            logger.warn("⚠     mcPort + " + networkHttpOffset + " is only the no-announcement fallback.");
+            if (config.endpointRegistry()) {
+                logger.warn("⚠     Without an endpoint announcement, the proxy uses mcPort + " + networkHttpOffset + ".");
+            } else {
+                logger.warn("⚠     Registry disabled. Set networkHttpOffset-v2 to " + networkHttpOffset
+                        + " and selfHostPort to -1 on the backend.");
+            }
             logger.warn("⚠   • NOT_FOUND_404 on every backend → backend(s) up but not producing");
             logger.warn("⚠     a Bedrock pack. Run `/rspm status` on each backend; the");
             logger.warn("⚠     'Bedrock Pack' diagnostic block will tell you why.");
@@ -850,7 +878,7 @@ public final class NetworkSync {
                 current,
                 mergedBedrockZip.isFile() ? mergedBedrockZip : null,
                 mergedMappings.isFile() ? mergedMappings : null,
-                networkHttpOffset,
+                config,
                 List.copyOf(announcedEndpoints), discovery.participants(), discovery.discovery());
     }
 
@@ -867,10 +895,24 @@ public final class NetworkSync {
             MergedPack currentMergedPack,
             File mergedBedrockZip,
             File mergedMappings,
-            int networkHttpOffset,
+            RspmProxyConfig config,
             List<MagmaguyRspClient.BedrockEndpoint> announcedEndpoints,
             Set<String> participatingBackends,
-            Map<String, String> discoveryStatus) {}
+            Map<String, String> discoveryStatus) {
+        public Snapshot(List<BackendListProvider.Backend> backends, Map<String, FetchOutcome> fetchOutcomes,
+                        int consecutiveEmptyPolls, boolean unreachableWarningFired, MergedPack currentMergedPack,
+                        File mergedBedrockZip, File mergedMappings, int networkHttpOffset,
+                        List<MagmaguyRspClient.BedrockEndpoint> announcedEndpoints,
+                        Set<String> participatingBackends, Map<String, String> discoveryStatus) {
+            this(backends, fetchOutcomes, consecutiveEmptyPolls, unreachableWarningFired, currentMergedPack,
+                    mergedBedrockZip, mergedMappings, RspmProxyConfig.defaults(networkHttpOffset),
+                    announcedEndpoints, participatingBackends, discoveryStatus);
+        }
+
+        public int networkHttpOffset() {
+            return config.networkHttpOffset();
+        }
+    }
 
     /**
      * Run the file-union merge across every backend's inbox and publish the result.
@@ -998,7 +1040,7 @@ public final class NetworkSync {
     }
 
     private void refreshAnnouncedEndpoints(long pollGeneration) {
-        if (!isActive(pollGeneration) || MagmaguyRspClient.isRemoteRelayDisabled()) return;
+        if (!config.endpointRegistry() || !isActive(pollGeneration) || MagmaguyRspClient.isRemoteRelayDisabled()) return;
         if (networkKey == null || networkKey.isBlank()) return;
         Instant now = Instant.now();
         if (now.isBefore(nextEndpointListAttemptAt)) return;
@@ -1046,7 +1088,7 @@ public final class NetworkSync {
      * the proxy shows relay activity distinctly from direct fetches.</p>
      */
     private RelayFetchResult fetchFromRelay(long pollGeneration) {
-        if (!isActive(pollGeneration) || MagmaguyRspClient.isRemoteRelayDisabled()) {
+        if (!config.remoteHosting() || !isActive(pollGeneration) || MagmaguyRspClient.isRemoteRelayDisabled()) {
             return RelayFetchResult.unavailable();
         }
         if (networkKey == null || networkKey.isBlank()) return RelayFetchResult.unavailable();

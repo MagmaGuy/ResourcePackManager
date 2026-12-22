@@ -1,5 +1,6 @@
 package com.magmaguy.resourcepackmanager.proxy;
 
+import com.magmaguy.resourcepackmanager.http.delivery.HostPort;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
@@ -18,29 +19,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-public final class RspmProxyConfig {
+public record RspmProxyConfig(int networkHttpOffset, boolean geyserExtensionAutoInstall, boolean javaPackDelivery,
+                              boolean remoteHosting, boolean endpointRegistry, boolean outsideChecks,
+                              HostPort javaPackAddress) {
 
-    private final int networkHttpOffset;
-    private final boolean geyserExtensionAutoInstall;
-    private final boolean javaPackDelivery;
-
-    private RspmProxyConfig(int networkHttpOffset, boolean geyserExtensionAutoInstall, boolean javaPackDelivery) {
-        this.networkHttpOffset = networkHttpOffset;
-        this.geyserExtensionAutoInstall = geyserExtensionAutoInstall;
-        this.javaPackDelivery = javaPackDelivery;
-    }
-
-    /** Whether this proxy serves the backends' Java packs on its own port. */
-    public boolean javaPackDelivery() {
-        return javaPackDelivery;
-    }
-
-    public int networkHttpOffset() {
-        return networkHttpOffset;
-    }
-
-    public boolean geyserExtensionAutoInstall() {
-        return geyserExtensionAutoInstall;
+    static RspmProxyConfig defaults(int offset) {
+        return new RspmProxyConfig(offset, true, true, true, true, true, null);
     }
 
     public static RspmProxyConfig loadOrCreate(Path dataDir) throws IOException {
@@ -81,8 +65,32 @@ public final class RspmProxyConfig {
                     String.valueOf(data.getOrDefault("geyser-extension-auto-install", true)).trim());
             boolean javaDelivery = !"false".equalsIgnoreCase(
                     String.valueOf(data.getOrDefault("java-pack-delivery", true)).trim());
-            return new RspmProxyConfig(offset, extensionAutoInstall, javaDelivery);
+            boolean outside = enabled(data, "outside-checks");
+            return new RspmProxyConfig(offset, extensionAutoInstall, javaDelivery,
+                    enabled(data, "remote-hosting"), enabled(data, "endpoint-registry"), outside,
+                    outside ? null : packAddress(String.valueOf(data.getOrDefault("java-pack-address", "")).trim()));
         }
+    }
+
+    private static boolean enabled(Map<String, Object> data, String key) throws IOException {
+        String value = String.valueOf(data.getOrDefault(key, true)).trim();
+        if ("true".equalsIgnoreCase(value)) return true;
+        if ("false".equalsIgnoreCase(value)) return false;
+        throw new IOException(key + " must be true or false");
+    }
+
+    // Only the operator can supply a public address without an outside check. No scheme, path or credentials.
+    private static HostPort packAddress(String value) throws IOException {
+        if (value.isEmpty()) return null;
+        try {
+            java.net.URI uri = java.net.URI.create("http://" + value);
+            HostPort address = HostPort.parse(uri.getHost(), uri.getPort());
+            if (address != null && uri.getRawUserInfo() == null && uri.getRawPath().isEmpty()
+                    && uri.getRawQuery() == null && uri.getRawFragment() == null) return address;
+        } catch (IllegalArgumentException ignored) {
+            // Report the key without logging the rejected value.
+        }
+        throw new IOException("java-pack-address must be a host:port such as play.example.com:25565");
     }
 
     // The proxy has no Bukkit or MagmaCore lifecycle. Read only the proxy's exact
@@ -174,6 +182,23 @@ public final class RspmProxyConfig {
                 # passes only Minecraft traffic, backends keep using their own delivery.
                 # Set false to never answer web requests on the proxy's port. Needs a restart.
                 java-pack-delivery: true
+
+                # Allow Bedrock fallback downloads from magmaguy.com. Set remoteHosting: false
+                # on EACH backend to prevent uploads. The proxy never uploads Java packs.
+                remote-hosting: true
+
+                # Query magmaguy.com for backend HTTP ports. When off, match network-http-offset-v2
+                # with networkHttpOffset-v2 on the backends and set endpointRegistry: false there.
+                endpoint-registry: true
+
+                # Detect the public IP and check public proxy and join addresses via magmaguy.com.
+                # When off, only locally confirmed listeners or the explicit address below are offered.
+                outside-checks: true
+
+                # With outside-checks off, set the exact public HTTP host:port reaching this listener,
+                # e.g. "play.example.com:25565". Only use an address you control. No URL scheme or path.
+                # Leave blank to use only locally confirmed join addresses. Restart after config changes.
+                java-pack-address: ""
                 """;
         Files.writeString(configFile, yaml, StandardOpenOption.CREATE_NEW);
     }

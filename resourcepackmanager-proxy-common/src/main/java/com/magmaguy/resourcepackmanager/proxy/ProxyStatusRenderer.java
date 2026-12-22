@@ -147,16 +147,20 @@ public final class ProxyStatusRenderer {
 
         // ---------- NetworkSync runtime state ----------
         line.accept("&8&m----- &dNetworkSync &8&m-----");
-        line.accept("&7Endpoint announcements: &f" + snapshot.announcedEndpoints().size()
-                + " &8(preferred source for backend HTTP ports)");
+        if (!snapshot.config().remoteHosting()) line.accept("&7Bedrock relay: off (remote-hosting: false)");
+        line.accept("&7Endpoint announcements: " + (snapshot.config().endpointRegistry()
+                ? "&f" + snapshot.announcedEndpoints().size() + " &8(preferred source for backend HTTP ports)"
+                : "off (endpoint-registry: false)"));
         for (com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.BedrockEndpoint endpoint
                 : snapshot.announcedEndpoints()) {
             line.accept("&7  • &f" + endpoint.backendId()
                     + " &8(MC " + endpoint.mcPort()
                     + " → HTTP " + endpoint.httpPort() + ")");
         }
-        line.accept("&7HTTP port offset fallback: &f" + snapshot.networkHttpOffset()
-                + " &8(used only before a backend announcement is available)");
+        line.accept(snapshot.config().endpointRegistry()
+                ? "&7HTTP port offset fallback: &f" + snapshot.networkHttpOffset()
+                + " &8(used only before a backend announcement is available)"
+                : "&7Backend HTTP port: &fMinecraft port + " + snapshot.networkHttpOffset());
         if (snapshot.consecutiveEmptyPolls() > 0) {
             line.accept("&7Consecutive empty polls: &c" + snapshot.consecutiveEmptyPolls()
                     + (snapshot.unreachableWarningFired()
@@ -236,7 +240,9 @@ public final class ProxyStatusRenderer {
                 line.accept("&c• Proxy has backends but no merged pack. Check fetch outcomes above");
                 line.accept("&c  — most likely the backend HTTP port is unreachable from this proxy.");
                 line.accept("&c  • CONNECT_FAILED → check velocity.toml addresses + firewall.");
-                line.accept("&c    Backend HTTP ports are announced automatically; the offset is fallback.");
+                line.accept(snapshot.config().endpointRegistry()
+                        ? "&c    Backend HTTP ports are announced automatically. The offset is the fallback."
+                        : "&c    Match network-http-offset-v2 to each backend's networkHttpOffset-v2.");
                 line.accept("&c  • NOT_FOUND_404  → run `/rspm status` on the backend; its Bedrock");
                 line.accept("&c    diagnostic block will tell you why it's not producing a pack.");
             }
@@ -291,7 +297,13 @@ public final class ProxyStatusRenderer {
         } else {
             line.accept("&7Serving on the proxy's port: &a" + javaDelivery.listenerPort());
         }
-        if (javaDelivery.proxyProtocol()) {
+        if (!snapshot.config().outsideChecks()) {
+            var address = snapshot.config().javaPackAddress();
+            line.accept("&7Outside check: off (outside-checks: false)");
+            line.accept(address == null
+                    ? "&7  Only locally confirmed join addresses qualify. Set java-pack-address for a public front-end."
+                    : "&7  java-pack-address: &f" + address.authority() + " &7(configured, not verified)");
+        } else if (javaDelivery.proxyProtocol()) {
             line.accept("&7Outside check: &enot checked directly &7(this proxy's port only accepts connections"
                     + " through a front-end that adds the PROXY header, so a direct request cannot reach RSPM)");
             line.accept("&7  Players are offered the pack on the address they joined with once that address");

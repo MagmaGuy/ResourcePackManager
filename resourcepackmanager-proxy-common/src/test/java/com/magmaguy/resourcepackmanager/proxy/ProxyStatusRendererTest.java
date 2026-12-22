@@ -18,7 +18,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ProxyStatusRendererTest {
 
     private static List<String> render(JavaPackDelivery.Snapshot java) {
-        NetworkSync.Snapshot sync = new NetworkSync.Snapshot(List.of(), Map.of(), 0, false, null, null, null, 1,
+        return render(java, RspmProxyConfig.defaults(1));
+    }
+
+    private static List<String> render(JavaPackDelivery.Snapshot java, RspmProxyConfig config) {
+        NetworkSync.Snapshot sync = new NetworkSync.Snapshot(List.of(), Map.of(), 0, false, null, null, null, config,
                 List.of(), Set.of(), Map.of());
         List<String> lines = new ArrayList<>();
         new ProxyStatusRenderer("test", "key", sync, true, true, null).withJavaDelivery(java).render(lines::add);
@@ -29,6 +33,19 @@ class ProxyStatusRendererTest {
                                                       boolean proxyProtocol) {
         return new JavaPackDelivery.Snapshot(true, true, 25681, null, publicBase, check, List.of(),
                 new GamePortPackService.Stats(0, 0, 0, 0, 0, 0, 0, List.of()), List.of(), 0, proxyProtocol);
+    }
+
+    @Test
+    void showsTheOptOutsAndConfiguredFrontEndWithoutClaimingVerification() {
+        var config = new RspmProxyConfig(3, true, true, false, false, false, new HostPort("play.example.org", 25565));
+        String text = String.join("\n", render(snapshot(null, null, true), config));
+        assertTrue(text.contains("remote-hosting: false"));
+        assertTrue(text.contains("endpoint-registry: false"));
+        assertTrue(text.contains("Minecraft port + 3"));
+        assertTrue(text.contains("outside-checks: false"));
+        assertTrue(text.contains("play.example.org:25565"));
+        assertFalse(text.contains("not run yet"));
+        assertFalse(text.contains("passes its check"));
     }
 
     @Test

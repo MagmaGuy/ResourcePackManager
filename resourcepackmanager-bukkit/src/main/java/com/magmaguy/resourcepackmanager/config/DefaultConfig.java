@@ -5,8 +5,18 @@ import com.magmaguy.magmacore.config.ConfigurationFile;
 import com.magmaguy.magmacore.nightbreak.NightbreakPluginUpdater;
 import com.magmaguy.magmacore.util.Logger;
 import lombok.Getter;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
 
 public class DefaultConfig extends ConfigurationFile {
 
@@ -32,6 +42,12 @@ public class DefaultConfig extends ConfigurationFile {
     private static List<String> priorityOrder;
     @Getter
     private static boolean autoHost;
+    @Getter
+    private static volatile boolean remoteHosting = true;
+    @Getter
+    private static volatile boolean endpointRegistry = true;
+    @Getter
+    private static volatile boolean outsideChecks = true;
     @Getter
     private static boolean forceResourcePack;
     @Getter
@@ -128,8 +144,42 @@ public class DefaultConfig extends ConfigurationFile {
         }
     }
 
+    /**
+     * Bukkit reads quoted booleans as strings and drops explicit YAML nulls. Both would otherwise become
+     * the true default in getBoolean(). Check the original mapping before defaults can hide a bad value,
+     * and persist a boolean so an invalid opt-out stays off across upgrades and reloads.
+     */
+    static void normalizeHostingSwitches(FileConfiguration config, Path source, Consumer<String> warn) {
+        List<String> switches = List.of("remoteHosting", "endpointRegistry", "outsideChecks");
+        if (switches.stream().allMatch(config::isBoolean)) return;
+        LoaderOptions options = new LoaderOptions();
+        options.setAllowDuplicateKeys(false);
+        try (var reader = Files.newBufferedReader(source)) {
+            Object root = new Yaml(new SafeConstructor(options)).load(reader);
+            if (root == null) return;
+            if (!(root instanceof Map<?, ?> values)) throw new IllegalArgumentException("Expected a mapping in config.yml");
+            for (String key : switches) {
+                if (!values.containsKey(key)) continue;
+                Object value = values.get(key);
+                if (value instanceof Boolean flag) {
+                    config.set(key, flag);
+                } else if (value instanceof String text &&
+                        ("true".equalsIgnoreCase(text.trim()) || "false".equalsIgnoreCase(text.trim()))) {
+                    config.set(key, Boolean.parseBoolean(text.trim()));
+                } else {
+                    warn.accept("Invalid " + key + " in ResourcePackManager/config.yml. Expected true or false. "
+                            + "Disabling " + key + " for privacy.");
+                    config.set(key, false);
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("Could not verify hosting settings in config.yml", e);
+        }
+    }
+
     @Override
     public void initializeValues() {
+        normalizeHostingSwitches(fileConfiguration, file.toPath(), Logger::warn);
         NightbreakPluginUpdater.setAutoDownloadConfigDefault(fileConfiguration, false);
 
         priorityOrder = ConfigurationEngine.setList(
@@ -140,9 +190,29 @@ public class DefaultConfig extends ConfigurationFile {
                 fileConfiguration, "priorityOrder", DEFAULT_PRIORITY_ORDER);
 
         autoHost = ConfigurationEngine.setBoolean(
-                List.of("Automatically host the resource pack on MagmaGuy's servers",
-                        "These servers cost money to keep running. There is no guarantee this will be an option forever."),
+                List.of("Send Java packs automatically, including offers signed by your proxy.",
+                        "Leave this on for proxy delivery. Use remoteHosting below to prevent uploads.",
+                        "selfHostForce overrides this setting and sends only the configured self-host URL."),
                 fileConfiguration, "autoHost", true);
+
+        remoteHosting = ConfigurationEngine.setBoolean(
+                List.of("Allow Java registration, uploads and download fallback on magmaguy.com,",
+                        "and Bedrock pack and mapping uploads to its relay. False keeps all pack files local.",
+                        "For proxy-only Java delivery leave autoHost on and set selfHostEnabled and selfHostForce to false.",
+                        "The port registry and outside checks have their own settings below."),
+                fileConfiguration, "remoteHosting", true);
+
+        endpointRegistry = ConfigurationEngine.setBoolean(
+                List.of("Let magmaguy.com tell your proxy this backend's HTTP port. No pack files are sent by this setting.",
+                        "To skip the registry also set endpoint-registry: false on the proxy.",
+                        "Match networkHttpOffset-v2 to the proxy's network-http-offset-v2 and use selfHostPort: -1."),
+                fileConfiguration, "endpointRegistry", true);
+
+        outsideChecks = ConfigurationEngine.setBoolean(
+                List.of("Allow public IP detection and magmaguy.com reachability checks for pack links.",
+                        "When off, use a configured selfHostExternalUrl or selfHostExternalHost that works from this server,",
+                        "a locally verified listener or a signed proxy offer. Configure outside-checks separately on the proxy."),
+                fileConfiguration, "outsideChecks", true);
 
         forceResourcePack = ConfigurationEngine.setBoolean(
                 List.of("Sets whether the resource pack use will be forced to clients"),
@@ -252,10 +322,9 @@ public class DefaultConfig extends ConfigurationFile {
                 List.of(
                         "Lets this server serve the resource pack itself: on the Minecraft port (see samePortHosting)",
                         "or on `selfHostPort`. With preferSelfHost on this is tried first; otherwise it is the fallback",
-                        "when uploading the pack to magmaguy.com fails (server down, file too large, etc.).",
-                        "A self-hosted address is used only after this server downloaded the pack from itself and a",
-                        "request sent from outside your network was seen arriving here. /rspm status shows each check.",
-                        "If no address passes, RPM uses remote hosting.",
+                        "when uploading to magmaguy.com fails or remoteHosting is false.",
+                        "By default the server checks a local download and an outside request. /rspm status shows each check.",
+                        "If no address passes, RPM uses remote hosting when allowed. Proxy delivery works independently.",
                         "Interaction with selfHostForce: forced=true always self-hosts regardless of this flag."),
                 fileConfiguration, "selfHostEnabled", true);
 
@@ -292,8 +361,8 @@ public class DefaultConfig extends ConfigurationFile {
                         "  allocates a narrow port range per container (often only 4–10 ports). Larger",
                         "  offsets land outside the range and the host firewall silently blocks the HTTP",
                         "  port. Offset 1 fits even tight allocations. Self-hosted admins with full port",
-                        "  control can bump this to any value; proxies receive the exact bound HTTP port",
-                        "  through RSPM's automatic backend endpoint announcement.",
+                        "  control can bump this to any value. Set the same offset on the proxy",
+                        "  when endpointRegistry is off or no port announcement is available.",
                         "Note: if your host enables rcon by default on MC port + 1, choose 2 or 3 instead",
                         "  to avoid a collision. Check server.properties `rcon.port=`."),
                 fileConfiguration, "networkHttpOffset-v2", 1);
@@ -308,7 +377,7 @@ public class DefaultConfig extends ConfigurationFile {
                         "  4. localhost (last-resort fallback; clients outside the box won't reach this)",
                         "Unless selfHostForce=true, if auto-detection lands on a non-routable",
                         "address (10.*, 172.16-31.*, 192.168.*, 127.*) the reachability probe will fail",
-                        "and the plugin will switch to remote hosting. Set this explicitly to your public",
+                        "and the plugin will switch to remote hosting if allowed. Set this explicitly to your public",
                         "hostname (e.g. play.example.com) for the most reliable self-host setup."),
                 fileConfiguration, "selfHostExternalHost", "");
 
@@ -322,7 +391,7 @@ public class DefaultConfig extends ConfigurationFile {
                         "selfHostPort still controls the internal HTTP listener. Backend/proxy polling is unchanged.",
                         "Your reverse proxy must route this URL to the internal /rspm.zip endpoint and handle TLS.",
                         "Only HTTP/HTTPS URLs without embedded credentials or fragments are accepted.",
-                        "An invalid value prevents self-hosting; normal remote-hosting fallback remains available."),
+                        "An invalid value prevents self-hosting. Remote fallback requires remoteHosting: true."),
                 fileConfiguration, "selfHostExternalUrl", "");
 
         selfHostForce = ConfigurationEngine.setBoolean(
@@ -334,7 +403,8 @@ public class DefaultConfig extends ConfigurationFile {
 
         preferSelfHost = ConfigurationEngine.setBoolean(
                 List.of(
-                        "Default (true): try self-hosting first, then use magmaguy.com if no address passes.",
+                        "Default (true): try self-hosting first, then use magmaguy.com if allowed and no address passes.",
+                        "Ignored when remoteHosting is false. Outside checks below apply when outsideChecks is true.",
                         "Each self-hosted address (the Minecraft port, then selfHostPort or selfHostExternalUrl) is checked:",
                         "  1. This server downloads a sample of the pack from its own listener.",
                         "  2. magmaguy.com requests the address from outside, and this server must see that request",

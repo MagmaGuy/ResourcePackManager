@@ -178,6 +178,9 @@ public class StatusCommand extends AdvancedCommand {
         // ---------- Hosting / delivery ----------
         Logger.sendMessage(sender, "&8&m----- &dHosting &8&m-----");
         Logger.sendMessage(sender, "&7autoHost: " + bool(DefaultConfig.isAutoHost()));
+        Logger.sendMessage(sender, "&7remoteHosting: " + bool(DefaultConfig.isRemoteHosting())
+                + " &7endpointRegistry: " + bool(DefaultConfig.isEndpointRegistry())
+                + " &7outsideChecks: " + bool(DefaultConfig.isOutsideChecks()));
         Logger.sendMessage(sender, "&7preferSelfHost: " + bool(DefaultConfig.isPreferSelfHost())
                 + " &7selfHostForce: " + bool(DefaultConfig.isSelfHostForce())
                 + " &7selfHostEnabled: " + bool(DefaultConfig.isSelfHostEnabled()));
@@ -190,7 +193,15 @@ public class StatusCommand extends AdvancedCommand {
         boolean done = AutoHost.isDone();
         String activePath;
         String activeUrl;
-        if (!done) {
+        if (!DefaultConfig.isAutoHost() && !DefaultConfig.isSelfHostForce()) {
+            activePath = "&7off (autoHost: false)";
+            activeUrl = null;
+        } else if (!done && !DefaultConfig.isRemoteHosting()) {
+            activePath = NetworkMode.isActive() && !DefaultConfig.isSelfHostForce()
+                    ? "&7per-player proxy offers (see Java delivery below)"
+                    : "&7no shared self-hosted URL yet";
+            activeUrl = null;
+        } else if (!done) {
             activePath = "&e(not yet ready - mixing, verifying hosting, or uploading)";
             activeUrl = null;
         } else if (selfUrl != null) {
@@ -219,7 +230,9 @@ public class StatusCommand extends AdvancedCommand {
                 + (resolvedHost == null ? "&c(null)" : resolvedHost));
         Optional<String> publicIpCache = AutoHost.getCachedPublicIp();
         String publicIpDisplay;
-        if (publicIpCache == null) {
+        if (!DefaultConfig.isOutsideChecks()) {
+            publicIpDisplay = "&7off (outsideChecks: false)";
+        } else if (publicIpCache == null) {
             publicIpDisplay = "&8(not detected yet — set selfHostExternalHost to skip auto-detect)";
         } else if (publicIpCache.isEmpty()) {
             publicIpDisplay = "&c(detect failed — ipify/AWS unreachable)";
@@ -253,10 +266,12 @@ public class StatusCommand extends AdvancedCommand {
             }
             for (String listed : listedHosts) {
                 Logger.sendMessage(sender, "&7Address the proxy lists for this backend: &f" + listed + " "
-                        + NetworkSelfHostHint.proxyHostNote(listed, DefaultConfig.isAutoHost(),
+                        + (!DefaultConfig.isOutsideChecks() ? "&8(not tried: outsideChecks is false)"
+                        : NetworkSelfHostHint.proxyHostNote(listed, DefaultConfig.isAutoHost(),
                         DefaultConfig.isSelfHostEnabled(), DefaultConfig.isSelfHostForce(),
-                        DefaultConfig.isPreferSelfHost(), externalHostCfg != null && !externalHostCfg.isBlank(),
-                        externalUrlCfg != null && !externalUrlCfg.isBlank()));
+                        DefaultConfig.isPreferSelfHost() || !DefaultConfig.isRemoteHosting(),
+                        externalHostCfg != null && !externalHostCfg.isBlank(),
+                        externalUrlCfg != null && !externalUrlCfg.isBlank())));
             }
         }
         Logger.sendMessage(sender, "");
@@ -334,8 +349,10 @@ public class StatusCommand extends AdvancedCommand {
                     + (offers[1] > offers[0] ? " &7(" + (offers[1] - offers[0])
                     + " offers are for an older pack or carry no address; run /rspm status on the proxy)" : "")));
         }
-        Logger.sendMessage(sender, "&7magmaguy.com: " + (AutoHost.isRemoteHoldingPack()
-                ? "&aholds this pack" + (selfUrl != null ? " &7(second route)" : "")
+        Logger.sendMessage(sender, "&7magmaguy.com: " + (!DefaultConfig.isRemoteHosting()
+                ? "&7off (remoteHosting: false, including Bedrock relay uploads)"
+                : DefaultConfig.isSelfHostForce() ? "&7off for Java (selfHostForce: true)"
+                : AutoHost.isRemoteHoldingPack() ? "&aholds this pack" + (selfUrl != null ? " &7(second route)" : "")
                 : AutoHost.isRemoteUploadRejected() ? "&cpack is over the " + megabytes(MagmaguyRspClient.MAX_JAVA_UPLOAD_BYTES) + " MB limit"
                 : !DefaultConfig.isAutoHost() ? "&7off (autoHost: false)"
                 : selfUrl != null ? "&7not uploaded; it is uploaded if a client fails on self-hosting"
@@ -377,6 +394,15 @@ public class StatusCommand extends AdvancedCommand {
         }
 
         // What only the admin or their host can fix.
+        if (!DefaultConfig.isRemoteHosting() || DefaultConfig.isSelfHostForce()) {
+            if (!done && DefaultConfig.isAutoHost() && !DefaultConfig.isSelfHostForce()) {
+                Logger.sendMessage(sender, network
+                        ? "&7Check java-pack-delivery and /rspm status on your proxy if offers are missing."
+                        : "&7Check the listener or set selfHostExternalUrl to an address players can reach.");
+            }
+            Logger.sendMessage(sender, "");
+            return;
+        }
         boolean tooLarge = javaPack != null && javaPack.length() > MagmaguyRspClient.MAX_JAVA_UPLOAD_BYTES;
         String externalUrlSetting = DefaultConfig.getSelfHostExternalUrl();
         if (DefaultConfig.isSelfHostEnabled() && !DefaultConfig.isSelfHostForce()

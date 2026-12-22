@@ -15,19 +15,51 @@ class AutoHostRoutingTest {
         for (boolean prefer : BOOLS)
             for (boolean enabled : BOOLS)
                 assertEquals(AutoHost.JavaHostingRoute.FORCED_SELF_HOST,
-                        AutoHost.resolveJavaHostingRoute(true, prefer, enabled));
+                        AutoHost.resolveJavaHostingRoute(true, prefer, enabled, true));
     }
 
     @Test
     void preferenceRequiresSelfHostingToBeEnabled() {
         assertEquals(AutoHost.JavaHostingRoute.SELF_HOST_FIRST,
-                AutoHost.resolveJavaHostingRoute(false, true, true));
+                AutoHost.resolveJavaHostingRoute(false, true, true, true));
         assertEquals(AutoHost.JavaHostingRoute.REMOTE,
-                AutoHost.resolveJavaHostingRoute(false, false, true));
+                AutoHost.resolveJavaHostingRoute(false, false, true, true));
         assertEquals(AutoHost.JavaHostingRoute.REMOTE,
-                AutoHost.resolveJavaHostingRoute(false, true, false));
+                AutoHost.resolveJavaHostingRoute(false, true, false, true));
         assertEquals(AutoHost.JavaHostingRoute.REMOTE,
-                AutoHost.resolveJavaHostingRoute(false, false, false));
+                AutoHost.resolveJavaHostingRoute(false, false, false, true));
+    }
+
+    @Test
+    void noUploadOverridesBothPreferencesWithoutDisablingProxyOffersOrForcedHosting() {
+        for (boolean prefer : BOOLS) {
+            for (boolean self : BOOLS) {
+                assertEquals(AutoHost.JavaHostingRoute.LOCAL_ONLY,
+                        AutoHost.resolveJavaHostingRoute(false, prefer, self, false));
+                assertEquals(AutoHost.JavaHostingRoute.FORCED_SELF_HOST,
+                        AutoHost.resolveJavaHostingRoute(true, prefer, self, false));
+            }
+        }
+        assertTrue(AutoHost.acceptsProxyRoutes(true, false));
+        assertFalse(AutoHost.shouldCloseServerOnTeardown(true));
+    }
+
+    @Test
+    void onlyRemoteCapableRoutesCanReuseOrRegisterForFailedClients() {
+        assertTrue(AutoHost.JavaHostingRoute.REMOTE.allowsRemote());
+        assertTrue(AutoHost.JavaHostingRoute.SELF_HOST_FIRST.allowsRemote());
+        assertFalse(AutoHost.JavaHostingRoute.LOCAL_ONLY.allowsRemote());
+        assertFalse(AutoHost.JavaHostingRoute.FORCED_SELF_HOST.allowsRemote());
+    }
+
+    @Test
+    void configuredAddressMustStillPassLocalDownloadWhenOutsideChecksAreOff() {
+        String address = "https://packs.example.org/rspm.zip";
+        assertTrue(AutoHost.locallyCheckedRoute("selfHostExternalUrl", address, null).accepted());
+        var failed = AutoHost.locallyCheckedRoute("selfHostExternalUrl", address, "pack mismatch");
+        assertFalse(failed.accepted());
+        assertFalse(failed.provenFromHere());
+        assertTrue(failed.note().contains("pack mismatch"));
     }
 
     @Test

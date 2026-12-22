@@ -19,6 +19,40 @@ class RspmProxyConfigTest {
     }
 
     @Test
+    void defaultRemoteServicesAndIndependentOptOuts(@TempDir Path data) throws IOException {
+        var defaults = RspmProxyConfig.loadOrCreate(data);
+        assertEquals(RspmProxyConfig.defaults(1), defaults);
+        Path file = data.resolve("config.yml");
+        String shipped = Files.readString(file);
+        for (String key : java.util.List.of("remote-hosting", "endpoint-registry", "outside-checks")) {
+            assertTrue(shipped.contains(key + ": true"));
+            Files.writeString(file, key + ": false\n");
+            var config = RspmProxyConfig.loadOrCreate(data);
+            assertTrue(config.javaPackDelivery());
+            assertEquals(!key.equals("remote-hosting"), config.remoteHosting());
+            assertEquals(!key.equals("endpoint-registry"), config.endpointRegistry());
+            assertEquals(!key.equals("outside-checks"), config.outsideChecks());
+        }
+    }
+
+    @Test
+    void publicAddressOnlyAcceptsAHostAndPortWhenOutsideChecksAreOff(@TempDir Path data) throws IOException {
+        Path file = data.resolve("config.yml");
+        Files.writeString(file, "java-pack-address: 'unused.example.org:25565'\n");
+        assertNull(RspmProxyConfig.loadOrCreate(data).javaPackAddress());
+        String prefix = "outside-checks: false\njava-pack-address: ";
+        Files.writeString(file, prefix + "'[2001:db8::1]:25565'\n");
+        assertEquals("http://[2001:db8::1]:25565", RspmProxyConfig.loadOrCreate(data).javaPackAddress().httpBase());
+        for (String invalid : java.util.List.of("host", "host:0", "host:65536", "user@host:80",
+                "host:80/path", "host:80?x", "host:80#x", "https://host:80", "host name:80")) {
+            Files.writeString(file, prefix + "'" + invalid + "'\n");
+            assertThrows(IOException.class, () -> RspmProxyConfig.loadOrCreate(data), invalid);
+        }
+        Files.writeString(file, "remote-hosting: typo\n");
+        assertThrows(IOException.class, () -> RspmProxyConfig.loadOrCreate(data));
+    }
+
+    @Test
     void upgradesOnlyOnceAndPreservesOriginalBytesAndKey(@TempDir Path plugins) throws IOException {
         Path data = Files.createDirectory(plugins.resolve("resourcepackmanager"));
         Path key = Files.writeString(data.resolve("network-key"), "keep this identity");

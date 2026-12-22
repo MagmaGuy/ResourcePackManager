@@ -4,7 +4,9 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.magmaguy.resourcepackmanager.bridge.UniversalPluginJarInspector;
+import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
 import com.magmaguy.resourcepackmanager.http.PackHttpServer;
+import com.sun.net.httpserver.HttpServer;
 import com.magmaguy.resourcepackmanager.mixer.engine.MixerLogger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -40,6 +42,49 @@ import static org.junit.jupiter.api.Assertions.*;
 class NetworkSyncFeatureTest {
     private static final int OFFSET = 1;
     private static final String NETWORK_KEY = "rspm-local-sync-test-key";
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void privateNetworkUsesOffsetAndNeverConsultsRegistryOrRelayEvenAfterFailure(@TempDir Path tempDir)
+            throws Exception {
+        Fixture fixture = writeFixture(tempDir.resolve("backend"), "private_backend");
+        var config = new RspmProxyConfig(OFFSET, true, true, false, false, false, null);
+        List<String> diagnostics = new CopyOnWriteArrayList<>();
+        List<String> requests = new CopyOnWriteArrayList<>();
+        HttpServer hoster = HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        hoster.createContext("/", exchange -> {
+            try (exchange) {
+                requests.add(exchange.getRequestURI().getPath());
+                exchange.sendResponseHeaders(503, -1);
+            }
+        });
+        var override = MagmaguyRspClient.class.getDeclaredMethod("useLoopbackBaseUrlForTests", URI.class);
+        override.setAccessible(true);
+        URI base = URI.create("http://127.0.0.1:" + hoster.getAddress().getPort() + "/rsp/");
+        String previous = System.clearProperty(MagmaguyRspClient.DISABLE_REMOTE_RELAY_PROPERTY);
+        hoster.start();
+        try (AutoCloseable ignored = (AutoCloseable) override.invoke(null, base);
+             PackHttpServer backend = backend(fixture, null)) {
+            var descriptor = descriptor("private", backend);
+            NetworkSync sync = new NetworkSync(logger(diagnostics), noScheduler(), () -> List.of(descriptor),
+                    tempDir.resolve("work").toFile(), config, mixerLogger(diagnostics), null, NETWORK_KEY,
+                    pack -> { }, null);
+            try {
+                awaitFirstFetches(sync, 1);
+                assertTrue(sync.snapshot().announcedEndpoints().isEmpty());
+                backend.close();
+                sync.pollOnce();
+                var result = sync.snapshot().fetchOutcomes().get("private:" + PackHttpServer.BEDROCK_PACK_PATH);
+                assertEquals(NetworkSync.FetchOutcome.Kind.CONNECT_FAILED, result.kind());
+                assertEquals(List.of(), requests);
+            } finally {
+                sync.stop();
+            }
+        } finally {
+            hoster.stop(0);
+            if (previous != null) System.setProperty(MagmaguyRspClient.DISABLE_REMOTE_RELAY_PROPERTY, previous);
+        }
+    }
 
     @Test
     @Timeout(value = 30, unit = TimeUnit.SECONDS)

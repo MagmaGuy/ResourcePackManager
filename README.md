@@ -30,7 +30,7 @@ ResourcePackManager automatically grabs the resource packs from automerge-compat
 # 🟠 Main Features
 
 * **Automatically merges all of your server's resource packs!**
-* **Self-hosts your resource pack directly from your server, on the Minecraft port itself.** No second port to open. Falls back to free remote hosting if self-hosting is unavailable, and moves a player whose download fails to another working route.
+* **Self-hosts your resource pack directly from your server, on the Minecraft port itself.** No second port to open. Free remote fallback is on by default. [Keep packs on your own network](#keep-packs-on-your-own-network) to prevent uploads.
 * **Automatically sends the resource pack to players when they log in!**
 * **Rebuilds the merged pack by itself** when another plugin's resource pack changes. [How it works](https://wiki.nightbreak.io/ResourcePackManager/faq#does-resourcepackmanager-rebuild-automatically-when-packs-change)
 * **Bedrock support!** Automatically converts your merged Java pack into a Bedrock-compatible pack for GeyserMC.
@@ -113,6 +113,42 @@ ResourcePackManager merges where possible but cannot fix fundamental conflicts (
 ResourcePackManager self-hosts the resource pack directly from your server by default, on the Minecraft port players already use (`samePortHosting`), so there is no second port to open. An address is used only after the server downloaded the pack from itself and a request sent from outside your network was seen arriving; `/rspm status` shows each check and what, if anything, your host has to change. If nothing passes (for example a filter in front of the port that only lets Minecraft traffic through), RSPM automatically falls back to free remote hosting on Nightbreak servers, made possible by [Patreon supporters](https://www.patreon.com/magmaguy). A player whose download fails on one route is moved to another one with the same pack. The address a player typed to connect is used for their download only when it is the server's (or proxy's) own listening address and port, or a public address that a request from outside was seen arriving on; the server never opens a connection to an address just because a player's client named it. You can configure hosting mode in `config.yml`.
 
 Free remote hosting accepts packs up to 51.2 MB; bigger packs need self-hosting. If players reach your server through an HTTPS reverse proxy, set `selfHostExternalUrl`. See [Self-hosting](https://wiki.nightbreak.io/ResourcePackManager/self-hosting) for ports and reachability checks.
+
+## Keep packs on your own network
+
+Set `remoteHosting: false` in ResourcePackManager's `config.yml` **on every backend** before starting it. Leave `autoHost: true` so players still receive Java packs. This disables Java session registration, hash checks, uploads, keepalives and fallback after a failed download. It also disables uploads of Bedrock packs and mappings to the relay. Existing remote copies expire under the service's retention policy. The switch leaves direct backend HTTP, local hosting and signed proxy offers available. `preferSelfHost` cannot override it. `selfHostForce: true` still selects only the forced URL.
+
+The port registry and outside checks are separate. Registry announcements send the network key, backend ID, Minecraft and HTTP ports, and any configured public host to magmaguy.com. Registry lookups also use the network key. Outside checks use public IP discovery and ask magmaguy.com to test addresses. To skip both and serve Java packs **only through Velocity, BungeeCord or Waterfall**, use these settings in each backend's ResourcePackManager config.
+
+```yaml
+autoHost: true
+remoteHosting: false
+selfHostEnabled: false
+selfHostForce: false
+endpointRegistry: false
+outsideChecks: false
+selfHostPort: -1
+networkHttpOffset-v2: 1
+```
+
+In the proxy's ResourcePackManager config, replace the example address with the public host and port that forward HTTP pack requests to your proxy.
+
+```yaml
+java-pack-delivery: true
+remote-hosting: false
+endpoint-registry: false
+outside-checks: false
+network-http-offset-v2: 1
+java-pack-address: "play.example.com:25565"
+```
+
+* The proxy fetches each pack from the backend's Minecraft port plus the matching offset. Allow the proxy to reach that internal port. The proxy setting `remote-hosting: false` disables Bedrock relay downloads. Only the backend controls uploads.
+* With `outside-checks: false`, the proxy trusts the configured `java-pack-address` without testing public reachability. Use only a host and port you control, without a scheme or path. Leave it empty to allow only join addresses confirmed against a local listener. A client cannot supply an arbitrary download destination. The backend still checks the signed offer and current pack hash. If no permitted route works, players may have to wait for one.
+* On a standalone server keep `selfHostEnabled: true`. With `outsideChecks: false`, use a locally confirmed join address or set `selfHostExternalUrl` or `selfHostExternalHost` to an address from which the server can download its own pack. Verify that players can reach it too.
+
+All three remote service switches on each side default to true when omitted. Use `true` or `false`, with or without quotes. An invalid value disables that service with a warning on the backend. The proxy rejects an invalid setting at startup. The proxy address defaults to empty and applies only with outside checks off.
+
+Restart the proxy and backends after editing, then check `/rspm status` on both and try a server switch. These settings cover pack hosting, discovery and checks. They do not disable unrelated services such as plugin updates.
 
 <details>
 <summary><strong>Remote hosting data policy & TOS</strong></summary>

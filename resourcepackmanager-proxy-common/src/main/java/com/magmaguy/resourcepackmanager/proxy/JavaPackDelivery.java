@@ -110,6 +110,8 @@ public final class JavaPackDelivery {
     private final GamePortPackService service = new GamePortPackService(verifier::observe);
     private final ExecutorService io;
     private final PlayerHostRoutes hostRoutes;
+    private final boolean outsideChecks;
+    private final String configuredBase;
     private final HttpClient http;
     private final Map<String, BackendState> backends = new ConcurrentHashMap<>();
     private final AtomicBoolean polling = new AtomicBoolean();
@@ -151,7 +153,7 @@ public final class JavaPackDelivery {
                             Supplier<? extends java.util.Collection<java.net.InetSocketAddress>> boundListeners,
                             boolean enabled) {
         this(logger, scheduler, backendList, sync::networkHttpOffset, sync::announcedEndpoints, workingDir,
-                networkKey, listenerPort, boundListeners, enabled);
+                networkKey, listenerPort, boundListeners, enabled, sync.config());
     }
 
     JavaPackDelivery(ProxyLogger logger, ProxySchedulerAdapter scheduler, BackendListProvider backendList,
@@ -159,7 +161,7 @@ public final class JavaPackDelivery {
                      Supplier<List<MagmaguyRspClient.BedrockEndpoint>> announcedEndpoints,
                      File workingDir, String networkKey, IntSupplier listenerPort,
                      Supplier<? extends java.util.Collection<java.net.InetSocketAddress>> boundListeners,
-                     boolean enabled) {
+                     boolean enabled, RspmProxyConfig config) {
         this.logger = logger;
         this.scheduler = scheduler;
         this.backendList = backendList;
@@ -169,6 +171,9 @@ public final class JavaPackDelivery {
         this.networkKey = networkKey;
         this.listenerPort = listenerPort;
         this.enabled = enabled;
+        this.outsideChecks = config.outsideChecks();
+        this.configuredBase = outsideChecks || config.javaPackAddress() == null
+                ? null : config.javaPackAddress().httpBase();
         ThreadPoolExecutor pool = new ThreadPoolExecutor(2, 2, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(64),
                 runnable -> {
                     Thread thread = new Thread(runnable, "RSPM-java-delivery");
@@ -179,7 +184,7 @@ public final class JavaPackDelivery {
         this.io = pool;
         // A player's address is checked against the sockets this proxy really listens on, and
         // otherwise only against the one public address the proxy confirmed for itself.
-        this.hostRoutes = new PlayerHostRoutes(verifier, io, this::probeFromOutside,
+        this.hostRoutes = new PlayerHostRoutes(verifier, io, outsideChecks ? this::probeFromOutside : null,
                 new com.magmaguy.resourcepackmanager.http.delivery.LocalListeners(boundListeners),
                 this::confirmedAuthorities);
         // On a PROXY-protocol listener a player's address is confirmed only through its front-end.
@@ -188,7 +193,7 @@ public final class JavaPackDelivery {
         this.hostRoutes.setPortServed(() -> enabled() && listenerHooked);
         this.hostRoutes.setOnChecked(entry -> {
             // Said once per address: why players who typed it are not served on it.
-            if (entry.trust() == PlayerHostRoutes.Trust.UNTRUSTED && reportedAddresses.size() < 64
+            if (outsideChecks && entry.trust() == PlayerHostRoutes.Trust.UNTRUSTED && reportedAddresses.size() < 64
                     && reportedAddresses.add(entry.address().authority())) {
                 logger.info("Java packs are not offered on " + entry.address().authority()
                         + ", an address a player connected to: " + entry.detail() + ".");
@@ -338,7 +343,7 @@ public final class JavaPackDelivery {
 
     /** Starts checking the address a player's client says it connected to. Never blocks. */
     public void playerConnecting(HostPort claimed) {
-        if (enabled() && listenerHooked && claimed != null) hostRoutes.prepare(claimed);
+        if (configuredBase == null && enabled() && listenerHooked && claimed != null) hostRoutes.prepare(claimed);
     }
 
     /**
@@ -353,12 +358,17 @@ public final class JavaPackDelivery {
         List<String> bases = new ArrayList<>();
         boolean pending = false;
         if (listenerHooked && sha1 != null) {
-            hostRoutes.prepare(claimed); // no-op while the last check is recent
-            String own = hostRoutes.trustedBase(claimed);
-            if (own != null) bases.add(own);
-            else pending = hostRoutes.isChecking(claimed);
-            String shared = usablePublicBase();
-            if (shared != null && !bases.contains(shared)) bases.add(shared);
+            if (configuredBase != null) {
+                // The administrator vouches for this front-end. Never substitute the handshake's host.
+                bases.add(configuredBase);
+            } else {
+                hostRoutes.prepare(claimed); // no-op while the last check is recent
+                String own = hostRoutes.trustedBase(claimed);
+                if (own != null) bases.add(own);
+                else pending = hostRoutes.isChecking(claimed);
+                String shared = usablePublicBase();
+                if (shared != null && !bases.contains(shared)) bases.add(shared);
+            }
         }
         offersSent++;
         return new ProxyRouteMessage(player, System.currentTimeMillis(), sha1, bases, pending).encode(networkKey);
@@ -399,7 +409,7 @@ public final class JavaPackDelivery {
             }
             backends.keySet().removeIf(name -> !live.contains(name));
             republish();
-            if (listenerHooked && System.currentTimeMillis() >= nextPublicCheckMillis) checkPublicAddress();
+            if (outsideChecks && listenerHooked && System.currentTimeMillis() >= nextPublicCheckMillis) checkPublicAddress();
         } catch (RuntimeException failure) {
             logger.warn("Java pack sync failed: " + failure.getMessage(), failure);
         } finally {

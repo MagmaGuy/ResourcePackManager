@@ -149,7 +149,7 @@ public final class RspmBungeePlugin extends Plugin {
                 scheduler,
                 backendList,
                 workingDir,
-                config.networkHttpOffset(),
+                config,
                 mixerLogger,
                 geyserPluginDir,
                 effectiveKey,

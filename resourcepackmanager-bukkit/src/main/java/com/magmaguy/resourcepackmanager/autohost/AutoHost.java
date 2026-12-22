@@ -350,7 +350,7 @@ public class AutoHost {
                     samePort ? GamePortHosting.deliveryUrl(currentSelfUrl, id) : currentSelfUrl, samePort));
         }
         String remoteId = rspUUID;
-        if (REMOTE_PUBLICATION.holds(remoteId, sha1)) {
+        if (remoteJavaAllowed() && REMOTE_PUBLICATION.holds(remoteId, sha1)) {
             routes.add(new ClientDeliveries.Route("remote", REMOTE_LABEL, MagmaguyRspClient.hostedPackUrl(remoteId), false));
         }
         return routes;
@@ -400,11 +400,21 @@ public class AutoHost {
         return true;
     }
 
+    // Delivery and publication have different lifetimes. Apply the same permission to a cached session,
+    // the first publication and a later client failure, including work queued before a reload.
+    private static boolean remoteJavaAllowed() {
+        return DefaultConfig.isAutoHost() && javaHostingRoute().allowsRemote();
+    }
+
+    private static JavaHostingRoute javaHostingRoute() {
+        return resolveJavaHostingRoute(DefaultConfig.isSelfHostForce(), DefaultConfig.isPreferSelfHost(),
+                DefaultConfig.isSelfHostEnabled(), DefaultConfig.isRemoteHosting());
+    }
+
     private static boolean canPrepareRemoteAlternate(LifecycleRun run, String sha1) {
         File pack = Mix.getFinalResourcePack();
         return run.active()
-                && DefaultConfig.isAutoHost()
-                && !DefaultConfig.isSelfHostForce()
+                && remoteJavaAllowed()
                 && client != null
                 && !run.remoteUploadRejected().get()
                 && pack != null && pack.length() <= MagmaguyRspClient.MAX_JAVA_UPLOAD_BYTES
@@ -464,7 +474,7 @@ public class AutoHost {
         @Override
         public void notReady(UUID id) {
             Player player = Bukkit.getPlayer(id);
-            if (player != null && !done) warnPackNotReady(player);
+            if (player != null && !done && remoteJavaAllowed()) warnPackNotReady(player);
         }
 
         @Override
@@ -813,9 +823,8 @@ public class AutoHost {
         // (local HTTP server, relay uploads) that initialize() is responsible for rebuilding.
         if (done
                 && rspUUID != null
-                && javaDeliveryEnabled
+                && remoteJavaAllowed()
                 && !networkModeActive
-                && !DefaultConfig.isSelfHostForce()
                 && selfHostedUrl == null
                 && REMOTE_PUBLICATION.holds(rspUUID, Mix.getFinalSHA1())) {
             RSPLogger.detail("Resource pack is unchanged and already hosted; skipping re-registration.");
@@ -839,6 +848,8 @@ public class AutoHost {
         announcedDelivery = false;
         done = false;
         rspUUID = null;
+        REMOTE_PUBLICATION.forget();
+        remoteAlternateNote = null;
         SELF_HOST_RECHECK.reset();
         PROXY_ADDRESSES.newLifecycle();
         lastSelfHostServerFailure = null;
@@ -866,10 +877,10 @@ public class AutoHost {
             } catch (Exception ignored) {
             }
         }
-        client = new MagmaguyRspClient(
-                ResourcePackManager.plugin.getLogger(),
-                DEFAULT_SOCKET_TIMEOUT,
-                UPLOAD_SOCKET_TIMEOUT);
+        boolean needsClient = remoteJavaAllowed() || (javaDeliveryEnabled && DefaultConfig.isOutsideChecks())
+                || (networkModeActive && networkServicesEnabled());
+        client = needsClient ? new MagmaguyRspClient(ResourcePackManager.plugin.getLogger(),
+                DEFAULT_SOCKET_TIMEOUT, UPLOAD_SOCKET_TIMEOUT) : null;
 
         // In network mode, start the always-on backend HTTP server immediately so the
         // proxy plugin's NetworkSync can pull /bedrock.zip and /mappings.json from
@@ -884,6 +895,16 @@ public class AutoHost {
         // pack hosting is disabled. Do not accidentally upload or push the Java
         // pack in that configuration.
         if (!javaDeliveryEnabled || Mix.getFinalResourcePack() == null) return;
+        if (javaHostingRoute() == JavaHostingRoute.LOCAL_ONLY) {
+            // A private backend may never have a URL of its own. Offer to players already online
+            // (including after reload) and keep them waiting for a matching signed proxy offer.
+            broadcastResourcePackSync(run);
+            if (!DefaultConfig.isSelfHostEnabled() || !canCheckSelfHost()) {
+                lastSelfHostCheck = !DefaultConfig.isSelfHostEnabled() ? "off (selfHostEnabled: false)"
+                        : "outside checks off and no explicit self-host address";
+                return;
+            }
+        }
         RSPLogger.detail("Starting autohost!");
 
         keepAlive = new BukkitRunnable() {
@@ -915,7 +936,7 @@ public class AutoHost {
                                 selfHostRecheckApplies(run))) {
                             recheckSelfHost(run);
                         }
-                        if (rspUUID == null) return;
+                        if (!remoteJavaAllowed() || rspUUID == null) return;
                         if (System.nanoTime() < nextStillAliveNanos) return;
                         try {
                             sendStillAlive(run);
@@ -935,7 +956,7 @@ public class AutoHost {
                         }
                     } else {
                         checkFileExistence(run);
-                        if (!done && rspUUID == null && counter % 10 == 0) {
+                        if (remoteJavaAllowed() && !done && rspUUID == null && counter % 10 == 0) {
                             Logger.warn("Failed to connect to remote server to autohost the resource pack!");
                         }
                         counter++;
@@ -949,7 +970,8 @@ public class AutoHost {
 
     /** Whether a failed self-host check is run again while players are served another way. */
     private static boolean selfHostRecheckApplies(LifecycleRun run) {
-        return selfHostRecheckApplies(NetworkMode.isActive(), run.remoteUploadRejected().get(),
+        return remoteJavaAllowed() && canCheckSelfHost()
+                && selfHostRecheckApplies(NetworkMode.isActive(), run.remoteUploadRejected().get(),
                 DefaultConfig.isSelfHostForce(), DefaultConfig.isPreferSelfHost(), DefaultConfig.isSelfHostEnabled());
     }
 
@@ -962,7 +984,7 @@ public class AutoHost {
     static boolean selfHostRecheckApplies(boolean network, boolean uploadRejected, boolean selfHostForce,
                                           boolean preferSelfHost, boolean selfHostEnabled) {
         return network && !uploadRejected
-                && resolveJavaHostingRoute(selfHostForce, preferSelfHost, selfHostEnabled) == JavaHostingRoute.SELF_HOST_FIRST;
+                && resolveJavaHostingRoute(selfHostForce, preferSelfHost, selfHostEnabled, true) == JavaHostingRoute.SELF_HOST_FIRST;
     }
 
     /**
@@ -1069,13 +1091,21 @@ public class AutoHost {
     }
 
     /** How the Java pack reaches players this lifecycle. */
-    enum JavaHostingRoute {FORCED_SELF_HOST, SELF_HOST_FIRST, REMOTE}
+    enum JavaHostingRoute {
+        FORCED_SELF_HOST, LOCAL_ONLY, SELF_HOST_FIRST, REMOTE;
+
+        boolean allowsRemote() {
+            return this == SELF_HOST_FIRST || this == REMOTE;
+        }
+    }
 
     /** Selects Java delivery from hosting preferences; network topology owns HTTP lifetime separately. */
     static JavaHostingRoute resolveJavaHostingRoute(boolean selfHostForce,
                                                     boolean preferSelfHost,
-                                                    boolean selfHostEnabled) {
+                                                    boolean selfHostEnabled,
+                                                    boolean remoteHosting) {
         if (selfHostForce) return JavaHostingRoute.FORCED_SELF_HOST;
+        if (!remoteHosting) return JavaHostingRoute.LOCAL_ONLY;
         if (preferSelfHost && selfHostEnabled) return JavaHostingRoute.SELF_HOST_FIRST;
         return JavaHostingRoute.REMOTE;
     }
@@ -1113,14 +1143,15 @@ public class AutoHost {
             fallbackToSelfHost(run);
             return;
         }
-        JavaHostingRoute route = resolveJavaHostingRoute(
-                DefaultConfig.isSelfHostForce(),
-                DefaultConfig.isPreferSelfHost(),
-                DefaultConfig.isSelfHostEnabled());
+        JavaHostingRoute route = javaHostingRoute();
 
         // selfHostForce short-circuits everything — straight to self-host, no probe, no remote.
         if (route == JavaHostingRoute.FORCED_SELF_HOST) {
             fallbackToSelfHost(run);
+            return;
+        }
+        if (route == JavaHostingRoute.LOCAL_ONLY) {
+            tryVerifiedSelfHost(run, false);
             return;
         }
 
@@ -1160,7 +1191,7 @@ public class AutoHost {
     private static boolean registerRemote(LifecycleRun run) {
         synchronized (REMOTE_LOCK) {
             MagmaguyRspClient c = client;
-            if (c == null || !run.active()) return false;
+            if (c == null || !run.active() || !remoteJavaAllowed()) return false;
             String sha1 = Mix.getFinalSHA1();
             if (REMOTE_PUBLICATION.holds(rspUUID, sha1)) return true;
 
@@ -1257,10 +1288,19 @@ public class AutoHost {
         return passed;
     }
 
+    private static boolean canCheckSelfHost() {
+        return DefaultConfig.isOutsideChecks() || !DefaultConfig.getSelfHostExternalHost().isBlank()
+                || !DefaultConfig.getSelfHostExternalUrl().isBlank();
+    }
+
     private static boolean runSelfHostCheck(LifecycleRun run, boolean remoteUnavailable, boolean recheck) {
         if (!run.active() || Mix.getFinalResourcePack() == null) return false;
         if (!DefaultConfig.isSelfHostEnabled()) {
             lastSelfHostCheck = "not attempted, selfHostEnabled is false";
+            return false;
+        }
+        if (!canCheckSelfHost()) {
+            lastSelfHostCheck = "outside checks off and no explicit self-host address";
             return false;
         }
         java.net.URI externalUrl;
@@ -1279,7 +1319,8 @@ public class AutoHost {
         String configuredHost = DefaultConfig.getSelfHostExternalHost();
         // A proxy address that arrives after this point is not in this check; a failure retries it soon.
         SELF_HOST_RECHECK.attemptStarted();
-        List<String> listedCandidates = NetworkMode.isActive() && (configuredHost == null || configuredHost.isBlank())
+        List<String> listedCandidates = DefaultConfig.isOutsideChecks() && NetworkMode.isActive()
+                && (configuredHost == null || configuredHost.isBlank())
                 ? PROXY_ADDRESSES.candidates() : List.of();
         if (externalUrl == null) {
             detected = resolveExternalHost(run);
@@ -1397,11 +1438,22 @@ public class AutoHost {
                     "this server could not download the pack from its own listener ("
                             + (internal == null ? "interrupted" : internal) + ")");
         }
+        if (!DefaultConfig.isOutsideChecks()) {
+            // Only an explicit administrator address can reach this branch. Never publish a player claim
+            // or a proxy-listed backend merely because the server can reach it from inside its own network.
+            return locallyCheckedRoute(label, url, packDownloadFailure(url, pack));
+        }
         MagmaguyRspClient c = client;
         RouteVerifier.Result outside = ROUTE_VERIFIER.verifyFromOutside(verificationUrl, c == null ? null : c::probe);
         if (!run.active()) return new SelfHostRouteReport(label, url, null, outside, null, false, false, "interrupted");
         RSPLogger.detail("Self-host check, " + label + ": outside check " + outside.outcome() + " — " + outside.detail());
         return decideRoute(label, url, outside, () -> packDownloadFailure(url, pack));
+    }
+
+    static SelfHostRouteReport locallyCheckedRoute(String label, String url, String failure) {
+        return new SelfHostRouteReport(label, url, null, null, failure, failure == null, false,
+                failure == null ? "outside checks off, configured address passed a local download check"
+                        : "outside checks off, configured address failed a local download check (" + failure + ")");
     }
 
     /**
@@ -1656,12 +1708,13 @@ public class AutoHost {
         // The session and the pack this upload is for: what gets confirmed below is exactly that pair.
         String session = rspUUID;
         String sha1 = Mix.getFinalSHA1();
-        if (!run.active() || client == null || session == null) return false;
+        MagmaguyRspClient activeClient = client;
+        if (!run.active() || !remoteJavaAllowed() || activeClient == null || session == null) return false;
         RSPLogger.detail("Uploading resource!");
 
         UploadResult result;
         try {
-            result = client.upload(session, Mix.getFinalResourcePack(), sha1);
+            result = activeClient.upload(session, Mix.getFinalResourcePack(), sha1);
         } catch (IOException e) {
             if (!run.active()) return false;
             Logger.warn("Failed to communicate with remote server during upload!");
@@ -1681,9 +1734,10 @@ public class AutoHost {
     }
 
     private static void sendStillAlive(LifecycleRun run) throws IOException {
-        if (!run.active() || client == null || rspUUID == null) return;
+        MagmaguyRspClient activeClient = client;
+        if (!run.active() || !remoteJavaAllowed() || activeClient == null || rspUUID == null) return;
         try {
-            if (!client.stillAlive(rspUUID)) {
+            if (!activeClient.stillAlive(rspUUID)) {
                 if (!run.active()) return;
                 // Non-2xx — session may have expired. Reset UUID to trigger re-initialization.
                 // With a self-hosted route in use this was only the second route: drop it quietly.
@@ -1764,6 +1818,7 @@ public class AutoHost {
             stallWatchTask = null;
         }
         GamePortHosting.stop();
+        playerHostRoutes = null;
         // Cleared so that a re-enable does a full registration again. The skip in initialize()
         // assumes the keepAlive task below is still running; leaving this set across a shutdown
         // would skip re-registering and leave the host entry with nothing keeping it alive.
@@ -1784,7 +1839,7 @@ public class AutoHost {
         // the proxy stops seeing it immediately rather than waiting up to
         // 30 min for TTL. The client uses a dedicated two-second request here;
         // if it fails, the hoster's TTL sweep will catch up.
-        if (NetworkMode.isActive() && backendId != null
+        if (NetworkMode.isActive() && backendId != null && DefaultConfig.isRemoteHosting()
                 && !MagmaguyRspClient.isRemoteRelayDisabled()) {
             try {
                 String networkKey = NetworkMode.getNetworkKey();
@@ -1845,10 +1900,7 @@ public class AutoHost {
      * and the only cost is the periodic upload of a small Bedrock zip.</p>
      */
     private static void startBedrockRelayUploadTask(LifecycleRun run) {
-        if (MagmaguyRspClient.isRemoteRelayDisabled()) {
-            RSPLogger.detail("Remote Bedrock relay disabled by JVM system-test property; direct backend HTTP remains active.");
-            return;
-        }
+        if (!networkServicesEnabled()) return;
         if (relayUploadTask != null) return;
         ensureBackendId();
         relayUploadTask = new BukkitRunnable() {
@@ -1905,7 +1957,7 @@ public class AutoHost {
      * a fresh BedrockConversion.
      */
     private static void requestRelayReconcile(LifecycleRun run, long publicationGeneration) {
-        if (MagmaguyRspClient.isRemoteRelayDisabled() || !run.active()) return;
+        if (!networkServicesEnabled() || !run.active()) return;
         Bukkit.getScheduler().runTaskAsynchronously(ResourcePackManager.plugin,
                 () -> reconcileRelay(run, publicationGeneration));
     }
@@ -1944,17 +1996,29 @@ public class AutoHost {
         return true;
     }
 
+    private static boolean networkServicesEnabled() {
+        return !MagmaguyRspClient.isRemoteRelayDisabled()
+                && (DefaultConfig.isRemoteHosting() || DefaultConfig.isEndpointRegistry());
+    }
+
     private static boolean reconcileRelayOnce(LifecycleRun run, long requestedGeneration) {
         boolean retry = false;
         RELAY_IO_LOCK.lock();
         try {
             if (!run.active()
                     || requestedGeneration != BEDROCK_PUBLICATION_GENERATION.get()
-                    || MagmaguyRspClient.isRemoteRelayDisabled()) return false;
+                    || !networkServicesEnabled()) return false;
             MagmaguyRspClient relayClient = client;
             String id = backendId;
             String networkKey = NetworkMode.getNetworkKey();
             if (relayClient == null || id == null || networkKey == null || networkKey.isBlank()) return false;
+
+            if (!DefaultConfig.isRemoteHosting()) {
+                // Port discovery needs only the internal listener, never a pack, mappings or relay deletes.
+                PackHttpServer server = selfHostServer;
+                if (server != null) announceBackendEndpoint(relayClient, networkKey, server.port());
+                return true;
+            }
 
             if (!bedrockPublicationAuthorized) {
                 run.relayReceipts().clear();
@@ -2460,9 +2524,9 @@ public class AutoHost {
             if (playerHostRoutes == null) {
                 playerHostRoutes = new PlayerHostRoutes(ROUTE_VERIFIER,
                         task -> Bukkit.getScheduler().runTaskAsynchronously(ResourcePackManager.plugin, task),
-                        url -> {
+                        !DefaultConfig.isOutsideChecks() ? null : url -> {
                             MagmaguyRspClient c = client;
-                            if (c == null) throw new IOException("no magmaguy.com client");
+                            if (c == null || !DefaultConfig.isOutsideChecks()) throw new IOException("outside checks unavailable");
                             return c.probe(url);
                         },
                         new com.magmaguy.resourcepackmanager.http.delivery.LocalListeners(
@@ -2497,7 +2561,7 @@ public class AutoHost {
     /** Whether magmaguy.com holds the current pack, as the main route or as the second one. */
     public static boolean isRemoteHoldingPack() {
         String sha1 = Mix.getFinalSHA1();
-        return REMOTE_PUBLICATION.holds(rspUUID, sha1);
+        return remoteJavaAllowed() && REMOTE_PUBLICATION.holds(rspUUID, sha1);
     }
 
     public static String getRemoteAlternateNote() {
@@ -2533,7 +2597,7 @@ public class AutoHost {
         for (ProxyRouteMessage offer : proxyOffers.values()) {
             if (sha1 != null && sha1.equalsIgnoreCase(offer.sha1()) && !offer.baseUrls().isEmpty()) current++;
         }
-        return new int[]{current, proxyOffers.size(), proxyJavaDeliverySeen ? 1 : 0};
+        return new int[]{current, proxyOffers.size(), proxyJavaDeliverySeen || !proxyOffers.isEmpty() ? 1 : 0};
     }
 
     /** The hosts proxies' server lists give for this backend, oldest first; empty before any proxy said so. */
@@ -2572,7 +2636,7 @@ public class AutoHost {
     }
 
     private static void announceBackendEndpoint(MagmaguyRspClient relayClient, String networkKey, int httpPort) {
-        if (MagmaguyRspClient.isRemoteRelayDisabled()) return;
+        if (!DefaultConfig.isEndpointRegistry() || MagmaguyRspClient.isRemoteRelayDisabled()) return;
         if (relayClient == null) return;
         if (networkKey == null || networkKey.isBlank()) return;
         if (httpPort <= 0) return;
@@ -2588,7 +2652,9 @@ public class AutoHost {
                     Bukkit.getServer().getPort(),
                     httpPort);
         } catch (IOException e) {
-            Logger.warn("Bedrock endpoint announcement failed: " + e.getMessage());
+            String message = "Backend endpoint announcement failed: " + e.getMessage();
+            if (DefaultConfig.isRemoteHosting()) Logger.warn(message);
+            else RSPLogger.detail(message);
         }
     }
 
@@ -2666,7 +2732,7 @@ public class AutoHost {
 
         // Auto-detect via ipify / AWS check-ip. Cached for the session.
         Optional<String> publicIp = cachedPublicIp;
-        if (publicIp == null) {
+        if (publicIp == null && DefaultConfig.isOutsideChecks()) {
             if (!probeIfUnresolved) return "(not yet resolved)";
             MagmaguyRspClient c = client;
             publicIp = (c != null) ? c.detectPublicIp() : Optional.empty();
@@ -2674,7 +2740,7 @@ public class AutoHost {
             cachedPublicIp = publicIp;
             publicIp.ifPresent(ip -> RSPLogger.detail("Auto-detected public IPv4 for self-host URL: " + ip));
         }
-        if (publicIp.isPresent()) return publicIp.get();
+        if (publicIp != null && publicIp.isPresent()) return publicIp.get();
 
         String bukkitIp = Bukkit.getIp();
         if (bukkitIp != null && !bukkitIp.isBlank() && !bukkitIp.equals("0.0.0.0")) return bukkitIp;

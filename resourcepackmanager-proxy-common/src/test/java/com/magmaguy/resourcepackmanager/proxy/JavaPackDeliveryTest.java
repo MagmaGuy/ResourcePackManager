@@ -95,10 +95,24 @@ class JavaPackDeliveryTest {
     }
 
     private JavaPackDelivery newDelivery(boolean enabled) {
+        return newDelivery(enabled, RspmProxyConfig.defaults(0));
+    }
+
+    private JavaPackDelivery newDelivery(boolean enabled, RspmProxyConfig config) {
         // Offset 0: each fixture's HTTP server stands in for "Minecraft port + offset".
         return new JavaPackDelivery(QUIET, (task, delay, interval) -> () -> { }, () -> List.copyOf(backends),
                 () -> 0, List::of, tempDir.resolve("work").toFile(), KEY, () -> proxyPort,
-                () -> List.of((InetSocketAddress) listener.localAddress()), enabled);
+                () -> List.of((InetSocketAddress) listener.localAddress()), enabled, config);
+    }
+
+    private void disableOutsideChecks(HostPort address) {
+        ServerChannelInjector.eject(listener);
+        delivery.stop();
+        delivery = newDelivery(true, new RspmProxyConfig(0, true, true, false, false, false, address));
+        assertTrue(ServerChannelInjector.inject(listener, delivery.service()));
+        delivery.listenerHooked(true, null);
+        delivery.publicIpSource = () -> { throw new AssertionError("public IP lookup"); };
+        delivery.publicPortProbe = url -> { throw new AssertionError("outside check"); };
     }
 
     @AfterEach
@@ -135,6 +149,46 @@ class JavaPackDeliveryTest {
     private HttpResponse<byte[]> download(String url) throws Exception {
         return HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(url)).GET().build(),
                 HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    @Test
+    void privateProxyUsesOnlyItsConfiguredAddressAndSignsTheCurrentCopy() throws Exception {
+        HostPort configured = HostPort.parse("127.0.0.1", proxyPort);
+        disableOutsideChecks(configured);
+        UUID player = UUID.randomUUID();
+        HostPort claim = HostPort.parse("other.example.org", 25565);
+        delivery.playerConnecting(claim);
+        assertTrue(offer(player, claim, "lobby").baseUrls().isEmpty(), "no copy yet");
+        File pack = writePack("private.zip", 43, 32000);
+        addBackend("lobby", pack);
+        delivery.poll();
+        String payload = delivery.offerFor(player, claim, "lobby");
+        assertNull(ProxyRouteMessage.decode(payload, "wrong-key", player, System.currentTimeMillis()));
+        assertNull(ProxyRouteMessage.decode(payload, KEY, UUID.randomUUID(), System.currentTimeMillis()));
+        ProxyRouteMessage message = ProxyRouteMessage.decode(payload, KEY, player, System.currentTimeMillis());
+        assertEquals(sha1(pack), message.sha1());
+        assertEquals(List.of(configured.httpBase()), message.baseUrls());
+        assertFalse(message.pending());
+        assertTrue(delivery.snapshot().addresses().isEmpty());
+        var response = download(message.baseUrls().get(0) + GamePortPackService.packPath(message.sha1()));
+        assertEquals(200, response.statusCode());
+        assertArrayEquals(Files.readAllBytes(pack.toPath()), response.body());
+        delivery.listenerHooked(false, null);
+        assertTrue(offer(player, claim, "lobby").baseUrls().isEmpty(), "detached listener");
+    }
+
+    @Test
+    void withoutAnOutsideCheckOrExplicitAddressOnlyLocalProofCounts() throws Exception {
+        disableOutsideChecks(null);
+        addBackend("lobby", writePack("private.zip", 44, 32000));
+        delivery.poll();
+        UUID player = UUID.randomUUID();
+        HostPort claim = HostPort.parse("203.0.113.1", proxyPort);
+        waitFor(() -> !offer(player, claim, "lobby").pending());
+        assertTrue(offer(player, claim, "lobby").baseUrls().isEmpty());
+        HostPort local = HostPort.parse("127.0.0.1", proxyPort);
+        waitFor(() -> !offer(player, local, "lobby").baseUrls().isEmpty());
+        assertEquals(List.of(local.httpBase()), offer(player, local, "lobby").baseUrls());
     }
 
     @Test
@@ -479,7 +533,7 @@ class JavaPackDeliveryTest {
         List<String> logged = new CopyOnWriteArrayList<>();
         JavaPackDelivery behindFrontEnd = new JavaPackDelivery(recording(logged), (task, delay, interval) -> () -> { },
                 () -> List.copyOf(backends), () -> 0, List::of, tempDir.resolve("front").toFile(), KEY,
-                () -> proxyPort, () -> List.of((InetSocketAddress) listener.localAddress()), true);
+                () -> proxyPort, () -> List.of((InetSocketAddress) listener.localAddress()), true, RspmProxyConfig.defaults(0));
         try {
             behindFrontEnd.setProxyProtocolListener(() -> true);
             behindFrontEnd.listenerHooked(true, null);
@@ -587,7 +641,7 @@ class JavaPackDeliveryTest {
             JavaPackDelivery proxy = new JavaPackDelivery(QUIET, (task, delay, interval) -> () -> { },
                     () -> List.copyOf(backends), () -> 0, List::of, tempDir.resolve("reload").toFile(), KEY,
                     () -> proxyPort, () -> List.of((InetSocketAddress) listener.localAddress(),
-                    (InetSocketAddress) stalled.getLocalSocketAddress()), true);
+                    (InetSocketAddress) stalled.getLocalSocketAddress()), true, RspmProxyConfig.defaults(0));
             try {
                 proxy.listenerHooked(true, null);
                 List<HostPort> checked = new CopyOnWriteArrayList<>();
