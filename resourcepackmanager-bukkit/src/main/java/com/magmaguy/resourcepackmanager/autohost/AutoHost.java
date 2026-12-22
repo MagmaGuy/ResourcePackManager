@@ -2016,12 +2016,12 @@ public class AutoHost {
             String networkKey = NetworkMode.getNetworkKey();
             if (relayClient == null || id == null || networkKey == null || networkKey.isBlank()) return false;
 
-            // The proxy fetches the Java pack and plugin updates from this port too, so announcing it
-            // needs only the internal listener, never Bedrock output, mappings or relay deletes.
-            PackHttpServer server = selfHostServer;
-            if (server != null) announceBackendEndpoint(relayClient, networkKey, server.port());
-            if (!DefaultConfig.isRemoteHosting()) return true;
-            if (!run.active() || requestedGeneration != BEDROCK_PUBLICATION_GENERATION.get()) return false;
+            if (!DefaultConfig.isRemoteHosting()) {
+                // Port discovery needs only the internal listener, never a pack, mappings or relay deletes.
+                PackHttpServer server = selfHostServer;
+                if (server != null) announceBackendEndpoint(relayClient, networkKey, server.port());
+                return true;
+            }
 
             if (!bedrockPublicationAuthorized) {
                 run.relayReceipts().clear();
@@ -2041,6 +2041,10 @@ public class AutoHost {
                         retry = !deletion.confirmed() && deletion.retryable();
                     }
                 } else {
+                    PackHttpServer server = selfHostServer;
+                    if (server != null) announceBackendEndpoint(relayClient, networkKey, server.port());
+                    if (!run.active() || requestedGeneration != BEDROCK_PUBLICATION_GENERATION.get()) return false;
+
                     try {
                         // The ZIP embeds the complete set manifest and is uploaded
                         // last as the commit artifact. Until it changes, a new
@@ -2406,10 +2410,10 @@ public class AutoHost {
             Logger.warn("[ERROR] Backend HTTP server failed to bind on port " + port
                     + ": " + e.getMessage());
             Logger.warn("[ERROR] The proxy gets no packs from this backend, neither directly nor through magmaguy.com.");
-            Logger.warn("[ERROR] If another process is using port " + port + ", set selfHostPort to a different value");
-            Logger.warn("[ERROR] in plugins/ResourcePackManager/config.yml, OR change networkHttpOffset-v2 to push");
-            Logger.warn("[ERROR] the auto-derived port away from the collision (then change network-http-offset-v2");
-            Logger.warn("[ERROR] on the proxy too). Restart this server afterwards.");
+            Logger.warn("[ERROR] If another process is using port " + port + ", stop it, or change networkHttpOffset-v2");
+            Logger.warn("[ERROR] in plugins/ResourcePackManager/config.yml and network-http-offset-v2 on the proxy to the");
+            Logger.warn("[ERROR] same new value. Setting another selfHostPort works only if this server makes a Bedrock");
+            Logger.warn("[ERROR] pack, because the proxy is not told the port otherwise. Restart this server afterwards.");
             // The relay cannot stand in: a proxy uses relay files only for a backend it knows by
             // its port announcement, and there is no port to announce.
         }

@@ -93,6 +93,7 @@ final class BackendPortAnnouncementTest {
         set(Mix.class, "finalResourcePack", null);
         set(Mix.class, "finalSHA1", null);
         set(DefaultConfig.class, "autoHost", false);
+        set(DefaultConfig.class, "remoteHosting", true);
         set(DefaultConfig.class, "selfHostPort", -1);
         set(DefaultConfig.class, "selfHostExternalUrl", "");
         hosterOverride.close();
@@ -101,8 +102,21 @@ final class BackendPortAnnouncementTest {
         server.close();
     }
 
+    /** Registering it would send magmaguy.com a server's ports and address that it does not get otherwise. */
     @Test
-    void aBackendWithoutBedrockOutputAnnouncesItsPort() throws Exception {
+    void aBackendWithoutBedrockOutputDoesNotRegisterItsPort() throws Exception {
+        set(AutoHost.class, "selfHostServer", PackHttpServer.start(temp.resolve("none.zip").toFile(), 0, "/rspm.zip"));
+
+        AutoHost.withdrawBedrockOutputs();
+        for (Runnable task : new ArrayList<>(server.asyncTasks)) task.run();
+
+        assertEquals(List.of("/rsp/bedrock/delete"),
+                requests.stream().map(request -> request.substring(0, request.indexOf(' '))).toList());
+    }
+
+    @Test
+    void withRemoteHostingOffTheRegistryStillLearnsThePort() throws Exception {
+        set(DefaultConfig.class, "remoteHosting", false);
         PackHttpServer own = PackHttpServer.start(temp.resolve("none.zip").toFile(), 0, "/rspm.zip");
         set(AutoHost.class, "selfHostServer", own);
 
@@ -132,7 +146,7 @@ final class BackendPortAnnouncementTest {
         HttpURLConnection connection = (HttpURLConnection) URI.create("http://127.0.0.1:"
                 + DefaultConfig.getSelfHostPort() + PackHttpServer.EXECUTABLE_UPDATE_PATH).toURL().openConnection();
         assertEquals(401, connection.getResponseCode(), "the route a proxy recognizes this backend by");
-        assertEquals(1, server.asyncTasks.size(), "and the port is announced");
+        assertEquals(1, server.asyncTasks.size(), "and the relay task runs, which announces the port of a backend with a Bedrock pack");
     }
 
     @Test

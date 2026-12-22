@@ -241,7 +241,7 @@ public final class ProxyStatusRenderer {
                 line.accept("&c  — most likely the backend HTTP port is unreachable from this proxy.");
                 line.accept("&c  • CONNECT_FAILED → check velocity.toml addresses + firewall.");
                 line.accept(snapshot.config().endpointRegistry()
-                        ? "&c    Linked backends announce their HTTP port. For others, match network-http-offset-v2."
+                        ? "&c    Linked backends with a Bedrock pack announce their port. Else match network-http-offset-v2."
                         : "&c    Match network-http-offset-v2 to each backend's networkHttpOffset-v2.");
                 line.accept("&c  • NOT_FOUND_404  → run `/rspm status` on the backend; its Bedrock");
                 line.accept("&c    diagnostic block will tell you why it's not producing a pack.");
