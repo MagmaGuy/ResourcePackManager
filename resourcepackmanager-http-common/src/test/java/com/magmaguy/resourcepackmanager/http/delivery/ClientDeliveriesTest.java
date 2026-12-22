@@ -704,7 +704,23 @@ class ClientDeliveriesTest {
         // Bytes are moving: not stalled however long it takes.
         assertInstanceOf(NoAction.class, deliveries.tick(player, "Steve", SHA, null, 9_000_000L, true, false));
         // The download broke off and nothing followed.
-        assertInstanceOf(Stop.class, deliveries.tick(player, "Steve", SHA, null, 2_000_000L + 46_000L, false, true));
+        assertInstanceOf(NoAction.class, deliveries.tick(player, "Steve", SHA, null, 9_010_000L, false, true));
+        assertInstanceOf(Stop.class, deliveries.tick(player, "Steve", SHA, null, 9_010_000L + 46_000L, false, true));
+    }
+
+    /** The 45 seconds used to count from the moment the player accepted, so a long download that broke off had none. */
+    @Test
+    void aBrokenOffDownloadGetsItsGraceFromTheBreak() {
+        deliveries.offer(player, SHA, SIZE, List.of(SAME_PORT, REMOTE), true, 0);
+        deliveries.status(player, "Steve", "ACCEPTED", SHA, null, 1_000L);
+        assertInstanceOf(NoAction.class, deliveries.tick(player, "Steve", SHA, null, 300_000L, true, false));
+        assertInstanceOf(NoAction.class, deliveries.tick(player, "Steve", SHA, null, 305_000L, false, true));
+        assertInstanceOf(NoAction.class, deliveries.tick(player, "Steve", SHA, null, 349_000L, false, true));
+        // The client reconnected: a second break starts a new grace.
+        assertInstanceOf(NoAction.class, deliveries.tick(player, "Steve", SHA, null, 351_000L, true, true));
+        assertInstanceOf(NoAction.class, deliveries.tick(player, "Steve", SHA, null, 400_000L, false, true));
+        assertInstanceOf(NoAction.class, deliveries.tick(player, "Steve", SHA, null, 445_000L, false, true));
+        assertInstanceOf(Pending.class, deliveries.tick(player, "Steve", SHA, null, 446_000L, false, true));
     }
 
     @Test

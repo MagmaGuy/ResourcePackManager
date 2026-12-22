@@ -113,6 +113,8 @@ public final class ClientDeliveries {
         Route current;
         Phase phase = Phase.OFFERED;
         long phaseSinceMillis;
+        /** When the download was first seen broken off, or -1 while it is not. */
+        long brokenOffSinceMillis = -1L;
         long attempt;
         int sends;
         int sameRouteRetries;
@@ -269,8 +271,11 @@ public final class ClientDeliveries {
         long waited = nowMillis - session.phaseSinceMillis;
         boolean stalled;
         if (session.current.selfServed()) {
+            if (progressing || !aborted) session.brokenOffSinceMillis = -1L;
+            else if (session.brokenOffSinceMillis < 0) session.brokenOffSinceMillis = nowMillis;
             if (progressing) return new NoAction();
-            stalled = aborted ? waited > ABORTED_GRACE_MILLIS : waited > stallLimit(session);
+            stalled = aborted ? nowMillis - session.brokenOffSinceMillis > ABORTED_GRACE_MILLIS
+                    : waited > stallLimit(session);
         } else {
             stalled = waited > stallLimit(session);
         }
@@ -564,6 +569,7 @@ public final class ClientDeliveries {
     private void enter(Session session, Phase phase, long nowMillis) {
         session.phase = phase;
         session.phaseSinceMillis = nowMillis;
+        session.brokenOffSinceMillis = -1L;
         session.attempt = ++attemptSequence;
     }
 
