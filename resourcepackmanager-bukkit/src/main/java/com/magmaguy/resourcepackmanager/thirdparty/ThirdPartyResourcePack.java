@@ -10,18 +10,20 @@ import com.magmaguy.resourcepackmanager.config.compatibleplugins.CompatiblePlugi
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.Sha1;
 import lombok.Getter;
 import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpResponse;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.core5.http.HttpEntity;
+import org.apache.hc.core5.util.Timeout;
 import org.bukkit.Bukkit;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
 
-import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
-import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -62,6 +64,12 @@ public class ThirdPartyResourcePack {
     @Getter
     private boolean done = false;
 
+    /** Failed attempts in a row before the merge goes on without waiting for a source. */
+    private static final int STAGING_ATTEMPTS = 3;
+    private static final long DOWNLOAD_RETRY_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(5);
+    private volatile int stagingFailures = 0;
+    private volatile long lastDownloadNanos;
+
     private static volatile boolean mixInProgress = false;
     private static final Object MIX_COMPLETION_MONITOR = new Object();
     private static volatile MixCancellation activeMixCancellation = null;
@@ -100,7 +108,8 @@ public class ThirdPartyResourcePack {
 
     private void finishPendingSourcePublication(SourceRevision revision, boolean success) {
         PendingSourcePublication request = pendingSourcePublication.get();
-        if (request == null || revision == null || Objects.equals(request.before(), revision.metadata())
+        // No fingerprint: the file is being replaced, so the publication is still to come.
+        if (request == null || revision == null || revision.fingerprint() == null || Objects.equals(request.before(), revision.metadata())
                 || !Objects.equals(SHA1, revision.fingerprint())) return;
         if (!pendingSourcePublication.compareAndSet(request, null)) return;
         var plugin = ResourcePackManager.plugin;
@@ -120,6 +129,8 @@ public class ThirdPartyResourcePack {
         this.mixerFilename = mixerFilename(pluginName, mixerFilenameSuffix);
         this.url = url;
         this.localPath = localPath;
+        this.zips = zips;
+        this.cluster = cluster;
 
         if (isConfigurationExcludedPlugin(pluginName)) {
             isEnabled = false;
@@ -143,9 +154,6 @@ public class ThirdPartyResourcePack {
             return;
         }
 
-        this.zips = zips;
-        this.cluster = cluster;
-
         if (localPath != null) SHA1 = getSourceFingerprint();
 
         // Check if source file matches existing mixer file - if so, no changes occurred and it's stable
@@ -165,8 +173,19 @@ public class ThirdPartyResourcePack {
         if (DefaultConfig.getPriorityOrder().contains(pluginName))
             priority = DefaultConfig.getPriorityOrder().indexOf(pluginName);
 
+        // Two sources for one mixer file would keep overwriting each other: the latest registration counts.
+        thirdPartyResourcePacks.removeIf(pack -> pack.mixerFilename.equals(mixerFilename));
         thirdPartyResourcePacks.add(this);
         done = true;
+    }
+
+    /**
+     * Registers again what plugins registered through the API. {@link #shutdown()} forgets every source, and
+     * after a reload those plugins do not call the API a second time.
+     */
+    public static void restoreApiRegistrations(java.util.Map<String, ThirdPartyResourcePack> registrations) {
+        registrations.replaceAll((name, pack) -> thirdPartyResourcePacks.contains(pack) ? pack
+                : new ThirdPartyResourcePack(pack.pluginName, pack.localPath, pack.url, pack.zips, pack.cluster, null));
     }
 
     private static BukkitTask resourcePackChangeWatcher = null;
@@ -236,11 +255,10 @@ public class ThirdPartyResourcePack {
                 boolean stableAlreadySent = true;
                 for (ThirdPartyResourcePack thirdPartyResourcePack : thirdPartyResourcePacks) {
                     if (!thirdPartyResourcePack.isEnabled) continue;
+                    thirdPartyResourcePack.retryFailedDownload(generation);
+                    // Null while the source is missing or unreadable. That settles like any other state, and
+                    // staging then decides whether the merge goes on without it.
                     String sourceFingerprint = thirdPartyResourcePack.getSourceFingerprint();
-                    if (sourceFingerprint == null) {
-                        readyToSend = false;
-                        continue;
-                    }
                     if (!Objects.equals(sourceFingerprint, thirdPartyResourcePack.SHA1)) {
                         thirdPartyResourcePack.ticksWithoutChange = 0;
                         thirdPartyResourcePack.SHA1 = sourceFingerprint;
@@ -293,8 +311,9 @@ public class ThirdPartyResourcePack {
                                         }
                                         if (!isMixRunCancelled(cancellation, generation)) {
                                             for (var entry : sourceRevisions.entrySet()) {
-                                                if (mixSucceeded) entry.getKey().lastPublishedSourceFingerprint = entry.getValue().fingerprint();
-                                                entry.getKey().finishPendingSourcePublication(entry.getValue(), mixSucceeded);
+                                                boolean published = mixSucceeded && entry.getKey().stagingFailures == 0;
+                                                if (published) entry.getKey().lastPublishedSourceFingerprint = entry.getValue().fingerprint();
+                                                entry.getKey().finishPendingSourcePublication(entry.getValue(), published);
                                             }
                                         }
                                         activeMixCancellation = null;
@@ -348,11 +367,50 @@ public class ThirdPartyResourcePack {
         for (ThirdPartyResourcePack thirdPartyResourcePack : thirdPartyResourcePacks) {
             if (cancellationRequested != null && cancellationRequested.getAsBoolean()) return false;
             if (!thirdPartyResourcePack.isEnabled) continue;
-            if (!thirdPartyResourcePack.stageLatestSource()) {
-                allPrepared = false;
+            if (thirdPartyResourcePack.stageLatestSource()) {
+                thirdPartyResourcePack.stagingFailures = 0;
+                continue;
             }
+            if (cancellationRequested != null && cancellationRequested.getAsBoolean()) return false;
+            if (!thirdPartyResourcePack.goesOnWithoutSource()) allPrepared = false;
         }
         return allPrepared;
+    }
+
+    /**
+     * Counts a failed attempt. A source that keeps failing must not hold back every other pack, so after
+     * {@link #STAGING_ATTEMPTS} in a row the merge uses the copy of its last success, or leaves it out.
+     */
+    private boolean goesOnWithoutSource() {
+        if (stagingFailures < STAGING_ATTEMPTS && ++stagingFailures == STAGING_ATTEMPTS) {
+            Logger.warn("The resource pack of " + pluginName + " could not be read " + STAGING_ATTEMPTS
+                    + " times in a row, so the other packs are merged without waiting for it. "
+                    + (mixerCloneExists()
+                    ? "Its last good copy stays in the merged pack; delete mixer/" + mixerFilename + " to leave it out. "
+                    : "It is missing from the merged pack. ")
+                    + "Check " + (localPath == null ? url : file.getPath()) + ". The pack is merged again once "
+                    + (localPath == null ? "the download works." : "its files change."));
+        }
+        return stagingFailures >= STAGING_ATTEMPTS;
+    }
+
+    /** Tries a failed download again now and then: unlike a file, a URL does not show that it works again. */
+    private void retryFailedDownload(long generation) {
+        if (localPath != null || stagingFailures < STAGING_ATTEMPTS || mixInProgress
+                || System.nanoTime() - lastDownloadNanos < DOWNLOAD_RETRY_NANOS) return;
+        lastDownloadNanos = System.nanoTime();
+        Bukkit.getScheduler().runTaskAsynchronously(ResourcePackManager.plugin, () -> {
+            if (generation != watchdogGeneration || !cloneRemoteRSP()) return;
+            Logger.info("The resource pack of " + pluginName + " can be downloaded again. Merging it now.");
+            stagingFailures = 0;
+            stableResourcePackSent = false;
+        });
+    }
+
+    /** A staging problem: a warning while attempts count, silent narration once the merge goes on without the source. */
+    private void warnStaging(String message) {
+        if (stagingFailures < STAGING_ATTEMPTS) Logger.warn(message);
+        else RSPLogger.detail(message);
     }
 
     private static void notifyResourcePackSending() {
@@ -634,14 +692,19 @@ public class ThirdPartyResourcePack {
             mixerResourcePack = getTarget().toFile();
             return true;
         }
-        Logger.warn("Failed to zip resource pack for " + pluginName + " from " + file.getPath());
+        warnStaging("Failed to zip resource pack for " + pluginName + " from " + file.getPath());
         mixerResourcePack = null;
         return false;
     }
 
+    // Named after mixerFilename so multiple registrations under the same pluginName don't collide.
+    private File clusterTemp() {
+        return getTarget().resolveSibling(mixerFilename.replace("_resource_pack.zip", "_cluster_temp")).toFile();
+    }
+
     private boolean processCluster() {
         if (!file.isDirectory()) {
-            Logger.warn("Cluster path for " + pluginName + " is not a directory: " + file.getPath());
+            warnStaging("Cluster path for " + pluginName + " is not a directory: " + file.getPath());
             mixerResourcePack = null;
             return false;
         }
@@ -650,7 +713,7 @@ public class ThirdPartyResourcePack {
         if (clusterContents == null) throw new java.io.UncheckedIOException(
                 new IOException("Could not enumerate resource pack cluster: " + file));
         if (clusterContents.length == 0) {
-            Logger.warn("Cluster directory for " + pluginName + " is empty: " + file.getPath());
+            warnStaging("Cluster directory for " + pluginName + " is empty: " + file.getPath());
             mixerResourcePack = null;
             return false;
         }
@@ -659,9 +722,7 @@ public class ThirdPartyResourcePack {
         if (!mixerDir.exists()) mixerDir.mkdir();
 
         // Merge all cluster sub-packs into a temporary directory
-        // Derive temp dir name from mixerFilename so multiple registrations under the same pluginName don't collide.
-        String clusterTempName = mixerFilename.replace("_resource_pack.zip", "_cluster_temp");
-        File clusterTemp = new File(mixerDir.getPath() + File.separatorChar + clusterTempName);
+        File clusterTemp = clusterTemp();
         com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner.delete(clusterTemp);
         if (!clusterTemp.mkdirs()) throw new IllegalStateException("Could not create cluster staging: " + clusterTemp);
 
@@ -690,7 +751,7 @@ public class ThirdPartyResourcePack {
             mixerResourcePack = targetZip;
             RSPLogger.detail("Created merged cluster pack: " + targetZip.getAbsolutePath());
         } else {
-            Logger.warn("Failed to zip merged cluster for " + pluginName);
+            warnStaging("Failed to zip merged cluster for " + pluginName);
             mixerResourcePack = null;
         }
 
@@ -723,9 +784,6 @@ public class ThirdPartyResourcePack {
             if (existingCloneSHA1 != null && existingCloneSHA1.equals(SHA1)) {
                 mixerResourcePack = getTarget().toFile();
                 return true;
-            } else {
-                RSPLogger.detail("Clearing outdated resource pack in " + getTarget());
-                getTarget().toFile().delete();
             }
         }
 
@@ -756,18 +814,54 @@ public class ThirdPartyResourcePack {
     private boolean attemptClone() {
         try {
             RSPLogger.detail("Cloning resource pack from " + file.toPath());
-            mixerResourcePack = Files.copy(Path.of(file.getAbsolutePath()), Path.of(getTarget().toAbsolutePath().toString()), StandardCopyOption.REPLACE_EXISTING).toFile();
+            publishToMixer(candidate -> Files.copy(file.toPath(), candidate, StandardCopyOption.REPLACE_EXISTING));
             return true;
+        } catch (java.util.zip.ZipException e) {
+            warnStaging("The resource pack of " + pluginName + " at " + file.getPath() + " is not a readable zip: " + e.getMessage());
         } catch (java.nio.file.FileSystemException e) {
-            Logger.warn("Resource pack file is locked for " + pluginName + "; staging will retry after the source settles.");
-            mixerResourcePack = null;
-            return false;
+            warnStaging("Resource pack file is locked for " + pluginName + "; staging will retry after the source settles.");
         } catch (Exception e) {
-            Logger.warn("Failed to clone resource pack from " + file.getPath() + " to the mixer folder!");
-            e.printStackTrace();
-            mixerResourcePack = null;
-            return false;
+            warnStaging("Failed to clone resource pack from " + file.getPath() + " to the mixer folder! " + e);
         }
+        mixerResourcePack = null;
+        return false;
+    }
+
+    private interface CandidateWriter {
+        void write(Path candidate) throws IOException;
+    }
+
+    /**
+     * Replaces the pack's copy in the mixer folder in one step, and only with a complete, readable zip. Until
+     * then the copy of the last success stays, so a source that fails keeps its content in the merged pack.
+     */
+    private void publishToMixer(CandidateWriter writer) throws IOException {
+        Files.createDirectories(getTarget().getParent());
+        // Not named .zip: the merge takes every zip in this folder.
+        Path candidate = Files.createTempFile(getTarget().getParent(), ".rspm-source-", ".tmp");
+        try {
+            writer.write(candidate);
+            new java.util.zip.ZipFile(candidate.toFile()).close();
+            com.magmaguy.resourcepackmanager.mixer.engine.internal.ZipUtil.publishAtomically(candidate, getTarget());
+            mixerResourcePack = getTarget().toFile();
+        } finally {
+            Files.deleteIfExists(candidate);
+        }
+    }
+
+    // A server that accepts nothing or sends nothing must not hold up the merge for minutes.
+    private static CloseableHttpClient downloadClient() {
+        return HttpClients.custom()
+                .setConnectionManager(PoolingHttpClientConnectionManagerBuilder.create()
+                        .setDefaultConnectionConfig(ConnectionConfig.custom()
+                                .setConnectTimeout(Timeout.ofSeconds(10))
+                                .setSocketTimeout(Timeout.ofSeconds(30))
+                                .build())
+                        .build())
+                .setDefaultRequestConfig(RequestConfig.custom()
+                        .setResponseTimeout(Timeout.ofSeconds(30))
+                        .build())
+                .build();
     }
 
     private boolean cloneRemoteRSP() {
@@ -775,8 +869,9 @@ public class ThirdPartyResourcePack {
         // Ask the server whether the copy downloaded last time is still current. The validators
         // are only sent while that copy is intact, so a 304 always reuses the exact bytes the
         // server last sent; a changed pack still comes back as a full 200 download.
+        lastDownloadNanos = System.nanoTime();
         RemoteValidators validators = readRemoteValidators();
-        try (CloseableHttpClient httpClient = HttpClients.createDefault()) {
+        try (CloseableHttpClient httpClient = downloadClient()) {
             HttpGet httpGet = new HttpGet(url);
             if (validators != null) {
                 if (validators.etag() != null) httpGet.addHeader("If-None-Match", validators.etag());
@@ -795,45 +890,30 @@ public class ThirdPartyResourcePack {
                 if (statusCode == 200) {
                     HttpEntity responseEntity = response.getEntity();
                     if (responseEntity != null) {
-                        // Save the response as a zip file
-                        File zipFile = getTarget().toFile();
-                        deleteRemoteValidators();
-                        if (zipFile.exists()) {
-                            RSPLogger.detail("Target file exists, deleting it: " + zipFile.getAbsolutePath());
-                            zipFile.delete();
-                        }
-                        zipFile.createNewFile();
-
-                        try (InputStream inStream = new BufferedInputStream(responseEntity.getContent());
-                             FileOutputStream outStream = new FileOutputStream(zipFile)) {
-
-                            byte[] buffer = new byte[4096];
-                            int bytesRead;
-                            while ((bytesRead = inStream.read(buffer)) != -1) {
-                                outStream.write(buffer, 0, bytesRead);
-                            }
-
-                            RSPLogger.detail("Successfully downloaded the resource pack to " + zipFile.getAbsolutePath());
-                            mixerResourcePack = zipFile;
-                            outStream.close();
-                            writeRemoteValidators(zipFile,
+                        try (InputStream inStream = responseEntity.getContent()) {
+                            // The sidecar names the SHA-1 of the copy it describes, so an old one is ignored.
+                            publishToMixer(candidate -> Files.copy(inStream, candidate, StandardCopyOption.REPLACE_EXISTING));
+                            RSPLogger.detail("Successfully downloaded the resource pack to " + getTarget());
+                            writeRemoteValidators(getTarget().toFile(),
                                     response.getFirstHeader("ETag") == null ? null : response.getFirstHeader("ETag").getValue(),
                                     response.getFirstHeader("Last-Modified") == null ? null : response.getFirstHeader("Last-Modified").getValue());
                             return true;
+                        } catch (java.util.zip.ZipException e) {
+                            warnStaging(url + " did not answer with a readable zip for the resource pack of " + pluginName + ": " + e.getMessage());
                         } catch (Exception e) {
-                            Logger.warn("Failed to write resource pack from remote!");
+                            warnStaging("Failed to write resource pack from remote! " + e);
                         }
                     } else {
-                        Logger.warn("Response entity is null");
+                        warnStaging("Response entity is null");
                     }
                 } else {
-                    Logger.warn("Unexpected response status: " + statusCode);
+                    warnStaging("Unexpected response status " + statusCode + " from " + url + " for the resource pack of " + pluginName);
                 }
             } catch (Exception e) {
-                Logger.warn("Failed to communicate with remote server when downloading resource pack for plugin " + pluginName + "!");
+                warnStaging("Failed to communicate with remote server when downloading resource pack for plugin " + pluginName + "!");
             }
         } catch (Exception e) {
-            Logger.warn("Failed to connect to url " + url + " to download resource pack for plugin " + pluginName);
+            warnStaging("Failed to connect to url " + url + " to download resource pack for plugin " + pluginName);
         }
         mixerResourcePack = null;
         return false;
@@ -912,7 +992,7 @@ public class ThirdPartyResourcePack {
     private boolean stageLatestSource() {
         if (!isEnabled) return true;
         if (localPath != null && !file.exists()) {
-            Logger.warn("Resource pack source for " + pluginName + " is missing: " + file.getPath());
+            warnStaging("Resource pack source for " + pluginName + " is missing: " + file.getPath());
             return false;
         }
         if (file != null && file.isDirectory()) {
@@ -933,8 +1013,10 @@ public class ThirdPartyResourcePack {
                 stagedArchiveFingerprint = getSHA1(getTarget().toFile());
                 if (stagedArchiveFingerprint != null) writeStagedSourceIdentity();
                 return stagedArchiveFingerprint != null;
-            } catch (IOException failure) {
-                Logger.warn("Could not stage resource pack " + pluginName + ": " + failure.getMessage());
+            } catch (IOException | RuntimeException failure) {
+                // A half-merged cluster folder would be taken for a pack of its own.
+                com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner.delete(clusterTemp());
+                warnStaging("Could not stage resource pack " + pluginName + ": " + failure.getMessage());
                 return false;
             }
         }
@@ -1010,7 +1092,7 @@ public class ThirdPartyResourcePack {
             lastObservationNanos = now;
             return observedFingerprint;
         } catch (Exception e) {
-            Logger.warn("Failed to fingerprint resource pack directory for " + pluginName + ": " + file.getPath());
+            warnStaging("Failed to fingerprint resource pack directory for " + pluginName + ": " + file.getPath());
             return null;
         }
     }

@@ -209,6 +209,8 @@ public class ResourcePackManager extends JavaPlugin {
 
     private void syncInitialization(PluginInitializationContext initializationContext) {
         initializationContext.step("Change Watchdog");
+        ThirdPartyResourcePack.restoreApiRegistrations(
+                com.magmaguy.resourcepackmanager.api.ResourcePackManagerAPI.thirdPartyResourcePackHashMap);
         ThirdPartyResourcePack.startResourcePackChangeWatchdog();
 
         initializationContext.step("Event Listeners");

@@ -1,0 +1,256 @@
+package com.magmaguy.resourcepackmanager.thirdparty;
+
+import com.magmaguy.resourcepackmanager.StandInServer;
+import com.magmaguy.resourcepackmanager.api.ResourcePackManagerAPI;
+import com.magmaguy.resourcepackmanager.config.DefaultConfig;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
+
+import static com.magmaguy.resourcepackmanager.StandInServer.set;
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * One dead download, deleted file or empty folder used to stop every merge for as long as it lasted, and a failed
+ * download deleted the copy of the last good one. Runs the real watchdog, staging and mixer on a folder; only the
+ * server around them is a stand-in that records what is scheduled.
+ */
+final class FailedSourceTest {
+    @TempDir
+    Path plugins;
+    private StandInServer server;
+    private HttpServer http;
+    private volatile int status = 200;
+    private volatile byte[] body = new byte[0];
+
+    @BeforeEach
+    void startServer() throws Exception {
+        server = new StandInServer(Files.createDirectories(plugins.resolve("ResourcePackManager")).toFile());
+        set(DefaultConfig.class, "priorityOrder", List.of("Good", "Broken"));
+        set(DefaultConfig.class, "autoHost", false);
+        set(DefaultConfig.class, "bedrockConversionEnabled", false);
+
+        http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        http.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(status, body.length == 0 ? -1 : body.length);
+                if (body.length > 0) exchange.getResponseBody().write(body);
+            }
+        });
+        http.start();
+        zip(plugins.resolve("Good/pack.zip"), "good.txt", "good");
+    }
+
+    @AfterEach
+    void stopServer() throws Exception {
+        http.stop(0);
+        ThirdPartyResourcePack.shutdown();
+        ResourcePackManagerAPI.thirdPartyResourcePackHashMap.clear();
+        server.close();
+    }
+
+    @Test
+    void aDownloadThatNeverWorkedIsLeftOutAndTheOtherPacksAreMerged() throws Exception {
+        status = 404;
+        good();
+        download();
+        runUntilMerged();
+
+        assertEquals("good", merged("good.txt"));
+        assertNotices(1, "It is missing from the merged pack");
+    }
+
+    @Test
+    void anEmptyClusterFolderDoesNotStopTheMerge() throws Exception {
+        Files.createDirectories(plugins.resolve("Broken/resource_pack"));
+        good();
+        new ThirdPartyResourcePack("Broken", "Broken/resource_pack", null, false, true, null);
+        runUntilMerged();
+
+        assertEquals("good", merged("good.txt"));
+        assertNotices(1, "Broken");
+    }
+
+    @Test
+    void aFailedDownloadKeepsTheLastGoodCopyWhateverTheServerAnswers() throws Exception {
+        body = zip("broken.txt", "first");
+        good();
+        download();
+        runUntilMerged();
+        assertEquals("first", merged("broken.txt"));
+
+        for (Object[] answer : new Object[][]{{404, new byte[0]}, {500, new byte[0]},
+                {200, "<html>file not found</html>".getBytes()}, {200, java.util.Arrays.copyOf(body, 40)}}) {
+            status = (int) answer[0];
+            body = (byte[]) answer[1];
+            for (int attempt = 0; attempt < 3; attempt++) prepare();
+            assertTrue(prepare(), "the merge goes on after repeated failures");
+            assertEquals("first", read(plugins.resolve("ResourcePackManager/mixer/Broken_resource_pack.zip"), "broken.txt"));
+        }
+
+        Files.delete(plugins.resolve("Good/pack.zip"));
+        zip(plugins.resolve("Good/pack.zip"), "good.txt", "changed");
+        runUntilMerged();
+        assertEquals("changed", merged("good.txt"));
+        assertEquals("first", merged("broken.txt"));
+        assertNotices(1, "Its last good copy stays in the merged pack");
+    }
+
+    @Test
+    void aSourceDeletedWhileTheServerRunsNoLongerStopsLaterMerges() throws Exception {
+        Path source = plugins.resolve("Broken/pack.zip");
+        zip(source, "broken.txt", "first");
+        good();
+        new ThirdPartyResourcePack("Broken", "Broken/pack.zip", null, true, false, null);
+        runUntilMerged();
+
+        Files.delete(source);
+        zip(plugins.resolve("Good/pack.zip"), "good.txt", "changed");
+        runUntilMerged();
+        assertEquals("changed", merged("good.txt"));
+        assertEquals("first", merged("broken.txt"));
+        assertNotices(1, "Broken");
+
+        zip(source, "broken.txt", "second");
+        runUntilMerged();
+        assertEquals("second", merged("broken.txt"), "the pack rejoins once its file is back");
+    }
+
+    @Test
+    void anUnreadableSourceZipDoesNotReplaceTheLastGoodCopy() throws Exception {
+        Path source = plugins.resolve("Broken/pack.zip");
+        zip(source, "broken.txt", "first");
+        good();
+        new ThirdPartyResourcePack("Broken", "Broken/pack.zip", null, true, false, null);
+        runUntilMerged();
+
+        Files.writeString(source, "half written");
+        runUntilMerged();
+        assertEquals("first", merged("broken.txt"));
+    }
+
+    @Test
+    void aDownloadThatWorksAgainIsMergedWithoutAnyOtherChange() throws Exception {
+        status = 503;
+        good();
+        ThirdPartyResourcePack pack = download();
+        runUntilMerged();
+
+        status = 200;
+        body = zip("broken.txt", "back");
+        for (int tick = 0; tick < 5; tick++) server.asyncTimer.run();
+        assertTrue(server.asyncTasks.isEmpty(), "not asked again at once");
+
+        Field lastDownload = ThirdPartyResourcePack.class.getDeclaredField("lastDownloadNanos");
+        lastDownload.setAccessible(true);
+        lastDownload.setLong(pack, System.nanoTime() - java.util.concurrent.TimeUnit.MINUTES.toNanos(6));
+        server.asyncTimer.run();
+        assertEquals(1, server.asyncTasks.size());
+        server.asyncTasks.poll().run();
+        runUntilMerged();
+        assertEquals("back", merged("broken.txt"));
+    }
+
+    @Test
+    void apiRegistrationsSurviveAReload() throws Exception {
+        zip(plugins.resolve("Broken/pack.zip"), "broken.txt", "api");
+        // What /etd install does: register, then reload at once.
+        ResourcePackManagerAPI.registerLocalResourcePack("Broken", "Broken/pack.zip", false, false, true, null);
+        ThirdPartyResourcePack.shutdown();
+        good();
+        ThirdPartyResourcePack.restoreApiRegistrations(ResourcePackManagerAPI.thirdPartyResourcePackHashMap);
+        runUntilMerged();
+        assertEquals("api", merged("broken.txt"));
+
+        ThirdPartyResourcePack registered = ResourcePackManagerAPI.thirdPartyResourcePackHashMap.get("Broken");
+        ThirdPartyResourcePack.restoreApiRegistrations(ResourcePackManagerAPI.thirdPartyResourcePackHashMap);
+        assertSame(registered, ResourcePackManagerAPI.thirdPartyResourcePackHashMap.get("Broken"));
+        assertEquals(2, ThirdPartyResourcePack.thirdPartyResourcePacks.size());
+    }
+
+    @Test
+    void theLatestRegistrationOfANameReplacesTheEarlierOne() throws Exception {
+        zip(plugins.resolve("Broken/old.zip"), "broken.txt", "old");
+        zip(plugins.resolve("Broken/new.zip"), "broken.txt", "new");
+        ResourcePackManagerAPI.registerLocalResourcePack("Broken", "Broken/old.zip", false, false, true, null);
+        ResourcePackManagerAPI.registerLocalResourcePack("Broken", "Broken/new.zip", false, false, true, null);
+        assertEquals(1, ThirdPartyResourcePack.thirdPartyResourcePacks.size());
+        runUntilMerged();
+        assertEquals("new", merged("broken.txt"));
+    }
+
+    private void good() {
+        new ThirdPartyResourcePack("Good", "Good/pack.zip", null, true, false, null);
+    }
+
+    private ThirdPartyResourcePack download() {
+        return new ThirdPartyResourcePack("Broken", null,
+                "http://127.0.0.1:" + http.getAddress().getPort() + "/pack.zip", true, false, null);
+    }
+
+    private static boolean prepare() {
+        return ThirdPartyResourcePack.prepareResourcePacksForMix(() -> false);
+    }
+
+    /** Ticks the watchdog, running each merge it schedules, until everything it knows is sent. */
+    private void runUntilMerged() {
+        if (server.asyncTimer == null) ThirdPartyResourcePack.startResourcePackChangeWatchdog();
+        int quietTicks = 0;
+        for (int tick = 0; tick < 60 && quietTicks < 5; tick++) {
+            server.asyncTimer.run();
+            quietTicks++;
+            while (!server.asyncTasks.isEmpty()) {
+                server.asyncTasks.poll().run();
+                quietTicks = 0;
+            }
+        }
+        assertEquals(5, quietTicks, () -> "still merging: " + server.warnings);
+    }
+
+    private String merged(String entry) throws IOException {
+        return read(plugins.resolve("ResourcePackManager/output/ResourcePackManager_RSP.zip"), entry);
+    }
+
+    private void assertNotices(int count, String text) {
+        List<String> notices = server.warnings.stream().filter(line -> line.contains("times in a row")).toList();
+        assertEquals(count, notices.size(), server.warnings::toString);
+        assertTrue(notices.getFirst().contains(text), notices.getFirst());
+    }
+
+    private static byte[] zip(String entry, String content) throws IOException {
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
+            for (String[] file : new String[][]{
+                    {"pack.mcmeta", "{\"pack\":{\"pack_format\":46,\"description\":\"test\"}}"}, {entry, content}}) {
+                zip.putNextEntry(new ZipEntry(file[0]));
+                zip.write(file[1].getBytes());
+                zip.closeEntry();
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    private static void zip(Path target, String entry, String content) throws IOException {
+        Files.createDirectories(target.getParent());
+        Files.write(target, zip(entry, content));
+    }
+
+    private static String read(Path zip, String entry) throws IOException {
+        try (ZipFile file = new ZipFile(zip.toFile())) {
+            ZipEntry found = file.getEntry(entry);
+            return found == null ? null : new String(file.getInputStream(found).readAllBytes());
+        }
+    }
+}
