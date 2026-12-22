@@ -158,6 +158,7 @@ public final class RspmVelocityPlugin {
                     workingDir.toPath(),
                     !config.geyserExtensionAutoInstall() || geyserPluginDir == null
                             ? null : geyserPluginDir.toPath(),
+                    effectiveKey,
                     logger,
                     RspmVelocityPlugin.class);
         } catch (Exception exception) {

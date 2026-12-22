@@ -2,6 +2,7 @@ package com.magmaguy.resourcepackmanager.proxy;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.magmaguy.resourcepackmanager.http.ExecutableUpdateProof;
 import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
 import com.magmaguy.resourcepackmanager.http.NetworkAccessToken;
 import com.magmaguy.resourcepackmanager.http.NetworkKeyResolver;
@@ -46,6 +47,7 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Proxy-side orchestrator. For each backend in the proxy's server list, pulls
@@ -187,7 +189,7 @@ public final class NetworkSync {
     private final MixerLogger mixerLogger;
     private final File geyserPluginDir;
     private final Consumer<MergedPack> onMergedPackReady;
-    private final Predicate<Path> onPluginUpdateCandidate;
+    private final Predicate<ProxyPluginUpdateCoordinator.Offer> onPluginUpdateCandidate;
     private final HttpClient http;
     private final BackendParticipation participation;
     private Set<String> failedParticipants = Set.of();
@@ -237,6 +239,11 @@ public final class NetworkSync {
      * cannot stall updates forever.
      */
     private final Set<String> acceptedPluginUpdateCandidates = new TreeSet<>();
+    /**
+     * Backends whose current candidate came without a proof and was already offered to the
+     * coordinator. The same bytes are not inspected again until the backend sends a proof.
+     */
+    private final Set<String> unprovenPluginUpdateCandidates = new TreeSet<>();
 
     /** Per-backend retry state for HTTP 401 on /rspm-update.jar only. */
     private final Map<String, ExecutableUpdateAuthRetry> executableUpdateAuthRetries =
@@ -313,7 +320,7 @@ public final class NetworkSync {
             File geyserPluginDir,
             String networkKey,
             Consumer<MergedPack> onMergedPackReady,
-            Predicate<Path> onPluginUpdateCandidate) {
+            Predicate<ProxyPluginUpdateCoordinator.Offer> onPluginUpdateCandidate) {
         this(logger, scheduler, backendList, workingDir, RspmProxyConfig.defaults(networkHttpOffset),
                 mixerLogger, geyserPluginDir, networkKey, onMergedPackReady, onPluginUpdateCandidate);
     }
@@ -328,7 +335,7 @@ public final class NetworkSync {
             File geyserPluginDir,
             String networkKey,
             Consumer<MergedPack> onMergedPackReady,
-            Predicate<Path> onPluginUpdateCandidate) {
+            Predicate<ProxyPluginUpdateCoordinator.Offer> onPluginUpdateCandidate) {
         this.logger = logger;
         this.scheduler = scheduler;
         this.backendList = backendList;
@@ -512,6 +519,7 @@ public final class NetworkSync {
                     pruneRelayInbox(relayInboxRoot, List.of());
                     prunePluginUpdateCandidates(pluginUpdateCandidatesDir, Set.of());
                     acceptedPluginUpdateCandidates.clear();
+                    unprovenPluginUpdateCandidates.clear();
                     executableUpdateAuthRetries.clear();
                     lastFetchOutcomes.clear();
                     clearPublishedPack("the proxy has no configured backends", pollGeneration);
@@ -529,6 +537,7 @@ public final class NetworkSync {
             prunePluginUpdateCandidates(
                     pluginUpdateCandidatesDir, liveBackendDirectories);
             acceptedPluginUpdateCandidates.retainAll(liveBackendDirectories);
+            unprovenPluginUpdateCandidates.retainAll(liveBackendDirectories);
             executableUpdateAuthRetries.keySet().retainAll(liveBackendDirectories);
             lastFetchOutcomes.keySet().removeIf(key -> {
                 int separator = key.indexOf(':');
@@ -584,11 +593,16 @@ public final class NetworkSync {
                             pluginUpdateCandidatesDir, sanitized + ".jar");
                     String authorization = NetworkAccessToken.authorizationValue(
                             PackHttpServer.EXECUTABLE_UPDATE_TOKEN_DOMAIN, networkKey);
+                    // The answer has to prove knowledge of the network key for this request,
+                    // also when it is a 304 for a candidate cached earlier.
+                    String nonce = ExecutableUpdateProof.newNonce();
+                    AtomicReference<String> proof = new AtomicReference<>();
                     boolean downloaded = fetchIfChanged(
                             b, endpoint, PackHttpServer.EXECUTABLE_UPDATE_PATH,
-                            updateCandidate, authorization, pollGeneration);
+                            updateCandidate, authorization, nonce, proof, pollGeneration);
                     if (downloaded) {
                         acceptedPluginUpdateCandidates.remove(sanitized);
+                        unprovenPluginUpdateCandidates.remove(sanitized);
                     }
                     FetchOutcome updateOutcome = lastFetchOutcomes.get(
                             sanitized + ":" + PackHttpServer.EXECUTABLE_UPDATE_PATH);
@@ -596,9 +610,11 @@ public final class NetworkSync {
                             && updateOutcome.kind() == FetchOutcome.Kind.NOT_MODIFIED_304
                             && updateCandidate.isFile();
                     if ((downloaded || reusableCachedCandidate)
-                            && !acceptedPluginUpdateCandidates.contains(sanitized)) {
+                            && !acceptedPluginUpdateCandidates.contains(sanitized)
+                            && (proof.get() != null || unprovenPluginUpdateCandidates.add(sanitized))) {
                         try {
-                            if (onPluginUpdateCandidate.test(updateCandidate.toPath())) {
+                            if (onPluginUpdateCandidate.test(new ProxyPluginUpdateCoordinator.Offer(
+                                    b.name(), updateCandidate.toPath(), nonce, proof.get()))) {
                                 acceptedPluginUpdateCandidates.add(sanitized);
                             }
                         } catch (Throwable throwable) {
@@ -1518,12 +1534,17 @@ public final class NetworkSync {
      * servers use their strong ETag. Any other status or transport error is logged
      * and swallowed. The protected executable-update route applies bounded retry
      * backoff after HTTP 401; other failures are tried again on the next poll.
+     *
+     * @param proofNonce sent with the request, for the backend's {@link ExecutableUpdateProof}
+     * @param proof      receives the proof in the answer, or {@code null}
      */
     private boolean fetchIfChanged(BackendListProvider.Backend b,
                                    ResolvedBackendEndpoint endpoint,
                                    String path,
                                    File dest,
                                    String authorization,
+                                   String proofNonce,
+                                   AtomicReference<String> proof,
                                    long pollGeneration) {
         if (!isActive(pollGeneration)) return false;
         String url = "http://" + endpoint.host() + ":" + endpoint.port() + path;
@@ -1543,6 +1564,7 @@ public final class NetworkSync {
             if (authorization != null) {
                 reqBuilder.header("Authorization", authorization);
             }
+            reqBuilder.header(ExecutableUpdateProof.NONCE_HEADER, proofNonce);
             boolean hasCachedArtifact = dest.isFile();
             String localEtag = hasCachedArtifact ? readPersistedEtag(etagSidecar) : null;
             boolean conditionalRequest = hasCachedArtifact && localEtag != null;
@@ -1578,6 +1600,7 @@ public final class NetworkSync {
             if (!isActive(pollGeneration)) return false;
 
             int status = resp.statusCode();
+            proof.set(resp.headers().firstValue(ExecutableUpdateProof.PROOF_HEADER).orElse(null));
             if (status == 304) {
                 clearExecutableUpdateAuthRetry(path, outcomeKey);
                 if (!conditionalRequest || !dest.isFile()) {

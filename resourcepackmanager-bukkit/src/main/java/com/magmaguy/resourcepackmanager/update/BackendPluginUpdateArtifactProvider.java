@@ -3,6 +3,7 @@ package com.magmaguy.resourcepackmanager.update;
 import com.magmaguy.resourcepackmanager.ResourcePackManager;
 import com.magmaguy.resourcepackmanager.bridge.UniversalPluginJarInspector;
 import com.magmaguy.resourcepackmanager.bridge.UniversalPluginJarInstaller;
+import com.magmaguy.resourcepackmanager.http.PackHttpServer;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -42,7 +43,7 @@ public final class BackendPluginUpdateArtifactProvider {
         }
     }
 
-    public static File current(JavaPlugin plugin) {
+    public static PackHttpServer.ExecutableUpdate current(JavaPlugin plugin) {
         if (plugin == null) return null;
         File pluginsDirectory = plugin.getDataFolder().getParentFile();
         Path runningJar = null;
@@ -54,7 +55,7 @@ public final class BackendPluginUpdateArtifactProvider {
         return current(pluginsDirectory == null ? null : pluginsDirectory.toPath(), runningJar);
     }
 
-    static synchronized File current(Path pluginsDirectory, Path runningJar) {
+    static synchronized PackHttpServer.ExecutableUpdate current(Path pluginsDirectory, Path runningJar) {
         java.util.Set<Path> candidates = new java.util.LinkedHashSet<>();
         if (downloadedUpdate != null) candidates.add(downloadedUpdate);
         if (pluginsDirectory != null) {
@@ -98,6 +99,7 @@ public final class BackendPluginUpdateArtifactProvider {
             }
         }
         inspections.keySet().retainAll(candidates.stream().map(path -> path.toAbsolutePath().normalize()).toList());
-        return newest == null ? null : newest.jar().toFile();
+        return newest == null ? null : new PackHttpServer.ExecutableUpdate(
+                newest.jar().toFile(), newest.version(), newest.sha256());
     }
 }

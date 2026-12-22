@@ -90,6 +90,13 @@ public final class PackHttpServer implements AutoCloseable {
         }
     }
 
+    /** An update jar as the backend inspected it: the version and SHA-256 its proof covers. */
+    public record ExecutableUpdate(File file, String version, String sha256) {
+        public ExecutableUpdate {
+            Objects.requireNonNull(file, "file");
+        }
+    }
+
     /**
      * Told about requests to this server's file routes, for reachability checks
      * and delivery diagnostics. Called on HTTP worker threads.
@@ -217,18 +224,26 @@ public final class PackHttpServer implements AutoCloseable {
      * HTTP listener. Missing/incorrect credentials receive 401. A missing
      * network key fails closed with 503; the raw key is never accepted as a
      * bearer token.</p>
+     *
+     * <p>The token identifies the proxy to this server. For the other direction a
+     * proxy sends {@link ExecutableUpdateProof#NONCE_HEADER}, and the answer proves
+     * with {@link ExecutableUpdateProof#PROOF_HEADER} that this server holds the
+     * network key, also on a 304. Proxies that send no nonce are served as before.</p>
      */
     public void registerProtectedExecutableRoute(String path,
-                                                 Supplier<File> fileSupplier,
+                                                 Supplier<ExecutableUpdate> updateSupplier,
                                                  Supplier<String> networkKeySupplier) {
         validateRoutePath(path);
-        Objects.requireNonNull(fileSupplier, "fileSupplier");
+        Objects.requireNonNull(updateSupplier, "updateSupplier");
         Objects.requireNonNull(networkKeySupplier, "networkKeySupplier");
         FileRoute route = new FileRoute(
-                () -> descriptorOrNull(fileSupplier.get(), null),
+                () -> {
+                    ExecutableUpdate update = updateSupplier.get();
+                    return descriptorOrNull(update == null ? null : update.file(), null);
+                },
                 "application/java-archive");
         registerRouteIfAbsent(path, exchange -> serveProtectedExecutable(
-                exchange, path, route, networkKeySupplier));
+                exchange, path, route, updateSupplier, networkKeySupplier));
     }
 
     /**
@@ -251,6 +266,7 @@ public final class PackHttpServer implements AutoCloseable {
     private static void serveProtectedExecutable(HttpExchange exchange,
                                                   String routePath,
                                                   FileRoute route,
+                                                  Supplier<ExecutableUpdate> updateSupplier,
                                                   Supplier<String> networkKeySupplier)
             throws IOException {
         if (!routePath.equals(exchange.getRequestURI().getPath())) {
@@ -293,6 +309,14 @@ public final class PackHttpServer implements AutoCloseable {
             exchange.close();
             return;
         }
+
+        String nonce = exchange.getRequestHeaders().getFirst(ExecutableUpdateProof.NONCE_HEADER);
+        ExecutableUpdate update = nonce == null ? null : updateSupplier.get();
+        String proof = update == null ? null
+                : ExecutableUpdateProof.sign(networkKey, nonce, update.version(), update.sha256());
+        // If the jar is replaced between here and the response, the proof does not match
+        // the bytes sent and the proxy asks again on its next poll.
+        if (proof != null) exchange.getResponseHeaders().set(ExecutableUpdateProof.PROOF_HEADER, proof);
 
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
         exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");

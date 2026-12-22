@@ -186,6 +186,7 @@ class NetworkSyncFeatureTest {
                     tempDir.resolve("proxy-root/update-work"),
                     running,
                     geyser,
+                    NETWORK_KEY,
                     logger(diagnostics));
             NetworkSync sync = new NetworkSync(
                     logger(diagnostics), noScheduler(), backends, work.toFile(), OFFSET,
@@ -228,11 +229,20 @@ class NetworkSyncFeatureTest {
         try {
             server.registerFileRoute(PackHttpServer.GEYSER_MAPPINGS_PATH, fixture.mappings().toFile(), "application/json");
             server.registerProtectedExecutableRoute(PackHttpServer.EXECUTABLE_UPDATE_PATH,
-                    () -> executableUpdate == null ? null : executableUpdate.toFile(), () -> NETWORK_KEY);
+                    () -> executableUpdate == null ? null : updateArtifact(executableUpdate), () -> NETWORK_KEY);
             return server;
         } catch (RuntimeException | Error failure) {
             server.close();
             throw failure;
+        }
+    }
+
+    static PackHttpServer.ExecutableUpdate updateArtifact(Path jar) {
+        try {
+            var inspection = UniversalPluginJarInspector.inspect(jar);
+            return new PackHttpServer.ExecutableUpdate(jar.toFile(), inspection.version(), inspection.sha256());
+        } catch (IOException exception) {
+            throw new java.io.UncheckedIOException(exception);
         }
     }
 
@@ -309,7 +319,7 @@ class NetworkSyncFeatureTest {
         zip.closeEntry();
     }
 
-    private static Path makeUniversal(Path path, String version, String marker)
+    static Path makeUniversal(Path path, String version, String marker)
             throws IOException {
         Files.createDirectories(path.getParent());
         try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(path))) {
@@ -329,7 +339,7 @@ class NetworkSyncFeatureTest {
         return path;
     }
 
-    private static byte[] marker(Path jar) throws IOException {
+    static byte[] marker(Path jar) throws IOException {
         try (ZipFile zip = new ZipFile(jar.toFile())) {
             return zip.getInputStream(zip.getEntry("fixture-marker.txt")).readAllBytes();
         }
@@ -366,7 +376,7 @@ class NetworkSyncFeatureTest {
         }
     }
 
-    private static ProxyLogger logger(List<String> diagnostics) {
+    static ProxyLogger logger(List<String> diagnostics) {
         return new ProxyLogger() {
             public void info(String message) { diagnostics.add(message); }
             public void warn(String message) { diagnostics.add(message); }
@@ -374,7 +384,7 @@ class NetworkSyncFeatureTest {
         };
     }
 
-    private static MixerLogger mixerLogger(List<String> diagnostics) {
+    static MixerLogger mixerLogger(List<String> diagnostics) {
         return new MixerLogger() {
             public void info(String message) { diagnostics.add(message); }
             public void warn(String message) { diagnostics.add(message); }
@@ -382,7 +392,7 @@ class NetworkSyncFeatureTest {
         };
     }
 
-    private static ProxySchedulerAdapter noScheduler() {
+    static ProxySchedulerAdapter noScheduler() {
         return new ProxySchedulerAdapter() {
             public Cancellable scheduleRepeating(Runnable task, long initialDelayMillis, long intervalMillis) {
                 throw new AssertionError("unexpected scheduling");

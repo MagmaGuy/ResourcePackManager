@@ -13,6 +13,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Route-level coverage for {@link PackHttpServer#registerProtectedExecutableRoute}:
@@ -38,7 +40,7 @@ class ProtectedExecutableRouteTest {
         PackHttpServer server = PackHttpServer.start(pack.toFile(), 0, "/rspm.zip");
         server.registerProtectedExecutableRoute(
                 PackHttpServer.EXECUTABLE_UPDATE_PATH,
-                jar::toFile,
+                () -> new PackHttpServer.ExecutableUpdate(jar.toFile(), "9.9.9", sha256(bytes)),
                 () -> {
                     keyResolutions.incrementAndGet();
                     return networkKey;
@@ -48,9 +50,19 @@ class ProtectedExecutableRouteTest {
         return new Fixture(server, bytes, url);
     }
 
-    private static HttpResponse<byte[]> get(String url, String authorization) throws Exception {
+    private static String sha256(byte[] bytes) {
+        try {
+            return java.util.HexFormat.of().formatHex(
+                    java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    private static HttpResponse<byte[]> get(String url, String authorization, String... headers) throws Exception {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(url)).GET();
         if (authorization != null) request.header("Authorization", authorization);
+        if (headers.length > 0) request.headers(headers);
         return HttpClient.newHttpClient()
                 .send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
     }
@@ -96,6 +108,58 @@ class ProtectedExecutableRouteTest {
             assertEquals("nosniff",
                     response.headers().firstValue("X-Content-Type-Options").orElse(null));
         }
+    }
+
+    @Test
+    void answersProveTheNetworkKeyForTheRequestsOwnNonce(@TempDir Path tempDir) throws Exception {
+        Fixture fixture = startFixture(tempDir, new AtomicInteger(), NETWORK_KEY);
+        String token = NetworkAccessToken.authorizationValue(
+                PackHttpServer.EXECUTABLE_UPDATE_TOKEN_DOMAIN, NETWORK_KEY);
+        String sha256 = sha256(fixture.jarBytes());
+        try (PackHttpServer ignored = fixture.server()) {
+            String nonce = ExecutableUpdateProof.newNonce();
+            HttpResponse<byte[]> download = get(fixture.url(), token,
+                    ExecutableUpdateProof.NONCE_HEADER, nonce);
+            assertEquals(200, download.statusCode());
+            String proof = download.headers().firstValue(ExecutableUpdateProof.PROOF_HEADER).orElse(null);
+            assertTrue(ExecutableUpdateProof.verify(NETWORK_KEY, nonce, "9.9.9", sha256, proof));
+            assertFalse(ExecutableUpdateProof.verify(NETWORK_KEY, ExecutableUpdateProof.newNonce(),
+                    "9.9.9", sha256, proof));
+            assertFalse(ExecutableUpdateProof.verify(NETWORK_KEY, nonce, "9.9.8", sha256, proof));
+            assertFalse(ExecutableUpdateProof.verify(NETWORK_KEY, nonce, "9.9.9",
+                    sha256("other".getBytes()), proof));
+            assertFalse(ExecutableUpdateProof.verify("another-key", nonce, "9.9.9", sha256, proof));
+
+            String cachedNonce = ExecutableUpdateProof.newNonce();
+            HttpResponse<byte[]> notModified = get(fixture.url(), token,
+                    ExecutableUpdateProof.NONCE_HEADER, cachedNonce,
+                    "If-None-Match", download.headers().firstValue("ETag").orElseThrow());
+            assertEquals(304, notModified.statusCode());
+            assertTrue(ExecutableUpdateProof.verify(NETWORK_KEY, cachedNonce, "9.9.9", sha256,
+                    notModified.headers().firstValue(ExecutableUpdateProof.PROOF_HEADER).orElse(null)));
+
+            // An older proxy sends no nonce and still gets the jar.
+            HttpResponse<byte[]> olderProxy = get(fixture.url(), token);
+            assertEquals(200, olderProxy.statusCode());
+            assertTrue(olderProxy.headers().firstValue(ExecutableUpdateProof.PROOF_HEADER).isEmpty());
+
+            // Nothing is signed for a caller that does not hold the key.
+            HttpResponse<byte[]> stranger = get(fixture.url(), "Bearer not-the-token",
+                    ExecutableUpdateProof.NONCE_HEADER, nonce);
+            assertEquals(401, stranger.statusCode());
+            assertTrue(stranger.headers().firstValue(ExecutableUpdateProof.PROOF_HEADER).isEmpty());
+        }
+    }
+
+    @Test
+    void theBearerTokenCannotStandInForTheNetworkKey() {
+        String token = NetworkAccessToken.derive(PackHttpServer.EXECUTABLE_UPDATE_TOKEN_DOMAIN, NETWORK_KEY);
+        String nonce = ExecutableUpdateProof.newNonce();
+        String forged = ExecutableUpdateProof.sign(token, nonce, "9.9.9", "abc");
+        assertFalse(ExecutableUpdateProof.verify(NETWORK_KEY, nonce, "9.9.9", "abc", forged));
+        assertFalse(ExecutableUpdateProof.verify(NETWORK_KEY, nonce, "9.9.9", "abc", token));
+        assertFalse(ExecutableUpdateProof.verify(NETWORK_KEY, nonce, "9.9.9", "abc", null));
+        assertFalse(ExecutableUpdateProof.verify(null, nonce, "9.9.9", "abc", forged));
     }
 
     @Test

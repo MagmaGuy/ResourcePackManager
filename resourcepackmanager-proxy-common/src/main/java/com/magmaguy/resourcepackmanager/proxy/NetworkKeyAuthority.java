@@ -116,6 +116,11 @@ public final class NetworkKeyAuthority {
         return new Resolution(key, source, error == null, error);
     }
 
+    /** The key established in {@code dataDir}, or {@code null}; never creates one. */
+    static String persistedKey(Path dataDir) {
+        return dataDir == null ? null : readKey(dataDir.resolve(KEY_FILENAME)).key();
+    }
+
     private record KeyState(String key, byte[] malformedBytes) { }
 
     /** Unreadable existing identity fails; a successfully read malformed value retains the documented regeneration policy. */

@@ -24,6 +24,8 @@ public final class RspmBackendFixtureServer {
             "/server/plugins/resourcepackmanager/version";
     private static final String UPDATE_TOKEN_DOMAIN =
             "resourcepackmanager.network-executable-update.v1";
+    private static final String UPDATE_PROOF_DOMAIN =
+            "resourcepackmanager.network-executable-proof.v1";
 
     public static void main(String[] args) throws Exception {
         if (args.length < 2) {
@@ -56,10 +58,10 @@ public final class RspmBackendFixtureServer {
         register(server, "/mappings.json", root.resolve("mappings.json"), "application/json");
         // The production route identifies RSPM even before an update or network
         // key is available. Proxy discovery uses its anonymous HEAD challenge.
-        String expectedAuthorization = keyPem == null ? null : updateAuthorization(keyPem);
+        String networkKey = keyPem == null ? null : networkKey(keyPem);
         Path executable = updateJar;
         server.createContext(UPDATE_ROUTE,
-                exchange -> serveProtectedUpdate(exchange, executable, expectedAuthorization));
+                exchange -> serveProtectedUpdate(exchange, executable, networkKey));
         if (authorityJar != null) {
             Path release = authorityJar;
             server.createContext(AUTHORITY_ROUTE,
@@ -78,7 +80,7 @@ public final class RspmBackendFixtureServer {
     }
 
     private static void serveProtectedUpdate(
-            HttpExchange exchange, Path jar, String expectedAuthorization) {
+            HttpExchange exchange, Path jar, String networkKey) {
         try (exchange) {
             if (!exchange.getRequestURI().getPath().equals(UPDATE_ROUTE)) {
                 exchange.sendResponseHeaders(404, -1);
@@ -96,14 +98,20 @@ public final class RspmBackendFixtureServer {
                 exchange.sendResponseHeaders(401, -1);
                 return;
             }
-            if (expectedAuthorization == null) {
+            if (networkKey == null) {
                 exchange.sendResponseHeaders(503, -1);
                 return;
             }
-            if (!constantTimeEquals(expectedAuthorization, provided)) {
+            if (!constantTimeEquals("Bearer " + hmac(networkKey, UPDATE_TOKEN_DOMAIN), provided)) {
                 exchange.getResponseHeaders().set("WWW-Authenticate", UPDATE_AUTH_CHALLENGE);
                 exchange.sendResponseHeaders(401, -1);
                 return;
+            }
+            String nonce = exchange.getRequestHeaders().getFirst("X-RSPM-Update-Nonce");
+            if (nonce != null) {
+                exchange.getResponseHeaders().set("X-RSPM-Update-Proof", hmac(
+                        hmac(networkKey, UPDATE_PROOF_DOMAIN),
+                        nonce + ":" + pluginVersion(jar) + ":" + sha256(jar)));
             }
             serveOpenFile(exchange, jar, "application/java-archive", method);
         } catch (Exception exception) {
@@ -178,7 +186,7 @@ public final class RspmBackendFixtureServer {
         exchange.getResponseBody().write(bytes);
     }
 
-    private static String updateAuthorization(Path keyPem) throws Exception {
+    private static String networkKey(Path keyPem) throws Exception {
         byte[] keyHash = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(keyPem));
         long most = 0L;
         long least = 0L;
@@ -188,11 +196,14 @@ public final class RspmBackendFixtureServer {
         for (int index = 8; index < 16; index++) {
             least = (least << 8) | (keyHash[index] & 0xffL);
         }
-        String networkKey = new java.util.UUID(most, least).toString();
+        return new java.util.UUID(most, least).toString();
+    }
+
+    private static String hmac(String key, String message) throws Exception {
         Mac mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(networkKey.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-        byte[] token = mac.doFinal(UPDATE_TOKEN_DOMAIN.getBytes(StandardCharsets.UTF_8));
-        return "Bearer " + Base64.getUrlEncoder().withoutPadding().encodeToString(token);
+        mac.init(new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(
+                mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
     }
 
     private static boolean constantTimeEquals(String expected, String actual) {

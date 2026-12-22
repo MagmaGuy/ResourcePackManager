@@ -34,8 +34,10 @@ public final class ProxyPluginUpdateApplier {
                 throwable.printStackTrace(System.err);
             }
         };
+        // The work directory lies in the plugin's data folder, next to the network key.
+        Path work = Path.of(args[0]).toAbsolutePath().normalize();
         boolean applied = ProxyPluginUpdateCoordinator.applyPending(
-                Path.of(args[0]), Path.of(args[1]), geyser, logger);
+                work, Path.of(args[1]), geyser, NetworkKeyAuthority.persistedKey(work.getParent()), logger);
         System.exit(applied ? 0 : 1);
     }
 }
