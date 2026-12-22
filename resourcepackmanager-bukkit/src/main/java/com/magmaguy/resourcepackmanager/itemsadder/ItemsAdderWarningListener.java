@@ -8,8 +8,8 @@ public final class ItemsAdderWarningListener {
 
     public static void register() {
         NightbreakSetup.notice("Configure ItemsAdder",
-                "To merge the packs, let ResourcePackManager handle hosting. This turns off ItemsAdder hosting, "
-                        + "ZIP protections and JSON compression, then reloads both plugins.",
+                "To merge the packs, let ResourcePackManager handle hosting. This sets ItemsAdder to no-host, turns off "
+                        + "its ZIP protections and JSON compression, then reloads ItemsAdder and exports its pack again.",
                 "Configure and reload", player -> player.isOp() && player.hasPermission("resourcepackmanager.*")
                         && !ItemsAdderDismissedConfig.hasDismissed(player.getUniqueId())
                         && ItemsAdderDetector.needsConfiguration(),

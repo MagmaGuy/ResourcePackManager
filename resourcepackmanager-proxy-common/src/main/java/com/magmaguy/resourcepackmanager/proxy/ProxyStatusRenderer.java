@@ -159,7 +159,7 @@ public final class ProxyStatusRenderer {
         }
         line.accept(snapshot.config().endpointRegistry()
                 ? "&7HTTP port offset fallback: &f" + snapshot.networkHttpOffset()
-                + " &8(used only before a backend announcement is available)"
+                + " &8(used for a backend that has not announced its port; keep it equal to its networkHttpOffset-v2)"
                 : "&7Backend HTTP port: &fMinecraft port + " + snapshot.networkHttpOffset());
         if (snapshot.consecutiveEmptyPolls() > 0) {
             line.accept("&7Consecutive empty polls: &c" + snapshot.consecutiveEmptyPolls()
@@ -241,14 +241,14 @@ public final class ProxyStatusRenderer {
                 line.accept("&c  — most likely the backend HTTP port is unreachable from this proxy.");
                 line.accept("&c  • CONNECT_FAILED → check velocity.toml addresses + firewall.");
                 line.accept(snapshot.config().endpointRegistry()
-                        ? "&c    Backend HTTP ports are announced automatically. The offset is the fallback."
+                        ? "&c    Linked backends announce their HTTP port. For others, match network-http-offset-v2."
                         : "&c    Match network-http-offset-v2 to each backend's networkHttpOffset-v2.");
                 line.accept("&c  • NOT_FOUND_404  → run `/rspm status` on the backend; its Bedrock");
                 line.accept("&c    diagnostic block will tell you why it's not producing a pack.");
             }
             if (!floodgateDetected) {
-                line.accept("&c• Floodgate is not installed on this proxy. Bedrock players cannot");
-                line.accept("&c  connect to the proxy at all without it.");
+                line.accept("&e• Floodgate is not installed on this proxy. Bedrock players can only");
+                line.accept("&e  join through Geyser with a Java account.");
             }
             if (!geyserDetected) {
                 line.accept("&c• Geyser is not installed on this proxy. The merged pack has no way");
@@ -263,10 +263,10 @@ public final class ProxyStatusRenderer {
                 line.accept("&e  Run /rspm status on this proxy and each affected backend, then");
                 line.accept("&e  compare the Network key fingerprint shown at the top.");
                 line.accept("&e  If they differ: verify this is the intended proxy and backend.");
-                line.accept("&e  Stop the affected backend, back up its RSPM data.yml, and remove");
-                line.accept("&e  only its networkKey entry. Restart it and join through this proxy");
-                line.accept("&e  to provision the proxy's persisted RSPM identity. Check grant warnings");
-                line.accept("&e  and matching fingerprints. Keep the proxy network-key and Floodgate keys.");
+                line.accept("&e  Stop the affected backend, back up its RSPM data.yml, and set its");
+                line.accept("&e  networkKey to the text in the network-key file of this proxy's");
+                line.accept("&e  ResourcePackManager folder. Start it and check that the fingerprints");
+                line.accept("&e  match. Keep the proxy network-key and Floodgate keys as they are.");
                 line.accept("&e  Never share key contents or weaken forwarding authentication.");
                 line.accept("&e  If they match: confirm the same candidate/version is loaded and the");
                 line.accept("&e  HTTP URL targets this backend. If 401 persists, attach both status");

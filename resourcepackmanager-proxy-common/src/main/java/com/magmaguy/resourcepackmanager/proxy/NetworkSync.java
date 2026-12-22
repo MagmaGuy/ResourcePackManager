@@ -156,7 +156,7 @@ public final class NetworkSync {
     /**
      * A 401 on the protected executable-update route cannot recover on the next
      * five-second poll: the proxy and backend have derived different access
-     * tokens, normally because their Floodgate key.pem files differ. Keep pack
+     * tokens because they hold different network keys. Keep pack
      * and mappings polling at full speed, but back this one optional route off
      * so a configuration error does not flood the console or backend HTTP server.
      */
@@ -1782,14 +1782,14 @@ public final class NetworkSync {
         logger.warn("[RSPM] Run '/rspm status' on this proxy and on backend " + backendName
                 + " and compare the Network key fingerprint"
                 + (fingerprint == null ? "." : " (proxy: " + fingerprint + ")."));
-        logger.warn("[RSPM] The common cause is a missing or different plugins/floodgate/key.pem. "
-                + "If fingerprints differ, fully stop both processes and back up the backend key.pem.");
-        logger.warn("[RSPM] Then manually copy the proxy's existing plugins/floodgate/key.pem to the "
-                + "affected backend. Never post or paste key.pem, and do not change auth settings.");
+        logger.warn("[RSPM] If they differ, the backend holds another network key. Stop the backend, set "
+                + "networkKey in its plugins/ResourcePackManager/data.yml to the text in the network-key file "
+                + "of this proxy's ResourcePackManager folder, and start it again.");
+        logger.warn("[RSPM] Copying Floodgate's key.pem does not change it. Never post the network key.");
         logger.warn("[RSPM] If fingerprints match, verify both sides run the same candidate/version and "
                 + "this URL reaches the intended backend. Attach both '/rspm status' outputs and this "
                 + "401 warning to support if it persists.");
-        logger.warn("[RSPM] Restart the backend, then the proxy. RSPM will retry automatically in "
+        logger.warn("[RSPM] The proxy needs no restart. RSPM will retry automatically in "
                 + describeDuration(retryDelay) + " (backoff caps at "
                 + describeDuration(EXECUTABLE_UPDATE_AUTH_MAX_BACKOFF) + ").");
     }

@@ -64,11 +64,9 @@ final class RspmVelocityStatusCommand implements SimpleCommand {
         CommandSource source = invocation.source();
         NetworkSync sync = syncSupplier.get();
         if (sync == null) {
-            // Plugin hasn't finished initializing — usually means Floodgate key.pem
-            // is missing so NetworkSync never started. Tell the operator instead of
+            // Plugin hasn't finished initializing. Tell the operator instead of
             // silently doing nothing.
-            send(source, "&c[RSPM] NetworkSync isn't running — see the proxy boot log");
-            send(source, "&c       for the reason (typically: Floodgate key.pem missing).");
+            send(source, "&c[RSPM] NetworkSync isn't running — see the proxy boot log for the reason.");
             return;
         }
         NetworkSync.Snapshot snap = sync.snapshot();

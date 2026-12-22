@@ -159,9 +159,9 @@ public record RspmProxyConfig(int networkHttpOffset, boolean geyserExtensionAuto
                 # Why so small: shared / managed Minecraft hosting (Pterodactyl panels,
                 # etc.) allocates a narrow port range per container — offset 100 lands
                 # outside the range and the host firewall silently drops the request.
-                # Offset 1 fits even tight allocations. In normal operation the backend
-                # announces the port it actually bound, so this is only a startup/failure
-                # fallback.
+                # Offset 1 fits even tight allocations. A linked backend announces the port it
+                # actually bound. Keep this equal to networkHttpOffset-v2 on the backends anyway:
+                # it is used for every backend that has not announced its port.
                 #
                 # Note: if a backend has rcon enabled on MC port + 1, choose 2 or 3 to
                 # avoid a port collision.

@@ -60,9 +60,7 @@ final class RspmBungeeStatusCommand extends Command {
         NetworkSync sync = syncSupplier.get();
         if (sync == null) {
             sender.sendMessage(TextComponent.fromLegacyText(
-                    ChatColor.RED + "[RSPM] NetworkSync isn't running — see the proxy boot log"));
-            sender.sendMessage(TextComponent.fromLegacyText(
-                    ChatColor.RED + "       for the reason (typically: Floodgate key.pem missing)."));
+                    ChatColor.RED + "[RSPM] NetworkSync isn't running — see the proxy boot log for the reason."));
             return;
         }
         NetworkSync.Snapshot snap = sync.snapshot();

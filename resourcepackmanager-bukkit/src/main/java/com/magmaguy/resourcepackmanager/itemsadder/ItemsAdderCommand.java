@@ -54,7 +54,7 @@ public class ItemsAdderCommand extends AdvancedCommand {
     }
 
     /**
-     * Handle the configure action - modifies ItemsAdder config and reloads plugins.
+     * Handle the configure action - modifies ItemsAdder config and reloads ItemsAdder.
      */
     private void handleConfigure(CommandSender sender) {
         if (configurationPending) {
@@ -114,7 +114,7 @@ public class ItemsAdderCommand extends AdvancedCommand {
             Logger.sendMessage(sender, "");
             Logger.sendMessage(sender, "&eReloading ItemsAdder...");
 
-            // Reload ItemsAdder first, then RSPM
+            // Reload ItemsAdder, then export its pack; the watchdog merges it without an RSPM reload.
             new BukkitRunnable() {
                 @Override
                 public void run() {

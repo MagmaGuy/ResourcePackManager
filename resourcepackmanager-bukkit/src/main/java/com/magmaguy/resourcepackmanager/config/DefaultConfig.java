@@ -258,10 +258,11 @@ public class DefaultConfig extends ConfigurationFile {
                         "Set false to prevent future extension installation and update staging. Existing extension JARs must be removed while Geyser is stopped."),
                 fileConfiguration, "geyserExtensionAutoInstall", true);
         bedrockAutoDeployToGeyser = ConfigurationEngine.setBoolean(
-                List.of("Automatically deploy the converted Bedrock resource pack to the Geyser packs folder."),
+                List.of("Automatically copy the Geyser item mappings and the pack's translated names into Geyser's folder.",
+                        "The Bedrock resource pack itself is not copied. Geyser gets it from ResourcePackManager."),
                 fileConfiguration, "bedrockAutoDeployToGeyser", true);
         bedrockGeyserFolder = ConfigurationEngine.setString(
-                List.of("Path to the Geyser packs folder. Leave empty to auto-detect."),
+                List.of("Path to Geyser's own folder, for example Geyser-Spigot (not its packs folder). Leave empty to auto-detect."),
                 fileConfiguration, "bedrockGeyserFolder", "");
         bedrockExcludedPacks = ConfigurationEngine.setList(
                 List.of(
