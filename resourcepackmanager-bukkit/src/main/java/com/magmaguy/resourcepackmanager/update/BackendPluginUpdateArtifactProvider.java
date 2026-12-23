@@ -48,11 +48,22 @@ public final class BackendPluginUpdateArtifactProvider {
         File pluginsDirectory = plugin.getDataFolder().getParentFile();
         Path runningJar = null;
         try {
-            runningJar = UniversalPluginJarInstaller.runningJar(ResourcePackManager.class);
+            runningJar = installedJar(UniversalPluginJarInstaller.runningJar(ResourcePackManager.class));
         } catch (Exception ignored) {
             // Exploded test classpaths are not universal JARs.
         }
         return current(pluginsDirectory == null ? null : pluginsDirectory.toPath(), runningJar);
+    }
+
+    /**
+     * The jar the admin installed. Paper versions that remap plugins run a rewritten copy from
+     * {@code plugins/.paper-remapped/}. That copy lost the release signature, so proxies refuse it.
+     */
+    public static Path installedJar(Path runningJar) {
+        Path folder = runningJar.toAbsolutePath().normalize().getParent();
+        if (folder == null || folder.getParent() == null || !folder.endsWith(".paper-remapped")) return runningJar;
+        Path installed = folder.getParent().resolve(runningJar.getFileName());
+        return Files.isRegularFile(installed) ? installed : runningJar;
     }
 
     static synchronized PackHttpServer.ExecutableUpdate current(Path pluginsDirectory, Path runningJar) {

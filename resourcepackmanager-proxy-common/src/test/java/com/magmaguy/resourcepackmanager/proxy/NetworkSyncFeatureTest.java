@@ -162,9 +162,9 @@ class NetworkSyncFeatureTest {
             @TempDir Path tempDir) throws Exception {
         Fixture a = writeFixture(tempDir.resolve("backend-a"), "backend_a");
         Fixture b = writeFixture(tempDir.resolve("backend-b"), "backend_b");
-        Path offeredUpdate = makeUniversal(
+        Path offeredUpdate = TestRelease.signed(makeUniversal(
                 tempDir.resolve("backend-a/ResourcePackManager.jar"),
-                "2.3.0", "backend-new");
+                "2.3.0", "backend-new"));
         Path running = makeUniversal(
                 tempDir.resolve("proxy-root/plugins/ResourcePackManager.jar"),
                 "2.2.9", "proxy-old");
@@ -187,6 +187,7 @@ class NetworkSyncFeatureTest {
                     running,
                     geyser,
                     NETWORK_KEY,
+                    TestRelease.KEYS,
                     logger(diagnostics));
             NetworkSync sync = new NetworkSync(
                     logger(diagnostics), noScheduler(), backends, work.toFile(), OFFSET,
