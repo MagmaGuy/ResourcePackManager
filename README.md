@@ -100,7 +100,7 @@ ResourcePackManager merges where possible but cannot fix fundamental conflicts (
 # 🟠 Commands
 
 * `/resourcepackmanager reload` - reloads the plugin.
-* `/resourcepackmanager data_compliance_request` - downloads all hosted data for inspection.
+* `/resourcepackmanager data_compliance_request` - saves a copy of what magmaguy.com stores for your server and network.
 * `/resourcepackmanager status` - gives the current status of RSPM.
 * `/rspm setup` - opens the in-game setup menu for plugin updates and recommended plugins.
 * `/rspm verbose [on|off]` - turns detailed console logging on or off.
@@ -118,7 +118,7 @@ Free remote hosting accepts packs up to 51.2 MB; bigger packs need self-hosting.
 
 Set `remoteHosting: false` in ResourcePackManager's `config.yml` **on every backend** before starting it. Leave `autoHost: true` so players still receive Java packs. This disables Java session registration, hash checks, uploads, keepalives and fallback after a failed download. It also disables uploads of Bedrock packs and mappings to the relay. Existing remote copies expire under the service's retention policy. The switch leaves direct backend HTTP, local hosting and signed proxy offers available. `preferSelfHost` cannot override it. `selfHostForce: true` still selects only the forced URL.
 
-The port registry and outside checks are separate. Registry announcements send the network key, backend ID, Minecraft and HTTP ports, and any configured public host to magmaguy.com. Registry lookups also use the network key. Outside checks use public IP discovery and ask magmaguy.com to test addresses. To skip both and serve Java packs **only through Velocity, BungeeCord or Waterfall**, use these settings in each backend's ResourcePackManager config.
+It also stops the port registry: a backend behind a proxy that makes a Bedrock pack or has its own `selfHostPort` otherwise stores its IP address, Minecraft port, pack port and `selfHostExternalHost` on magmaguy.com, so that your proxy finds the port. `endpointRegistry: false` turns off only that. The data policy below says how long it is kept. The proxy looks the ports up with the network key until you set `endpoint-registry: false` there. Outside checks are separate. They use public IP discovery and ask magmaguy.com to test addresses. To skip all of it and serve Java packs **only through Velocity, BungeeCord or Waterfall**, use these settings in each backend's ResourcePackManager config.
 
 ```yaml
 autoHost: true
@@ -142,7 +142,7 @@ network-http-offset-v2: 1
 java-pack-address: "play.example.com:25565"
 ```
 
-* The proxy fetches each pack from the backend's Minecraft port plus the matching offset. Allow the proxy to reach that internal port. The proxy setting `remote-hosting: false` disables Bedrock relay downloads. Only the backend controls uploads.
+* The proxy fetches each pack from the backend's Minecraft port plus the matching offset. A backend with another `selfHostPort` is not found without the registry, and its console says so. Allow the proxy to reach that internal port. The proxy setting `remote-hosting: false` disables Bedrock relay downloads. Only the backend controls uploads.
 * With `outside-checks: false`, the proxy trusts the configured `java-pack-address` without testing public reachability. Use only a host and port you control, without a scheme or path. Leave it empty to allow only join addresses confirmed against a local listener. A client cannot supply an arbitrary download destination. The backend still checks the signed offer and current pack hash. If no permitted route works, players may have to wait for one.
 * On a standalone server keep `selfHostEnabled: true`. With `outsideChecks: false`, use a locally confirmed join address or set `selfHostExternalUrl` or `selfHostExternalHost` to an address from which the server can download its own pack. Verify that players can reach it too.
 
@@ -155,43 +155,57 @@ Restart the proxy and backends after editing, then check `/rspm status` on both 
 
 ### ResourcePackManager Data Policy and Compliance
 
-**ResourcePackManager**, developed by MagmaGuy for the Nightbreak game studio, includes an optional auto-host feature that temporarily hosts resource pack data on a remote server.
-
-As of this writing, the hosted data is fully anonymous and serves the sole purpose of simplifying the distribution of resource packs to clients of servers utilizing this service. Future versions of this document may be updated to reflect any changes in data policy and other related matters.
+**ResourcePackManager**, developed by MagmaGuy for the Nightbreak game studio, can use the server magmaguy.com to get resource packs to your players. This page lists what the plugin sends there, why, how long it is kept, and the setting that turns it off. It describes the version of the plugin it came with. The data is used only for the purposes named here.
 
 This system complies with:
 - **Directive 2000/31/EC** of the European Parliament and of the Council of 8 June 2000
 - **Regulation (EU) 2022/2065** of the European Parliament and of the Council of 19 October 2022
 
-For data hosting transparency and compliance with these and other European norms, it is possible to obtain all data related to a server via the `/resourcepackmanager data_compliance_request` command. This command packages a full copy of all files and data associated with the requesting server.
+To see what is stored, run `/rspm data_compliance_request`. It saves the pack data of your server, and the list of Bedrock files, ports and addresses stored for your network, in `plugins/ResourcePackManager/data_compliance`.
 
-To request the takedown of your server's data, contact MagmaGuy at `magmaguy/at\nightbreak.io` (replace `/at\ ` with `@`). However, due to the system's design, data is only retained for up to 24h after a server using ResourcePackManager shuts down, making email requests largely unnecessary. Nonetheless, the option remains available to ensure full compliance with European norms.
+To have your server's data taken down, contact MagmaGuy at `magmaguy/at\nightbreak.io` (replace `/at\ ` with `@`).
 
-### Data Handling by ResourcePackManager and Nightbreak Servers
+### What is stored on magmaguy.com
 
-1. **Resource Pack Creation**
-- ResourcePackManager aggregates resource packs on your server into a single zipped file containing all custom content.
+1. **The Java resource pack**
+    - What: the merged pack, its SHA-1, the time of the last contact and a random ID. The plugin keeps the ID in its `data.yml` and uses it again after a restart.
+    - When and why: when your server has no address of its own that players can download the pack from, or when a player's download failed everywhere else. Players then download the pack from magmaguy.com.
+    - How long: a running server reports every 6 hours. The pack is deleted 24 hours after the last report. An ID without a pack is deleted after one hour.
+    - Turn it off: `remoteHosting: false` in the plugin's `config.yml`.
 
-2. **Initialization Request**
-- An initialization request is sent to remote servers, creating a `.txt` file with a random UUID. This file can be obtained via the `/resourcepackmanager data_compliance_request`.
+2. **The Bedrock resource pack and item mappings**, only from servers behind a proxy and from servers whose Geyser runs as a separate program
+    - What: both files, their size and SHA-1, the time of the upload and a random ID of the server.
+    - Why: a proxy that cannot reach the server directly downloads them from magmaguy.com.
+    - How long: uploaded again every 25 minutes while the server runs. Deleted when the server stops, and at the latest about 30 minutes after the last upload.
+    - Turn it off: `remoteHosting: false`.
 
-3. **SHA1 Request**
-- ResourcePackManager transmits the SHA1 code of your resource pack to the remote server, which is saved in the `.txt` file.
+3. **The port and address of a server behind a proxy**
+    - What: the server's IP address, its Minecraft port, the port of its pack web server, `selfHostExternalHost` if you set it, a random ID of the server and the time.
+    - When: only if the server makes a Bedrock pack or has its own `selfHostPort`.
+    - Why: your proxy looks up the port here, so that it can copy the server's resource pack.
+    - Who can read it: only someone who has the network key that your proxy and servers share.
+    - How long: renewed every 25 minutes while the server runs. Deleted when the server stops, and at the latest about 30 minutes after the last renewal.
+    - Turn it off: `endpointRegistry: false` on that server. `remoteHosting: false` turns it off too. Then set `selfHostPort: -1` and give `networkHttpOffset-v2` on the server and `network-http-offset-v2` on the proxy the same value, so that the proxy still finds the port.
 
-4. **File Transmission**
-- The zipped resource pack file is sent to the remote server, assigned the same UUID as the `.txt` file. This file can be obtained through `/resourcepackmanager data_compliance_request` and verified to be identical to the original in your output folder, as it is not modified by the Nightbreak servers.
+Requests for 2 and 3 contain the network key. The key itself is not stored. The data of one network is kept under the first 32 characters of the key's SHA-256.
 
-5. **"Still Alive" Ping**
-- ResourcePackManager sends a "still alive" ping every 6 hours, transmitting the UUID to the server, which updates the timestamp in the `.txt` file.
-- If no "still alive" ping is received for over 24 hours, all data associated with that UUID (the `.txt` file and the resource pack) is deleted from the Nightbreak servers.
+### What is sent but not stored with your data
+
+- **Outside checks:** the plugin asks magmaguy.com to open the address of your pack, to see whether players can reach it. To find the server's public IP address it asks `api.ipify.org` or `checkip.amazonaws.com`. Turn both off with `outsideChecks: false` on servers and `outside-checks: false` on the proxy.
+- **Looking up ports:** the proxy asks magmaguy.com for the ports of its servers. Turn it off with `endpoint-registry: false` on the proxy.
+
+### Logs and backups
+
+- Like most web servers, magmaguy.com keeps an access log for about two weeks. Each line has the IP address, the time, the requested address, the size of the answer and the name of the program that asked. This includes players who download a pack from magmaguy.com, and servers that send one of the requests above.
+- Requests for 2 and 3 are also counted in a technical log for about two weeks. It replaces IP addresses and server IDs with codes.
+- The number of pack downloads is counted in total, without noting who downloaded.
+- The server is backed up once a week, encrypted. A backup can hold a copy of the data above as it was at that moment. Backups are kept for up to about six months.
 
 ### Data Policy
 
-- **Pseudonymous Identification:** Nightbreak assigns a random UUID to your server's files each time the server reboots, ensuring no IP address or identifiable information is stored unless users manually add such information to their resource packs.
-- **No Download Logging:** Nightbreak does not log any data related to download requests by Minecraft clients.
 - **No Data Sales:** Data uploaded to Nightbreak is not, has never been, and will never be sold.
 - **Compliance with Takedown Requests:** Nightbreak will comply with takedown requests from both server administrators and law enforcement agencies.
-- **Automatic Data Removal:** All data associated with your server is automatically removed 24 hours after your server shuts down and is reuploaded on every restart for as long as ResourcePackManager is in use and using the auto-host feature.
+- **Your packs are not changed:** The files are stored and delivered exactly as your server sent them.
 
 ### Terms of service
 

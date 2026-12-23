@@ -36,6 +36,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -52,6 +53,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
+import java.util.zip.ZipFile;
 
 /**
  * Bukkit-side orchestration for the magmaguy.com auto-hosting flow.
@@ -1755,44 +1757,52 @@ public class AutoHost {
         }
     }
 
-    public static void dataComplianceRequest() throws IOException {
-        if (rspUUID == null) return;
-
-        // Use the shared client if available, otherwise spin up an ad-hoc one
-        // (e.g. command issued before initialize() ran). Ad-hoc clients are
-        // closed immediately after the call.
-        MagmaguyRspClient activeClient = client;
-        boolean ownsClient = false;
-        if (activeClient == null) {
-            activeClient = new MagmaguyRspClient(
-                    ResourcePackManager.plugin.getLogger(),
-                    DEFAULT_SOCKET_TIMEOUT,
-                    UPLOAD_SOCKET_TIMEOUT);
-            ownsClient = true;
-        }
-
-        try {
-            File zipFile = new File(ResourcePackManager.plugin.getDataFolder().getAbsolutePath()
-                    + File.separatorChar + "data_compliance" + File.separatorChar + "data.zip");
-            if (!zipFile.getParentFile().exists()) zipFile.getParentFile().mkdirs();
-
-            activeClient.downloadDataCompliance(rspUUID, zipFile);
-
-            File readMe = new File(ResourcePackManager.plugin.getDataFolder().getAbsolutePath()
-                    + File.separatorChar + "data_compliance" + File.separatorChar + "ReadMe.md");
-            try (InputStream inputStream = ResourcePackManager.plugin.getResource("ReadMe.txt")) {
-                if (inputStream != null) {
-                    Files.copy(inputStream, readMe.toPath(), StandardCopyOption.REPLACE_EXISTING);
+    /**
+     * Saves a copy of what magmaguy.com holds for this server and its network, with the data policy. It asks
+     * there also when the hosting settings are off, because the admin asked and earlier data may remain.
+     *
+     * @return one line for each kind of data, saying what was found
+     */
+    public static List<String> dataComplianceRequest() throws IOException {
+        Path folder = Files.createDirectories(
+                ResourcePackManager.plugin.getDataFolder().toPath().resolve("data_compliance"));
+        List<String> found = new ArrayList<>();
+        // A client of its own: the hosting client is closed and replaced by reloads, and absent when hosting is off.
+        try (MagmaguyRspClient ownClient = new MagmaguyRspClient(
+                ResourcePackManager.plugin.getLogger(), DEFAULT_SOCKET_TIMEOUT, UPLOAD_SOCKET_TIMEOUT)) {
+            String session = rspUUID != null ? rspUUID : DataConfig.getRspUUID();
+            Path data = folder.resolve("data.zip");
+            Files.deleteIfExists(data);
+            if (session != null && !session.isBlank()) {
+                ownClient.downloadDataCompliance(session, data.toFile());
+                try (ZipFile zip = new ZipFile(data.toFile())) {
+                    if (zip.size() > 0) found.add("Java pack data: data.zip");
                 }
+                if (found.isEmpty()) Files.deleteIfExists(data);
             }
-        } finally {
-            if (ownsClient) {
-                try {
-                    activeClient.close();
-                } catch (Exception ignored) {
+            if (found.isEmpty()) found.add("Java pack data: none stored");
+
+            String networkKey = NetworkMode.isActive() ? NetworkMode.getNetworkKey() : null;
+            if (networkKey != null) {
+                List<String> stored = new ArrayList<>();
+                for (MagmaguyRspClient.BedrockEndpoint port : ownClient.listBedrockEndpoints(networkKey)) {
+                    stored.add("Port and address of server " + port.backendId() + ": Minecraft port " + port.mcPort()
+                            + ", pack port " + port.httpPort() + ", IP address " + port.sourceIp() + ", selfHostExternalHost "
+                            + port.publicHost() + ", renewed " + port.lastAnnouncedAt());
                 }
+                for (MagmaguyRspClient.BedrockRelayEntry file : ownClient.listBedrockRelay(networkKey)) {
+                    stored.add("Bedrock file of server " + file.backendId() + ": " + file.kind() + ", " + file.sizeBytes()
+                            + " bytes, SHA-1 " + file.sha1OrNull() + ", uploaded " + file.lastUploadedAt());
+                }
+                Files.write(folder.resolve("network.txt"), stored.isEmpty() ? List.of("Nothing is stored.") : stored);
+                found.add("Bedrock files, ports and addresses of this network: "
+                        + (stored.isEmpty() ? "none stored" : stored.size() + " entries in network.txt"));
             }
         }
+        try (InputStream policy = ResourcePackManager.plugin.getResource("ReadMe.txt")) {
+            if (policy != null) Files.copy(policy, folder.resolve("ReadMe.md"), StandardCopyOption.REPLACE_EXISTING);
+        }
+        return found;
     }
 
     public static synchronized void shutdown() {
