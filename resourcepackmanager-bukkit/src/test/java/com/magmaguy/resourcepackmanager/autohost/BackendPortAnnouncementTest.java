@@ -37,12 +37,15 @@ import java.util.logging.Logger;
 import static com.magmaguy.resourcepackmanager.StandInServer.set;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** What a proxy backend tells the proxy about its HTTP port, and the notice for a pack nobody can get. */
+/** Which backends register their pack port for the proxy, and the notice for a pack nobody can get. */
 final class BackendPortAnnouncementTest {
     @TempDir
     Path temp;
     private final AtomicBoolean uploadRejected = new AtomicBoolean();
     private final List<String> requests = new CopyOnWriteArrayList<>();
+    /** What magmaguy.com holds for this backend: "endpoint", "zip" and "mappings". */
+    private final Map<String, String> stored = new ConcurrentHashMap<>();
+    private volatile boolean hosterDown;
     private StandInServer server;
     private HttpServer hoster;
     private AutoCloseable hosterOverride;
@@ -53,11 +56,26 @@ final class BackendPortAnnouncementTest {
     void startBackend() throws Exception {
         server = new StandInServer(temp.toFile());
         hoster = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        // The rules of the real service: a deletion without a kind also removes the port registration.
         hoster.createContext("/", exchange -> {
             try (exchange) {
-                requests.add(exchange.getRequestURI().getPath() + " "
-                        + new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-                exchange.sendResponseHeaders(500, -1);
+                String path = exchange.getRequestURI().getPath();
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                requests.add(path + " " + body);
+                if (hosterDown) {
+                    exchange.sendResponseHeaders(503, -1);
+                    return;
+                }
+                String answer = "{\"success\":true}";
+                if (path.endsWith("/bedrock/delete")) {
+                    if (!field(body, "kind").isEmpty()) stored.remove(field(body, "kind"));
+                    else stored.clear();
+                } else if (path.endsWith("/bedrock/endpoint/announce")) {
+                    stored.put("endpoint", field(body, "publicHost") + ":" + field(body, "mcPort") + ":" + field(body, "httpPort"));
+                    answer = "{\"success\":true,\"entry\":{\"backendId\":\"backend-under-test\"}}";
+                }
+                exchange.sendResponseHeaders(200, answer.length());
+                exchange.getResponseBody().write(answer.getBytes(StandardCharsets.UTF_8));
             }
         });
         hoster.start();
@@ -94,6 +112,8 @@ final class BackendPortAnnouncementTest {
         set(Mix.class, "finalSHA1", null);
         set(DefaultConfig.class, "autoHost", false);
         set(DefaultConfig.class, "remoteHosting", true);
+        set(DefaultConfig.class, "endpointRegistry", true);
+        set(DefaultConfig.class, "selfHostExternalHost", "");
         set(DefaultConfig.class, "selfHostPort", -1);
         set(DefaultConfig.class, "selfHostExternalUrl", "");
         hosterOverride.close();
@@ -102,32 +122,108 @@ final class BackendPortAnnouncementTest {
         server.close();
     }
 
-    /** Registering it would send magmaguy.com a server's ports and address that it does not get otherwise. */
+    /** The proxy adds its offset to the Minecraft port, so magmaguy.com does not have to know this one. */
     @Test
-    void aBackendWithoutBedrockOutputDoesNotRegisterItsPort() throws Exception {
-        set(AutoHost.class, "selfHostServer", PackHttpServer.start(temp.resolve("none.zip").toFile(), 0, "/rspm.zip"));
-
-        AutoHost.withdrawBedrockOutputs();
-        for (Runnable task : new ArrayList<>(server.asyncTasks)) task.run();
-
-        assertEquals(List.of("/rsp/bedrock/delete"),
-                requests.stream().map(request -> request.substring(0, request.indexOf(' '))).toList());
+    void aBackendOnTheDefaultPortWithoutBedrockOutputDoesNotRegisterIt() throws Exception {
+        startPackServer();
+        stored.put("endpoint", "left over from when it had a Bedrock pack");
+        reconcile();
+        assertEquals(List.of("/rsp/bedrock/delete"), paths());
+        assertTrue(stored.isEmpty(), stored::toString);
     }
 
     @Test
-    void withRemoteHostingOffTheRegistryStillLearnsThePort() throws Exception {
+    void aBackendWithItsOwnPortRegistersItAndTheRegistrationStays() throws Exception {
+        PackHttpServer own = startPackServer();
+        set(DefaultConfig.class, "selfHostPort", own.port());
+        set(DefaultConfig.class, "selfHostExternalHost", "packs.example.com");
+        stored.put("zip", "from an earlier Bedrock pack");
+        stored.put("mappings", "from an earlier Bedrock pack");
+        for (int renewal = 0; renewal < 2; renewal++) {
+            reconcile();
+            assertEquals(Map.of("endpoint", "packs.example.com:25565:" + own.port()), stored);
+        }
+        assertTrue(requests.stream().noneMatch(request -> request.contains("upload")), requests::toString);
+    }
+
+    @Test
+    void aRegistrationThatFailedIsTriedAgain() throws Exception {
+        PackHttpServer own = startPackServer();
+        set(DefaultConfig.class, "selfHostPort", own.port());
+        hosterDown = true;
+        reconcile();
+        assertTrue(stored.isEmpty());
+        int asked = requests.size();
+        reconcile();
+        assertEquals(asked, requests.size(), "the retry waits");
+
+        // The proxy hands over the key when a player joins, and the registration must not wait any longer.
+        hosterDown = false;
+        AutoHost.networkKeyArrived();
+        runTasks();
+        assertEquals(Map.of("endpoint", ":25565:" + own.port()), stored);
+    }
+
+    @Test
+    void endpointRegistryOffRegistersNothingAndRemovesWhatWasThere() throws Exception {
+        PackHttpServer own = startPackServer();
+        set(DefaultConfig.class, "selfHostPort", own.port());
+        set(DefaultConfig.class, "endpointRegistry", false);
+        stored.put("endpoint", "from before it was turned off");
+        reconcile();
+        assertEquals(List.of("/rsp/bedrock/delete"), paths());
+        assertTrue(stored.isEmpty(), stored::toString);
+    }
+
+    @Test
+    void remoteHostingOffContactsNobody() throws Exception {
+        PackHttpServer own = startPackServer();
+        set(DefaultConfig.class, "selfHostPort", own.port());
         set(DefaultConfig.class, "remoteHosting", false);
+        reconcile();
+        AutoHost.networkKeyArrived();
+        runTasks();
+        assertEquals(List.of(), requests);
+    }
+
+    @Test
+    void theConsoleSaysHowTheProxyFindsAPortThatIsNotRegistered() throws Exception {
+        assertNull(AutoHost.unknownPortAdvice(25999, 25565), "registered");
+        set(DefaultConfig.class, "remoteHosting", false);
+        assertNull(AutoHost.unknownPortAdvice(25566, 25565), "the proxy works it out");
+        String advice = String.join(" ", AutoHost.unknownPortAdvice(25999, 25565));
+        assertTrue(advice.contains("because remoteHosting is false") && advice.contains("selfHostPort: -1")
+                && advice.contains("network-http-offset-v2"), advice);
+        set(DefaultConfig.class, "remoteHosting", true);
+        set(DefaultConfig.class, "endpointRegistry", false);
+        assertTrue(String.join(" ", AutoHost.unknownPortAdvice(25999, 25565)).contains("because endpointRegistry is false"));
+    }
+
+    private PackHttpServer startPackServer() throws Exception {
         PackHttpServer own = PackHttpServer.start(temp.resolve("none.zip").toFile(), 0, "/rspm.zip");
         set(AutoHost.class, "selfHostServer", own);
+        return own;
+    }
 
+    private void reconcile() {
         AutoHost.withdrawBedrockOutputs();
-        for (Runnable task : new ArrayList<>(server.asyncTasks)) task.run();
+        runTasks();
+    }
 
-        List<String> announcements = requests.stream()
-                .filter(request -> request.startsWith("/rsp/bedrock/endpoint/announce ")).toList();
-        assertEquals(1, announcements.size(), requests::toString);
-        assertTrue(announcements.getFirst().contains(Integer.toString(own.port())), announcements::toString);
-        assertTrue(requests.stream().noneMatch(request -> request.contains("upload")), requests::toString);
+    private void runTasks() {
+        for (Runnable task; (task = server.asyncTasks.poll()) != null; ) task.run();
+    }
+
+    private List<String> paths() {
+        return requests.stream().map(request -> request.substring(0, request.indexOf(' '))).toList();
+    }
+
+    /** One text field of a multipart form, or an empty string. */
+    private static String field(String form, String name) {
+        int start = form.indexOf("name=\"" + name + "\"");
+        if (start < 0) return "";
+        int value = form.indexOf("\r\n\r\n", start) + 4;
+        return form.substring(value, form.indexOf("\r\n", value));
     }
 
     @Test
@@ -146,7 +242,7 @@ final class BackendPortAnnouncementTest {
         HttpURLConnection connection = (HttpURLConnection) URI.create("http://127.0.0.1:"
                 + DefaultConfig.getSelfHostPort() + PackHttpServer.EXECUTABLE_UPDATE_PATH).toURL().openConnection();
         assertEquals(401, connection.getResponseCode(), "the route a proxy recognizes this backend by");
-        assertEquals(1, server.asyncTasks.size(), "and the relay task runs, which announces the port of a backend with a Bedrock pack");
+        assertEquals(1, server.asyncTasks.size(), "and the task runs that registers it");
     }
 
     @Test

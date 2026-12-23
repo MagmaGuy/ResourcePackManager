@@ -212,6 +212,12 @@ public class AutoHost {
             nextAttemptNanos = clock.getAsLong() + delayNanos;
         }
 
+        /** Allows the next attempt now; one that is running stays the only one. */
+        synchronized void reset() {
+            failures = 0;
+            nextAttemptNanos = 0;
+        }
+
         synchronized long remainingTicks() {
             // An active upload owns the attempt; polling never starts another one.
             if (running) return 20L;
@@ -717,7 +723,9 @@ public class AutoHost {
 
     /**
      * Called once this backend has just received its network key: checks the offers that arrived
-     * ahead of it. One that was not signed with the key is dropped like any other.
+     * ahead of it. One that was not signed with the key is dropped like any other. The proxy may need
+     * this backend's port to serve that very player, so it is registered now and not after the retry
+     * delay that has built up while there was no key.
      */
     public static void networkKeyArrived() {
         for (UUID id : Set.copyOf(heldOffers.keySet())) {
@@ -730,6 +738,10 @@ public class AutoHost {
             Player player = Bukkit.getPlayer(held.player());
             if (player != null && player.isOnline()) acceptProxyAddress(player, held.payload());
         }
+        LifecycleRun run = lifecycleRun;
+        if (run == null || !run.active()) return;
+        run.relayRetry().reset();
+        requestRelayReconcile(run, BEDROCK_PUBLICATION_GENERATION.get());
     }
 
     /** Drop a player's delivery bookkeeping when they leave. */
@@ -2009,9 +2021,22 @@ public class AutoHost {
         return true;
     }
 
+    /**
+     * Whether this backend uses magmaguy.com to reach its proxy at all. With remoteHosting off the admin
+     * asked to keep the server's data to itself, so its port is not registered either.
+     */
     private static boolean networkServicesEnabled() {
-        return !MagmaguyRspClient.isRemoteRelayDisabled()
-                && (DefaultConfig.isRemoteHosting() || DefaultConfig.isEndpointRegistry());
+        return !MagmaguyRspClient.isRemoteRelayDisabled() && DefaultConfig.isRemoteHosting();
+    }
+
+    /**
+     * Whether magmaguy.com is told this backend's ports and address, so that the proxy finds its pack port.
+     * That is needed for a Bedrock pack that comes from the relay and for a port the admin chose; the proxy
+     * works out every other port from its own offset. What is stored, and for how long, is in ReadMe.txt.
+     */
+    private static boolean registersPort() {
+        return networkServicesEnabled() && DefaultConfig.isEndpointRegistry()
+                && (bedrockPublicationAuthorized || DefaultConfig.getSelfHostPort() != -1);
     }
 
     private static boolean reconcileRelayOnce(LifecycleRun run, long requestedGeneration) {
@@ -2026,18 +2051,9 @@ public class AutoHost {
             String networkKey = NetworkMode.getNetworkKey();
             if (relayClient == null || id == null || networkKey == null || networkKey.isBlank()) return false;
 
-            if (!DefaultConfig.isRemoteHosting()) {
-                // Port discovery needs only the internal listener, never a pack, mappings or relay deletes.
-                PackHttpServer server = selfHostServer;
-                if (server != null) announceBackendEndpoint(relayClient, networkKey, server.port());
-                return true;
-            }
-
             if (!bedrockPublicationAuthorized) {
                 run.relayReceipts().clear();
-                MagmaguyRspClient.RelayDeleteResult deletion = relayClient.deleteBedrockRelay(
-                        networkKey, id, null);
-                retry = !deletion.confirmed() && deletion.retryable();
+                retry = withdrawRelay(relayClient, networkKey, id);
             } else {
                 File outputDir = new File(ResourcePackManager.plugin.getDataFolder(), "output");
                 BedrockOutputPublication.Snapshot publication = BedrockOutputPublication.current(outputDir);
@@ -2046,13 +2062,10 @@ public class AutoHost {
                         run.relayReceipts().clear();
                         bedrockPublicationAuthorized = false;
                         bedrockPackRouteDescriptor = null;
-                        MagmaguyRspClient.RelayDeleteResult deletion = relayClient.deleteBedrockRelay(
-                                networkKey, id, null);
-                        retry = !deletion.confirmed() && deletion.retryable();
+                        retry = withdrawRelay(relayClient, networkKey, id);
                     }
                 } else {
-                    PackHttpServer server = selfHostServer;
-                    if (server != null) announceBackendEndpoint(relayClient, networkKey, server.port());
+                    boolean registered = registerPort(relayClient, networkKey);
                     if (!run.active() || requestedGeneration != BEDROCK_PUBLICATION_GENERATION.get()) return false;
 
                     try {
@@ -2080,7 +2093,7 @@ public class AutoHost {
                         } else {
                             boolean zipCommitted = uploadRelayIfNeeded(run, relayClient, networkKey, id, "zip",
                                     publication.pack(), publication.packSha1());
-                            retry = !zipCommitted;
+                            retry = !zipCommitted || !registered;
                             if (zipCommitted) RSPLogger.detail(
                                     "Pushed authoritative Bedrock artifact set to relay for proxy fallback.");
                         }
@@ -2094,6 +2107,23 @@ public class AutoHost {
             RELAY_IO_LOCK.unlock();
         }
         return !retry;
+    }
+
+    /**
+     * Deletes this backend's Bedrock files from the relay, and registers the port of one the proxy needs it for.
+     * A deletion that names no kind of file also deletes the registration.
+     *
+     * @return whether to try again
+     */
+    private static boolean withdrawRelay(MagmaguyRspClient relayClient, String networkKey, String id) {
+        if (!registersPort()) return isRetryable(relayClient.deleteBedrockRelay(networkKey, id, null));
+        boolean retry = isRetryable(relayClient.deleteBedrockRelay(networkKey, id, "zip"));
+        retry |= isRetryable(relayClient.deleteBedrockRelay(networkKey, id, "mappings"));
+        return !registerPort(relayClient, networkKey) || retry;
+    }
+
+    private static boolean isRetryable(MagmaguyRspClient.RelayDeleteResult deletion) {
+        return !deletion.confirmed() && deletion.retryable();
     }
 
     private static synchronized void scheduleRelayRetry(LifecycleRun run, long publicationGeneration) {
@@ -2412,7 +2442,9 @@ public class AutoHost {
                     + " (serving /rspm.zip, " + PackHttpServer.BEDROCK_PACK_PATH
                     + ", " + PackHttpServer.GEYSER_MAPPINGS_PATH + ", and protected "
                     + PackHttpServer.EXECUTABLE_UPDATE_PATH + ")");
-            // The existing relay task announces on its first asynchronous tick.
+            List<String> advice = unknownPortAdvice(server.port(), Bukkit.getServer().getPort());
+            if (advice != null) advice.forEach(Logger::warn);
+            // The existing relay task registers the port on its first asynchronous tick.
             // Never hold initialize/shutdown's monitor across the HTTP request.
         } catch (IOException e) {
             // Loud multi-line ERROR: this backend is now invisible to the proxy.
@@ -2422,22 +2454,23 @@ public class AutoHost {
             Logger.warn("[ERROR] The proxy gets no packs from this backend, neither directly nor through magmaguy.com.");
             Logger.warn("[ERROR] If another process is using port " + port + ", stop it, or change networkHttpOffset-v2");
             Logger.warn("[ERROR] in plugins/ResourcePackManager/config.yml and network-http-offset-v2 on the proxy to the");
-            Logger.warn("[ERROR] same new value. Setting another selfHostPort works only if this server makes a Bedrock");
-            Logger.warn("[ERROR] pack, because the proxy is not told the port otherwise. Restart this server afterwards.");
+            Logger.warn("[ERROR] same new value. Setting another selfHostPort works too, unless remoteHosting or");
+            Logger.warn("[ERROR] endpointRegistry is false: the proxy learns that port from magmaguy.com. Then restart.");
             // The relay cannot stand in: a proxy uses relay files only for a backend it knows by
-            // its port announcement, and there is no port to announce.
+            // its registered port, and there is no port to register.
         }
     }
 
     /**
      * Resolve the HTTP port for the backend's {@link PackHttpServer}.
      * <ul>
-     *   <li>{@code selfHostPort != -1}: explicit admin-configured port (back-compat).</li>
+     *   <li>{@code selfHostPort != -1}: explicit admin-configured port, which the proxy learns
+     *       from the registry; see {@link #registersPort()}.</li>
      *   <li>{@code selfHostPort == -1} (default sentinel): auto-derive as
      *       {@code Bukkit.getServer().getPort() + networkHttpOffset}. This guarantees
      *       a unique HTTP port per backend on a single-host deployment without any
      *       admin configuration, because each backend already has a unique MC port.
-     *       The actual bound port is announced to proxies after startup.</li>
+     *       The proxy adds its own offset to the same Minecraft port.</li>
      * </ul>
      */
     private static int resolveHttpPort() throws IOException {
@@ -2658,27 +2691,35 @@ public class AutoHost {
         return hostRoutes == null ? List.of() : hostRoutes.snapshot();
     }
 
-    private static void announceBackendEndpoint(MagmaguyRspClient relayClient, String networkKey, int httpPort) {
-        if (!DefaultConfig.isEndpointRegistry() || MagmaguyRspClient.isRemoteRelayDisabled()) return;
-        if (relayClient == null) return;
-        if (networkKey == null || networkKey.isBlank()) return;
-        if (httpPort <= 0) return;
-        String id = ensureBackendId();
-        if (id == null || id.isBlank()) return;
+    /** @return whether the port is registered, or does not have to be */
+    private static boolean registerPort(MagmaguyRspClient relayClient, String networkKey) {
+        PackHttpServer server = selfHostServer;
+        if (server == null || !registersPort()) return true;
         String configuredHost = DefaultConfig.getSelfHostExternalHost();
         if (configuredHost != null && configuredHost.isBlank()) configuredHost = null;
         try {
-            relayClient.announceBedrockEndpoint(
-                    networkKey,
-                    id,
-                    configuredHost,
-                    Bukkit.getServer().getPort(),
-                    httpPort);
+            return relayClient.announceBedrockEndpoint(networkKey, ensureBackendId(), configuredHost,
+                    Bukkit.getServer().getPort(), server.port()).isPresent();
         } catch (IOException e) {
-            String message = "Backend endpoint announcement failed: " + e.getMessage();
-            if (DefaultConfig.isRemoteHosting()) Logger.warn(message);
-            else RSPLogger.detail(message);
+            Logger.warn("Could not register this server's pack port for the proxy: " + e.getMessage());
+            return false;
         }
+    }
+
+    /**
+     * What to do when the proxy has no way to learn this backend's pack port, or {@code null} when it has one:
+     * the port follows the offset, or it is registered with magmaguy.com.
+     */
+    static List<String> unknownPortAdvice(int port, int minecraftPort) {
+        if (port == minecraftPort + DefaultConfig.getNetworkHttpOffset()) return null;
+        if (DefaultConfig.isRemoteHosting() && DefaultConfig.isEndpointRegistry()) return null;
+        return List.of("The proxy does not know this server's pack port " + port + ", so players who join through "
+                        + "the proxy may not get this server's resource pack. The port is not registered with "
+                        + "magmaguy.com because " + (DefaultConfig.isRemoteHosting() ? "endpointRegistry" : "remoteHosting")
+                        + " is false.",
+                "To fix it without magmaguy.com: set selfHostPort: -1 in plugins/ResourcePackManager/config.yml, give "
+                        + "networkHttpOffset-v2 there and network-http-offset-v2 in the proxy's config the same value, "
+                        + "and restart both.");
     }
 
     /**

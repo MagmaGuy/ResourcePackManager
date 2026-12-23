@@ -197,15 +197,20 @@ public class DefaultConfig extends ConfigurationFile {
 
         remoteHosting = ConfigurationEngine.setBoolean(
                 List.of("Allow Java registration, uploads and download fallback on magmaguy.com,",
-                        "and Bedrock pack and mapping uploads to its relay. False keeps all pack files local.",
+                        "and Bedrock pack and mapping uploads to its relay. False keeps all pack files local",
+                        "and also stops the port registration described at endpointRegistry.",
+                        "What is stored there, and for how long: /rspm data_compliance_request saves the data policy.",
                         "For proxy-only Java delivery leave autoHost on and set selfHostEnabled and selfHostForce to false.",
-                        "The port registry and outside checks have their own settings below."),
+                        "The outside checks have their own setting below."),
                 fileConfiguration, "remoteHosting", true);
 
         endpointRegistry = ConfigurationEngine.setBoolean(
-                List.of("Let magmaguy.com tell your proxy this backend's HTTP port. No pack files are sent by this setting.",
-                        "To skip the registry also set endpoint-registry: false on the proxy.",
-                        "Match networkHttpOffset-v2 to the proxy's network-http-offset-v2 and use selfHostPort: -1."),
+                List.of("Let your proxy look up this server's pack port on magmaguy.com. Used only behind a proxy, when this",
+                        "server makes a Bedrock pack or has its own selfHostPort. Stored there: this server's IP address,",
+                        "its Minecraft port and pack port, selfHostExternalHost if set, a random server ID and the time.",
+                        "Only your network key can read it. It is deleted when the server stops, or about 30 minutes later.",
+                        "Set false to store nothing. Then use selfHostPort: -1, match networkHttpOffset-v2 to the proxy's",
+                        "network-http-offset-v2, and set endpoint-registry: false on the proxy."),
                 fileConfiguration, "endpointRegistry", true);
 
         outsideChecks = ConfigurationEngine.setBoolean(
@@ -337,7 +342,8 @@ public class DefaultConfig extends ConfigurationFile {
                         "  This makes single-host networks (multiple backends on localhost) auto-stagger:",
                         "  each backend already has a unique MC port, so each gets a unique HTTP port,",
                         "  with zero admin configuration.",
-                        "Set to any positive value to force an explicit port (legacy behaviour, default was 25567)."),
+                        "Set to any positive value to force an explicit port (legacy behaviour, default was 25567).",
+                        "Behind a proxy that port is registered with magmaguy.com, see endpointRegistry."),
                 fileConfiguration, "selfHostPort", -1);
 
         // Versioned key — `networkHttpOffset` (no suffix) was the v1 key with default 100.
