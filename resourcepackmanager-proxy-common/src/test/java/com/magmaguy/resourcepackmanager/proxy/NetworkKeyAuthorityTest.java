@@ -110,8 +110,12 @@ class NetworkKeyAuthorityTest {
         Path fileAsDataDir = parent.resolve("actually-a-file");
         Files.writeString(fileAsDataDir, "occupies the dataDir path");
 
-        assertThrows(IllegalStateException.class,
+        // Windows calls a key below a file missing, so writing it is what fails. Linux already refuses to read it.
+        RuntimeException failure = assertThrows(RuntimeException.class,
                 () -> NetworkKeyAuthority.resolve(fileAsDataDir, parent.resolve("absent-key.pem")));
+        assertTrue(failure instanceof IllegalStateException || failure instanceof java.io.UncheckedIOException,
+                () -> "unexpected failure: " + failure);
+        assertTrue(failure.getMessage().contains("RSPM network identity"), failure.getMessage());
         assertEquals("occupies the dataDir path", Files.readString(fileAsDataDir));
     }
 
