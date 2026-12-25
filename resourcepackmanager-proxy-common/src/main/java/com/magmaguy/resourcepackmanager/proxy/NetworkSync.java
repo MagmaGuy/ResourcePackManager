@@ -231,6 +231,8 @@ public final class NetworkSync {
     private final Object pollCompletionMonitor = new Object();
     private volatile boolean stopped = false;
     private volatile boolean overlapWarningFired = false;
+    /** What was already said about servers whose pack ports cannot be told apart. */
+    private final Set<String> reportedServersOnOnePort = new HashSet<>();
 
     /** Set of file SHA-1s under inbox/ at the end of the previous poll cycle. */
     private Set<String> lastInboxHashes = new TreeSet<>();
@@ -567,6 +569,7 @@ public final class NetworkSync {
 
             refreshAnnouncedEndpoints(pollGeneration);
             if (!isActive(pollGeneration)) return;
+            reportServersThatCannotBeToldApart(backends);
             refreshParticipation(backends);
 
             // Step 1: fetch per backend. Prefer the backend's own endpoint
@@ -2541,27 +2544,54 @@ public final class NetworkSync {
     record ResolvedBackendEndpoint(String host, int port, String source, String backendId) {
     }
 
+    private static List<MagmaguyRspClient.BedrockEndpoint> announcedOnMinecraftPort(
+            BackendListProvider.Backend backend, List<MagmaguyRspClient.BedrockEndpoint> endpoints) {
+        List<MagmaguyRspClient.BedrockEndpoint> matches = new ArrayList<>();
+        for (MagmaguyRspClient.BedrockEndpoint endpoint : endpoints) {
+            if (endpoint == null || endpoint.httpPort() < 1 || endpoint.httpPort() > 65535) continue;
+            if (endpoint.mcPort() == backend.mcPort()) matches.add(endpoint);
+        }
+        return matches;
+    }
+
+    private static List<MagmaguyRspClient.BedrockEndpoint> announcedUnderHost(
+            BackendListProvider.Backend backend, List<MagmaguyRspClient.BedrockEndpoint> mcPortMatches) {
+        String backendHost = normalizeHost(backend.host());
+        return mcPortMatches.stream().filter(endpoint -> hostMatches(backendHost, endpoint.publicHost())
+                || hostMatches(backendHost, endpoint.sourceIp())).toList();
+    }
+
+    /** Names the servers whose pack ports the announcements cannot tell apart, once for each set of them. */
+    private void reportServersThatCannotBeToldApart(List<BackendListProvider.Backend> backends) {
+        Map<Integer, List<String>> servers = new java.util.TreeMap<>();
+        Map<Integer, Set<Integer>> packPorts = new HashMap<>();
+        for (BackendListProvider.Backend backend : backends) {
+            List<MagmaguyRspClient.BedrockEndpoint> matches = announcedOnMinecraftPort(backend, announcedEndpoints);
+            if (announcedUnderHost(backend, matches).size() == 1) continue;
+            Set<Integer> ports = new java.util.TreeSet<>();
+            for (MagmaguyRspClient.BedrockEndpoint match : matches) ports.add(match.httpPort());
+            if (ports.size() < 2) continue;
+            servers.computeIfAbsent(backend.mcPort(), port -> new ArrayList<>()).add(backend.name());
+            packPorts.put(backend.mcPort(), ports);
+        }
+        servers.forEach((mcPort, names) -> {
+            String warning = "Servers on Minecraft port " + mcPort + " have different pack ports ("
+                    + packPorts.get(mcPort).stream().map(String::valueOf).collect(java.util.stream.Collectors.joining(", "))
+                    + "), and this proxy cannot tell which of them belongs to " + String.join(", ", names)
+                    + ". It uses port " + (mcPort + networkHttpOffset) + " for them. If their packs do not arrive, set"
+                    + " selfHostPort: -1 on these servers and networkHttpOffset-v2 there to " + networkHttpOffset
+                    + ", like network-http-offset-v2 here, and restart them.";
+            if (reportedServersOnOnePort.add(warning)) logger.warn("NetworkSync: " + warning);
+        });
+    }
+
     static ResolvedBackendEndpoint resolveBackendHttpEndpoint(
             BackendListProvider.Backend backend,
             int networkHttpOffset,
             List<MagmaguyRspClient.BedrockEndpoint> endpoints) {
         if (endpoints != null && !endpoints.isEmpty()) {
-            List<MagmaguyRspClient.BedrockEndpoint> mcPortMatches = new ArrayList<>();
-            for (MagmaguyRspClient.BedrockEndpoint endpoint : endpoints) {
-                if (endpoint == null || endpoint.httpPort() < 1 || endpoint.httpPort() > 65535) continue;
-                if (endpoint.mcPort() == backend.mcPort()) {
-                    mcPortMatches.add(endpoint);
-                }
-            }
-
-            List<MagmaguyRspClient.BedrockEndpoint> hostMatches = new ArrayList<>();
-            String backendHost = normalizeHost(backend.host());
-            for (MagmaguyRspClient.BedrockEndpoint endpoint : mcPortMatches) {
-                if (hostMatches(backendHost, endpoint.publicHost())
-                        || hostMatches(backendHost, endpoint.sourceIp())) {
-                    hostMatches.add(endpoint);
-                }
-            }
+            List<MagmaguyRspClient.BedrockEndpoint> mcPortMatches = announcedOnMinecraftPort(backend, endpoints);
+            List<MagmaguyRspClient.BedrockEndpoint> hostMatches = announcedUnderHost(backend, mcPortMatches);
 
             if (hostMatches.size() == 1) {
                 MagmaguyRspClient.BedrockEndpoint endpoint = hostMatches.get(0);
@@ -2571,6 +2601,12 @@ public final class NetworkSync {
                 MagmaguyRspClient.BedrockEndpoint endpoint = mcPortMatches.get(0);
                 return announcedEndpoint(backend, endpoint, "announced by backend "
                         + endpoint.backendId() + " (unique MC port match)");
+            }
+            // Which of them this server is stays open, but its pack port is the same either way.
+            if (!mcPortMatches.isEmpty() && mcPortMatches.stream()
+                    .mapToInt(MagmaguyRspClient.BedrockEndpoint::httpPort).distinct().count() == 1) {
+                return new ResolvedBackendEndpoint(backend.host(), mcPortMatches.get(0).httpPort(),
+                        "announced by every backend on this MC port", null);
             }
         }
         return new ResolvedBackendEndpoint(

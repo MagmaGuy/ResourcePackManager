@@ -261,6 +261,30 @@ class NetworkSyncFeatureTest {
         }
     }
 
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void theConsoleSaysOnceWhichServersTheProxyCannotTellApart(@TempDir Path tempDir) throws Exception {
+        List<String> diagnostics = new CopyOnWriteArrayList<>();
+        try (Registry registry = new Registry()) {
+            registry.announce("backend-a", 1, 8163);
+            registry.announce("backend-b", 1, 8164);
+            NetworkSync sync = new NetworkSync(logger(diagnostics), noScheduler(),
+                    () -> List.of(new BackendListProvider.Backend("lobby", "127.0.0.1", 1),
+                            new BackendListProvider.Backend("survival", "127.0.0.2", 1)),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, false, true, false, null),
+                    mixerLogger(diagnostics), null, NETWORK_KEY, pack -> { }, null);
+            try {
+                for (int poll = 0; poll < 3; poll++) sync.pollOnce();
+                List<String> said = diagnostics.stream().filter(line -> line.contains("8163")).toList();
+                assertEquals(1, said.size(), diagnostics.toString());
+                for (String part : List.of("lobby", "survival", "8164", "networkHttpOffset-v2"))
+                    assertTrue(said.get(0).contains(part), said.get(0));
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
     /** The proxy cannot reach the server's own port, and another listed server has the same Minecraft port. */
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)

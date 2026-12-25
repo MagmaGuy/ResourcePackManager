@@ -79,6 +79,21 @@ class NetworkSyncTest {
         assertEquals("announced by backend backend-a", resolved.source());
     }
 
+    /** Containers that all use 25565, listed by a private name, with the same selfHostPort in each. */
+    @Test
+    void resolveBackendHttpEndpoint_usesThePortThatEveryMatchNames() {
+        BackendListProvider.Backend backend = new BackendListProvider.Backend("lobby", "lobby", 25565);
+        MagmaguyRspClient.BedrockEndpoint first = endpoint("backend-a", "203.0.113.20", null, 25565, 8163);
+        MagmaguyRspClient.BedrockEndpoint second = endpoint("backend-b", "203.0.113.20", null, 25565, 8163);
+
+        NetworkSync.ResolvedBackendEndpoint resolved =
+                NetworkSync.resolveBackendHttpEndpoint(backend, 1, List.of(first, second));
+
+        assertEquals("lobby", resolved.host());
+        assertEquals(8163, resolved.port());
+        assertEquals(null, resolved.backendId(), "which of the two it is stays unknown");
+    }
+
     @Test
     void resolveBackendHttpEndpoint_fallsBackWhenAnnouncementsAreAmbiguous() {
         BackendListProvider.Backend backend = new BackendListProvider.Backend("lobby", "10.0.0.5", 6699);
