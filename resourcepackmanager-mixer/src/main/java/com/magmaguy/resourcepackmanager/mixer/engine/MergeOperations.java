@@ -912,21 +912,18 @@ public final class MergeOperations {
 
         JsonObject merged = target.deepCopy();
         JsonArray mergedOverrides = new JsonArray();
+        JsonArray targetOverrides = target.get("overrides") instanceof JsonArray own ? own : new JsonArray();
         Set<String> targetKeys = new HashSet<>();
+        for (JsonElement element : targetOverrides) targetKeys.add(legacyOverrideKey(element));
 
-        if (target.has("overrides") && target.get("overrides").isJsonArray()) {
-            for (JsonElement element : target.getAsJsonArray("overrides")) {
-                mergedOverrides.add(element);
-                targetKeys.add(legacyOverrideKey(element));
-            }
-        }
-
+        // The last override that matches wins, so the higher priority pack's come after the others.
         for (JsonElement element : source.getAsJsonArray("overrides")) {
             // An item can have several overrides for one number, such as a bow's pulling states.
             if (!targetKeys.contains(legacyOverrideKey(element))) {
                 mergedOverrides.add(element);
             }
         }
+        mergedOverrides.addAll(targetOverrides);
 
         if (mergedOverrides.size() > 0) {
             merged.add("overrides", mergedOverrides);

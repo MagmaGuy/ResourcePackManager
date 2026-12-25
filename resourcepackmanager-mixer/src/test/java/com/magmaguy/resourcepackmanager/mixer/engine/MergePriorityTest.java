@@ -182,6 +182,19 @@ class MergePriorityTest {
     }
 
     @Test
+    void theHigherPriorityPacksOwnBowIsDrawnWithItsOwnModels() throws Exception {
+        // Before 1.21.4 the last override that matches wins.
+        String bow = "assets/minecraft/models/item/bow.json";
+        String vanilla = "{\"predicate\":{\"pulling\":1},\"model\":\"item/bow_pulling_0\"},{\"predicate\":{\"pulling\":1,\"pull\":0.9},\"model\":\"item/bow_pulling_2\"}";
+        Path merged = mix(
+                Map.of(bow, "{\"overrides\":[{\"predicate\":{\"pulling\":1},\"model\":\"high:drawn\"}]}"),
+                Map.of(bow, "{\"overrides\":[" + vanilla + ",{\"predicate\":{\"custom_model_data\":7},\"model\":\"low:bow\"}]}"));
+        List<String> order = new ArrayList<>();
+        for (JsonElement override : json(merged, bow).getAsJsonArray("overrides")) order.add(override.getAsJsonObject().get("model").getAsString());
+        assertEquals(List.of("item/bow_pulling_0", "item/bow_pulling_2", "high:drawn", "low:bow"), order);
+    }
+
+    @Test
     void aPackWhoseNameEndsInCapitalsIsMerged() throws Exception {
         extension = ".ZIP";
         Path merged = mix(Map.of("assets/high/textures/a.png", "high"), Map.of("assets/low/textures/a.png", "low"));
