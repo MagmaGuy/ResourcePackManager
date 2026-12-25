@@ -181,6 +181,23 @@ class GeyserPackProviderTest {
         assertArrayEquals(pack, download(offered), "the copy of this run stays");
     }
 
+    @Test
+    void halfAConversionOfAKilledServerIsRemovedAtTheStart() throws Exception {
+        Path killed = Files.createDirectories(output.toPath().resolve(".rspm-bedrock-publication-" + UUID.randomUUID()));
+        Files.writeString(killed.resolve("ResourcePackManager_Bedrock.zip"), "half");
+        // The console names these when a restore failed.
+        Path rollback = Files.createDirectories(output.toPath().resolve(".rspm-bedrock-rollback-123"));
+        Path running = Files.createDirectories(output.toPath().resolve(".rspm-bedrock-publication-" + UUID.randomUUID()));
+        var yesterday = java.nio.file.attribute.FileTime.from(java.time.Instant.now().minus(java.time.Duration.ofDays(1)));
+        Files.setLastModifiedTime(killed, yesterday);
+        Files.setLastModifiedTime(rollback, yesterday);
+        BedrockOutputPublication.deleteLeftovers(output);
+        for (int wait = 0; wait < 100 && Files.exists(killed); wait++) Thread.sleep(20);
+        assertFalse(Files.exists(killed));
+        assertTrue(Files.isDirectory(rollback));
+        assertTrue(Files.isDirectory(running), "of a conversion that is running");
+    }
+
     /** Publishes a version the way a conversion does, and returns its bytes. */
     private byte[] publish(int version) throws Exception {
         byte[] pack = write(version);

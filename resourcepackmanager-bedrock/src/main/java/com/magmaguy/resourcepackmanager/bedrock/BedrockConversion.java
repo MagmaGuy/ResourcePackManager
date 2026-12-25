@@ -84,6 +84,8 @@ public class BedrockConversion {
     public static final String COMPACT_REVISION = "compact-v2";
 
     public static final String BEDROCK_PACK_NAME = "ResourcePackManager_Bedrock";
+    /** Start of the name of the folder a conversion collects its result in, inside the output folder. */
+    public static final String PUBLICATION_STAGING_PREFIX = ".rspm-bedrock-publication-";
     public static final String GEYSER_MAPPINGS_NAME = "rspm_geyser_mappings.json";
     public static final String ARTIFACT_SET_MANIFEST_NAME = "rspm_artifact_set.json";
     public static final int ARTIFACT_SET_MANIFEST_VERSION = 1;
@@ -158,7 +160,7 @@ public class BedrockConversion {
         BedrockLog.set(ctx.logger());
         BedrockLog.setDebug(ctx.isBedrockConverterDebug());
         File publicationStaging = new File(outputDir,
-                ".rspm-bedrock-publication-" + UUID.randomUUID());
+                PUBLICATION_STAGING_PREFIX + UUID.randomUUID());
         File pendingMappings = new File(publicationStaging, GEYSER_MAPPINGS_NAME);
         ItemAssetSink itemSink = null;
         try {
