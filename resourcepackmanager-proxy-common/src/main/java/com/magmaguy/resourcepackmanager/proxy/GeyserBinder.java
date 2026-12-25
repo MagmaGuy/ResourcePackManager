@@ -89,7 +89,9 @@ public final class GeyserBinder {
 
     /**
      * Called by {@link NetworkSync} when a new merged pack is published. Subsequent
-     * Bedrock sessions will see the new file.
+     * Bedrock sessions will see the new file. Null withdraws the pack, and nothing else does: the
+     * file is a copy of its own that stays as it is while {@link MergedOutputPublication} writes
+     * the next one, so players who join in the meantime get it.
      */
     public void onMergedPackReady(MergedPack pack) {
         this.current = pack;
@@ -133,10 +135,6 @@ public final class GeyserBinder {
             return;
         }
         java.io.File packFile = pack.packFile();
-        if (!MergedOutputPublication.permitsDelivery(packFile, pack.sha1Hex())) {
-            notifyPackUnavailable(event, "the proxy's merged publication is changing or has been withdrawn");
-            return;
-        }
         if (packFile == null || !packFile.isFile()) {
             logger.warn("Merged Bedrock pack file is missing on disk: "
                     + (packFile == null ? "null" : packFile.getAbsolutePath()));

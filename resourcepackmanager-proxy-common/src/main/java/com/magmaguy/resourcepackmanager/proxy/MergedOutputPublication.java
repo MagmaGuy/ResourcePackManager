@@ -221,23 +221,6 @@ public final class MergedOutputPublication {
         }
     }
 
-    /** Small authority check only; immutable generation bytes were verified when retained. */
-    static boolean permitsDelivery(File generation, String expectedSha1) {
-        if (generation == null || expectedSha1 == null) return false;
-        File mergedDir = generation.getParentFile();
-        if (Files.exists(revocationPath(mergedDir))) return false;
-        try (InputStream input = Files.newInputStream(markerPath(mergedDir))) {
-            Properties properties = new Properties();
-            properties.load(input);
-            return VERSION.equals(properties.getProperty("version"))
-                    && !Boolean.parseBoolean(properties.getProperty("withdrawn", "false"))
-                    && expectedSha1.equals(properties.getProperty("pack.sha1"))
-                    && !Files.exists(revocationPath(mergedDir));
-        } catch (IOException | RuntimeException unavailable) {
-            return false;
-        }
-    }
-
     private static long parseSize(String value) {
         if (value == null) return -1L;
         try {
