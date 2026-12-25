@@ -3,6 +3,7 @@ package com.magmaguy.resourcepackmanager.network;
 import com.magmaguy.resourcepackmanager.StandInServer;
 import com.magmaguy.resourcepackmanager.config.DataConfig;
 import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.entity.Player;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -41,6 +42,7 @@ class UnsignedNetworkKeyTest {
 
     @AfterEach
     void stop() throws Exception {
+        NetworkLinkCheck.stop();
         set(NetworkMode.class, "cached", null);
         set(NetworkMode.class, "cachedNetworkKey", null);
         set(NetworkMode.class, "resolvedOnce", false);
@@ -68,7 +70,9 @@ class UnsignedNetworkKeyTest {
     @Test
     void aKeyThatAProxyHasUsedStays() throws Exception {
         granted("the-real-proxy");
-        NetworkMode.confirmKey();
+        NetworkMode.confirmKey("one-that-was-replaced");
+        assertTrue(NetworkMode.isKeyUnconfirmed(), "the proof was for another key");
+        NetworkMode.confirmKey("the-real-proxy");
         assertFalse(saved().contains("networkKeyUnconfirmed"));
         time();
         granted("another-one");
@@ -101,6 +105,52 @@ class UnsignedNetworkKeyTest {
         for (int i = 0; i < 50; i++) granted("key-" + i);
         assertEquals("key-0", NetworkMode.getNetworkKey());
         assertTrue(server.warnings.stream().noneMatch(line -> line.contains("network key")), server.warnings::toString);
+    }
+
+    /** Everything a modified client can say on the channel, while the proxy lets it through. */
+    @Test
+    void nothingAPlayerSendsConfirmsAKey() throws Exception {
+        granted("chosen-by-a-player");
+        String key = NetworkMode.getNetworkKey();
+        java.util.UUID id = java.util.UUID.randomUUID();
+        Player player = StandInServer.stub(Player.class, java.util.Map.of("getUniqueId", id, "getName", "player"));
+        for (String message : java.util.List.of("KEY_GRANT:" + key, "KEY_GRANT:" + key + ":" + key, "RSPM-LINK 1 " + "x".repeat(43),
+                "KEY_CONFIRM:" + key, new com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage(id, System.currentTimeMillis(),
+                        "127.0.0.1", com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.VERIFIED).encode(key))) {
+            listener.onPluginMessageReceived(NetworkKeyProvisioning.CHANNEL, player, message.getBytes());
+            assertTrue(NetworkMode.isKeyUnconfirmed(), message);
+        }
+    }
+
+    /** The port is only looked at for connections from where the key came, and only as long as the key needs it. */
+    @Test
+    void theProofIsOnlyTakenFromWhereTheKeyCame() throws Exception {
+        java.net.InetAddress proxy = java.net.InetAddress.getByName("10.0.0.9");
+        Player player = StandInServer.stub(Player.class, java.util.Map.of("spigot", new Player.Spigot() {
+            @Override
+            public java.net.InetSocketAddress getRawAddress() {
+                return new java.net.InetSocketAddress(proxy, 1);
+            }
+        }));
+        assertEquals(java.util.Set.of(), addresses());
+        listener.onPluginMessageReceived(NetworkKeyProvisioning.CHANNEL, player, "KEY_GRANT:first".getBytes());
+        assertEquals(java.util.Set.of(proxy), addresses());
+        time();
+        granted("second");
+        assertEquals(java.util.Set.of(), addresses(), "another key, brought from nowhere known");
+        listener.onPluginMessageReceived(NetworkKeyProvisioning.CHANNEL, player, "KEY_GRANT:second".getBytes());
+        assertEquals(java.util.Set.of(proxy), addresses(), "the same key again, as with every player");
+        listener.onPluginMessageReceived(NetworkKeyProvisioning.CHANNEL, player, "KEY_GRANT:third".getBytes());
+        assertEquals(java.util.Set.of(proxy), addresses());
+        assertEquals("second", NetworkMode.getNetworkKey());
+        NetworkKeyProvisioning.confirmed();
+        assertEquals(java.util.Set.of(), addresses());
+    }
+
+    private static Object addresses() throws Exception {
+        java.lang.reflect.Field field = NetworkLinkCheck.class.getDeclaredField("addresses");
+        field.setAccessible(true);
+        return field.get(null);
     }
 
     private void granted(String key) {

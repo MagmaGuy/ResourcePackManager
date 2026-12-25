@@ -321,7 +321,9 @@ public final class RspmVelocityPlugin {
         if (keyGrantListener == null) return;
         event.getPlayer().getCurrentServer().ifPresent(server -> {
             // The key first: a backend keyed by this very message can then check the offer.
-            keyGrantListener.provision(server);
+            if (keyGrantListener.provision(server) && sync != null) {
+                sync.unsignedKeySent(server.getServerInfo().getName(), null);
+            }
             offerJavaRoute(event.getPlayer(), server);
         });
     }

@@ -182,10 +182,10 @@ public final class NetworkMode {
         return cachedNetworkKey != null && DataConfig.isNetworkKeyUnconfirmed();
     }
 
-    /** Somebody who can only be the proxy, or who knows this server's address already, has the same key. */
-    public static void confirmKey() {
+    /** The proxy has shown that it has {@code provenKey}. Another key that came since then stays unconfirmed. */
+    public static void confirmKey(String provenKey) {
         synchronized (NetworkMode.class) {
-            if (!isKeyUnconfirmed()) return;
+            if (!isKeyUnconfirmed() || !cachedNetworkKey.equals(provenKey)) return;
             DataConfig.setNetworkKeyUnconfirmed(false);
         }
         Logger.info("The proxy uses the same network key as this server, so the link is confirmed.");

@@ -71,7 +71,10 @@ public final class RspmBungeePlugin extends Plugin {
         new BungeeNetworkKeyGrantListener(this, getLogger(), effectiveKey,
                 () -> javaDelivery == null
                         ? com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.UNKNOWN
-                        : javaDelivery.ownPortState()).register();
+                        : javaDelivery.ownPortState(),
+                (backend, from) -> {
+                    if (sync != null) sync.unsignedKeySent(backend, from);
+                }).register();
 
         MixerLogger mixerLogger = new MixerLogger() {
             @Override

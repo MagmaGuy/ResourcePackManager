@@ -701,16 +701,9 @@ public class AutoHost {
      * Anything not signed with this network's key, or meant for another player, is dropped.
      */
     public static void acceptProxyAddress(Player player, String payload) {
-        // Arrives right behind the key; one that comes first is kept as received until the key is there.
-        String key = NetworkMode.getNetworkKey();
-        if (NetworkMode.isKeyUnconfirmed()) {
-            BackendAddressMessage message = BackendAddressMessage.decode(payload, key, player.getUniqueId(),
-                    System.currentTimeMillis());
-            // Whoever names this server's own public address learns nothing from what the key opens. Any other
-            // address may be a trap: checking it would show its owner where this server is.
-            if (message != null && isOwnPublicAddress(message.host())) NetworkMode.confirmKey();
-            else key = null;
-        }
+        // Arrives right behind the key; one that comes first is kept as received until the key is there. So is one
+        // that comes under a key a player may have sent: checking the address would show its owner where this server is.
+        String key = NetworkMode.isKeyUnconfirmed() ? null : NetworkMode.getNetworkKey();
         ProxyAddressBook.Outcome outcome = PROXY_ADDRESSES.offer(player.getUniqueId(), payload,
                 key, System.currentTimeMillis());
         String host = PROXY_ADDRESSES.latestHost();
@@ -731,15 +724,6 @@ public class AutoHost {
             default -> {
             }
         }
-    }
-
-    /** Compares text only. Looking a name up would already tell its owner that this server exists. */
-    private static boolean isOwnPublicAddress(String host) {
-        String named = BackendAddressMessage.selfHostCandidate(host);
-        if (named == null) return false;
-        Optional<String> detected = cachedPublicIp;
-        return detected != null && detected.isPresent() && named.equals(detected.get().trim())
-                || named.equalsIgnoreCase(DefaultConfig.getSelfHostExternalHost().trim());
     }
 
     /** Offers that arrived before this backend had a key to check them with, as received. */
@@ -772,7 +756,10 @@ public class AutoHost {
 
     /** The proxy has used the key: what waited for that goes on. Called on any thread. */
     public static void networkKeyConfirmed() {
-        runOnServerThread(AutoHost::networkKeyArrived);
+        runOnServerThread(() -> {
+            com.magmaguy.resourcepackmanager.network.NetworkKeyProvisioning.confirmed();
+            networkKeyArrived();
+        });
     }
 
     /** Drop a player's delivery bookkeeping when they leave. */
@@ -2152,7 +2139,7 @@ public class AutoHost {
     private static Long unregisteredSinceNanos;
     private static boolean missingRegistrationExplained;
 
-    /** Said once, and only later: a proxy that can open the pack port has used the key within 15 minutes. */
+    /** Said once, and only later: a proxy that reaches this server directly has confirmed the key within minutes. */
     private static void explainMissingRegistration() {
         if (!registersPort() || missingRegistrationExplained) return;
         long now = System.nanoTime();
@@ -2160,9 +2147,9 @@ public class AutoHost {
         if (now - unregisteredSinceNanos < 16L * 60L * 1_000_000_000L) return;
         missingRegistrationExplained = true;
         PackHttpServer server = selfHostServer;
-        Logger.warn("No proxy has used this server's network key yet, so its pack port "
+        Logger.warn("The proxy has not confirmed this server's network key yet, so its pack port "
                 + (server == null ? "" : server.port() + " ") + "and Bedrock pack are not registered with magmaguy.com.");
-        Logger.warn("Bedrock players behind a proxy that can't open that port get no custom items from this server.");
+        Logger.warn("It does that by itself, unless something between the proxy and this server adds PROXY lines.");
         Logger.warn("If '/rspm status' shows the same key fingerprint here and on the proxy, delete the line");
         Logger.warn("networkKeyUnconfirmed from plugins/ResourcePackManager/data.yml and run /rspm reload.");
     }
@@ -2583,7 +2570,7 @@ public class AutoHost {
                 PackHttpServer.EXECUTABLE_UPDATE_PATH,
                 () -> {
                     // Only reached by a request that carried the token made from the key.
-                    NetworkMode.confirmKey();
+                    NetworkMode.confirmKey(NetworkMode.getNetworkKey());
                     return BackendPluginUpdateArtifactProvider.current(ResourcePackManager.plugin);
                 },
                 NetworkMode::getNetworkKey);

@@ -52,9 +52,15 @@ public final class NetworkKeyProvisioning implements PluginMessageListener {
     }
 
     public static void unregister() {
+        NetworkLinkCheck.stop();
         if (instance == null || ResourcePackManager.plugin == null) return;
         Bukkit.getMessenger().unregisterIncomingPluginChannel(ResourcePackManager.plugin, CHANNEL, instance);
         instance = null;
+    }
+
+    /** The Minecraft port has nothing to wait for any more. */
+    public static void confirmed() {
+        NetworkLinkCheck.stop();
     }
 
     /**
@@ -69,7 +75,7 @@ public final class NetworkKeyProvisioning implements PluginMessageListener {
      * is what stops an attacker simply omitting the signature to dodge the check. Networks
      * without a secret — legacy forwarding and BungeeCord — accept an unsigned grant,
      * because no shared secret exists there to do better with. Such a key stays unconfirmed
-     * until a proxy has used it, see {@link NetworkMode#isKeyUnconfirmed()}.</p>
+     * until the proxy has shown that it has the same, see {@link NetworkLinkCheck}.</p>
      */
     @Override
     public void onPluginMessageReceived(String channel, Player player, byte[] message) {
@@ -130,7 +136,10 @@ public final class NetworkKeyProvisioning implements PluginMessageListener {
             return;
         }
 
-        if (NetworkMode.acceptProvisionedKey(grantedKey, secret != null)) {
+        boolean accepted = NetworkMode.acceptProvisionedKey(grantedKey, secret != null);
+        if (accepted) NetworkLinkCheck.stop();
+        if (grantedKey.equals(NetworkMode.getNetworkKey())) NetworkLinkCheck.keyCameWith(player);
+        if (accepted) {
             Logger.info("Run '/rspm status' here and on the proxy to confirm the fingerprints match.");
             // An offer for this very player may have arrived just ahead of the key.
             com.magmaguy.resourcepackmanager.autohost.AutoHost.networkKeyArrived();

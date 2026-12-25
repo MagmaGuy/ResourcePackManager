@@ -224,23 +224,26 @@ final class BackendPortAnnouncementTest {
         assertEquals(Map.of("endpoint", ":25565:" + own.port()), stored);
     }
 
-    /** Checking an address means contacting it, and its owner would see this server's own. */
+    /**
+     * Checking an address means contacting it, and its owner would see this server's own. A player also knows the
+     * server's public address when it is the proxy's, so naming that one proves nothing either.
+     */
     @Test
-    void anAddressNamedUnderAnUnsignedKeyIsOnlyBelievedWhenItIsThisServers() throws Exception {
+    void anAddressNamedUnderAnUnsignedKeyWaitsUntilTheKeyIsConfirmed() throws Exception {
         unsignedKey();
         java.util.UUID id = java.util.UUID.randomUUID();
-        Player player = StandInServer.stub(Player.class, Map.of("getUniqueId", id, "getName", "player"));
+        Player player = StandInServer.stub(Player.class, Map.of("getUniqueId", id, "getName", "player", "isOnline", true));
         int known = AutoHost.getProxyListedHosts().size();
-        for (String host : List.of("trap.example.com", "203.0.113.9", "192.168.1.2", "127.0.0.1")) {
+        set(AutoHost.class, "cachedPublicIp", java.util.Optional.of("8.8.4.4"));
+        for (String host : List.of("trap.example.com", "203.0.113.9", "192.168.1.2", "127.0.0.1", "8.8.4.4")) {
             AutoHost.acceptProxyAddress(player, new BackendAddressMessage(id, System.currentTimeMillis(), host,
                     BackendAddressMessage.ProxyPort.UNKNOWN).encode("test-network-key"));
             assertTrue(NetworkMode.isKeyUnconfirmed(), host);
             assertEquals(known, AutoHost.getProxyListedHosts().size(), host);
         }
-        set(AutoHost.class, "cachedPublicIp", java.util.Optional.of("8.8.4.4"));
+        NetworkMode.confirmKey("test-network-key");
         AutoHost.acceptProxyAddress(player, new BackendAddressMessage(id, System.currentTimeMillis(), "8.8.4.4",
                 BackendAddressMessage.ProxyPort.UNKNOWN).encode("test-network-key"));
-        assertFalse(NetworkMode.isKeyUnconfirmed());
         assertTrue(AutoHost.getProxyListedHosts().contains("8.8.4.4"));
     }
 

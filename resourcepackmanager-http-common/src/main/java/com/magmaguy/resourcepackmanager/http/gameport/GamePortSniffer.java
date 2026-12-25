@@ -181,7 +181,8 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         return get == 0 || head == 0 ? 0 : -1;
     }
 
-    private static int prefix(ByteBuf buffer, byte[] word) {
+    /** 1 when the bytes begin with {@code word}, -1 when they cannot, 0 when more bytes are needed. */
+    static int prefix(ByteBuf buffer, byte[] word) {
         int available = buffer.readableBytes();
         int start = buffer.readerIndex();
         for (int index = 0; index < Math.min(available, word.length); index++) {
@@ -225,16 +226,7 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
 
     private void takeOver(ChannelHandlerContext ctx) {
         http = true;
-        ChannelPipeline pipeline = ctx.pipeline();
-        for (String name : new ArrayList<>(pipeline.names())) {
-            ChannelHandler handler = pipeline.get(name);
-            if (handler == null || handler == this) continue;
-            try {
-                pipeline.remove(handler);
-            } catch (RuntimeException alreadyGone) {
-                // Another handler removed it while reacting to an earlier removal.
-            }
-        }
+        removeOthers(ctx, this);
         SocketAddress address = ctx.channel().remoteAddress();
         remote = address instanceof InetSocketAddress inet ? inet.getAddress() : null;
         service.httpConnection(address);
@@ -250,6 +242,20 @@ final class GamePortSniffer extends ChannelInboundHandlerAdapter {
         deadline = ctx.executor().schedule(() -> {
             if (!answered) respond(ctx, 408, "Request Timeout", "");
         }, GamePortPackService.REQUEST_DEADLINE_MILLIS, TimeUnit.MILLISECONDS);
+    }
+
+    /** Takes a connection that is not Minecraft's away from Minecraft. */
+    static void removeOthers(ChannelHandlerContext ctx, ChannelHandler kept) {
+        ChannelPipeline pipeline = ctx.pipeline();
+        for (String name : new ArrayList<>(pipeline.names())) {
+            ChannelHandler handler = pipeline.get(name);
+            if (handler == null || handler == kept) continue;
+            try {
+                pipeline.remove(handler);
+            } catch (RuntimeException alreadyGone) {
+                // Another handler removed it while reacting to an earlier removal.
+            }
+        }
     }
 
     /**

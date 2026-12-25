@@ -8,6 +8,7 @@ import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
 import com.magmaguy.resourcepackmanager.http.NetworkAccessToken;
 import com.magmaguy.resourcepackmanager.http.NetworkKeyResolver;
 import com.magmaguy.resourcepackmanager.http.PackHttpServer;
+import com.magmaguy.resourcepackmanager.http.gameport.LinkCheck;
 import com.magmaguy.resourcepackmanager.mixer.bedrock.BedrockMappingsMerger;
 import com.magmaguy.resourcepackmanager.mixer.bedrock.BedrockPackMerger;
 import com.magmaguy.resourcepackmanager.mixer.engine.MixerLogger;
@@ -227,6 +228,7 @@ public final class NetworkSync {
     private volatile ProxySchedulerAdapter.Cancellable pollTask;
     private volatile MergedPack current;
     private final AtomicBoolean pollInProgress = new AtomicBoolean(false);
+    private final NetworkLinkConfirmation linkConfirmation;
     private final AtomicLong lifecycleGeneration = new AtomicLong();
     private final Object pollCompletionMonitor = new Object();
     private volatile boolean stopped = false;
@@ -369,6 +371,7 @@ public final class NetworkSync {
 
         this.inboxRoot = new File(workingDir, "inbox");
         this.relayInboxRoot = new File(workingDir, "relay-inbox");
+        this.linkConfirmation = new NetworkLinkConfirmation(logger, networkKey, LinkCheck::ask);
         this.mergedDir = new File(workingDir, "merged");
         this.mergedBedrockZip = new File(mergedDir, MERGED_BEDROCK_ZIP_NAME);
         this.mergedMappings = new File(mergedDir, MERGED_MAPPINGS_NAME);
@@ -577,6 +580,7 @@ public final class NetworkSync {
             if (!isActive(pollGeneration)) return;
             reportServersThatCannotBeToldApart(backends);
             refreshParticipation(backends);
+            linkConfirmation.poll(backends, participation::isLookedAt, this::sawTheKeyOnItsPackPort, Instant.now());
 
             // Step 1: fetch per backend. Prefer the backend's own endpoint
             // announcement (it knows the HTTP port it actually bound), then
@@ -871,6 +875,19 @@ public final class NetworkSync {
             }
         }
         participation.refresh(endpoints, known, Instant.now());
+    }
+
+    /** A player has just brought the unsigned key to a server; see {@link NetworkLinkConfirmation#keySent}. */
+    public void unsignedKeySent(String backendName, java.net.InetAddress from) {
+        linkConfirmation.keySent(backendName, from);
+    }
+
+    /** Whether the server accepted the token made from the key, whether or not it had a plugin file to give. */
+    private boolean sawTheKeyOnItsPackPort(String backendName) {
+        FetchOutcome answer = lastFetchOutcomes.get(
+                sanitizeBackendName(backendName) + ":" + PackHttpServer.EXECUTABLE_UPDATE_PATH);
+        return answer != null && (answer.kind() == FetchOutcome.Kind.OK_200
+                || answer.kind() == FetchOutcome.Kind.NOT_MODIFIED_304 || answer.kind() == FetchOutcome.Kind.NOT_FOUND_404);
     }
 
     private void reportParticipantFailures(List<BackendListProvider.Backend> backends) {
