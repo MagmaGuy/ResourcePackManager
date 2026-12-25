@@ -135,6 +135,26 @@ class MergePriorityTest {
                 leaves(json(merged, sword).getAsJsonObject("model").getAsJsonArray("cases")));
     }
 
+    @Test
+    void aFileWithTheWrongKindOfValueCostsOnlyThatFile() throws Exception {
+        String paper = "assets/minecraft/items/paper.json";
+        String sounds = "assets/minecraft/sounds.json";
+        String dispatch = "{\"model\":{\"type\":\"range_dispatch\",\"property\":\"custom_model_data\",\"entries\":%s}}";
+        Map<String, String> good = Map.of(paper, dispatch.formatted("[{\"threshold\":1,\"model\":{\"type\":\"model\",\"model\":\"good:one\"}}]"),
+                sounds, "{\"a\":{\"sounds\":[\"good:a\"]}}", "assets/good/textures/a.png", "good");
+        for (Map<String, String> bad : List.of(
+                Map.of(paper, dispatch.formatted("[{\"threshold\":\"one\",\"model\":{}}]")), Map.of(paper, dispatch.formatted("true")),
+                Map.of(paper, "{\"model\":[]}"), Map.of(sounds, "{\"a\":{\"sounds\":null}}"), Map.of(sounds, "[]"),
+                Map.of("pack.mcmeta", "{\"pack\":{\"pack_format\":\"new\",\"supported_formats\":[]}}"), Map.of("pack.mcmeta", "{\"pack\":true,\"overlays\":[]}"),
+                Map.of("pack.mcmeta", "{\"pack\":{\"pack_format\":46},\"overlays\":{\"entries\":true}}"),
+                Map.of("assets/minecraft/atlases/blocks.json", "{\"sources\":true}"), Map.of("assets/minecraft/atlases/blocks.json", "{"))) {
+            assertEquals("good", Files.readString(mix(good, bad).resolve("assets/good/textures/a.png")), bad.toString());
+            Path merged = mix(bad, good);
+            assertEquals("good", Files.readString(merged.resolve("assets/good/textures/a.png")), bad.toString());
+            assertTrue(json(merged, "pack.mcmeta").has("pack"));
+        }
+    }
+
     private static List<String> leaves(JsonArray choices) {
         List<String> models = new ArrayList<>();
         for (JsonElement choice : choices)

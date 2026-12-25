@@ -74,6 +74,24 @@ public final class MergeOperations {
             return CollisionOutcome.REPLACED_UNREADABLE_TARGET;
         }
 
+        JsonObject mergedJson;
+        try {
+            mergedJson = this.join(json1, json2, targetFile);
+        } catch (RuntimeException malformed) {
+            // A list or number where another kind of value belongs. That must not stop the other packs.
+            logger.warn("Could not join " + sourceFile.getPath() + " with the same file of a higher priority pack, so its"
+                    + " entries are left out. One of the two holds a value of the wrong kind: " + malformed.getMessage());
+            return CollisionOutcome.KEPT_SOURCE_UNREADABLE;
+        }
+
+        try (Writer writer = new BufferedWriter(new FileWriter(targetFile), 1 << 16)) {
+            new Gson().toJson(mergedJson, writer);
+        }
+
+        return CollisionOutcome.MERGED;
+    }
+
+    private JsonObject join(JsonObject json1, JsonObject json2, File targetFile) {
         boolean legacyItemModel = this.isLegacyItemModel(targetFile);
         JsonObject mergedJson;
         if (legacyItemModel) {
@@ -99,12 +117,7 @@ public final class MergeOperations {
         if (legacyItemModel && mergedJson.has("overrides")) {
             this.sortModelOverrides(mergedJson);
         }
-
-        try (Writer writer = new BufferedWriter(new FileWriter(targetFile), 1 << 16)) {
-            new Gson().toJson(mergedJson, writer);
-        }
-
-        return CollisionOutcome.MERGED;
+        return mergedJson;
     }
 
     JsonObject readJsonFile(File file) {
@@ -221,12 +234,10 @@ public final class MergeOperations {
         if (!packMcmeta.exists()) return;
 
         JsonObject mcmeta = readJsonFile(packMcmeta);
-        if (mcmeta == null || !mcmeta.has("overlays")) return;
+        if (mcmeta == null || !(mcmeta.get("overlays") instanceof JsonObject overlays)
+                || !(overlays.get("entries") instanceof JsonArray entries)) return;
 
-        JsonObject overlays = mcmeta.getAsJsonObject("overlays");
-        if (!overlays.has("entries")) return;
-
-        for (JsonElement entry : overlays.getAsJsonArray("entries")) {
+        for (JsonElement entry : entries) {
             if (!entry.isJsonObject()) continue;
             JsonObject overlayEntry = entry.getAsJsonObject();
             if (!overlayEntry.has("directory")) continue;
@@ -270,10 +281,8 @@ public final class MergeOperations {
         JsonObject overlayJson = readJsonFile(overlayAtlas);
 
         if (baseJson == null || overlayJson == null) return;
-        if (!baseJson.has("sources") || !overlayJson.has("sources")) return;
-
-        JsonArray baseSources = baseJson.getAsJsonArray("sources");
-        JsonArray overlaySources = overlayJson.getAsJsonArray("sources");
+        if (!(baseJson.get("sources") instanceof JsonArray baseSources)
+                || !(overlayJson.get("sources") instanceof JsonArray overlaySources)) return;
 
         Set<String> existingSignatures = new HashSet<>();
         for (JsonElement e : overlaySources) {
@@ -419,10 +428,15 @@ public final class MergeOperations {
         }
 
         // Take the highest pack_format
-        if (source.has("pack") && target.has("pack")) {
-            JsonObject sourcePack = source.getAsJsonObject("pack");
-            JsonObject targetPack = target.getAsJsonObject("pack");
-            boolean normalizedFormats = mergePackFormatDeclaration(sourcePack, targetPack);
+        if (!(target.get("pack") instanceof JsonObject)) target.remove("pack");
+        if (source.get("pack") instanceof JsonObject sourcePack && target.get("pack") instanceof JsonObject targetPack) {
+            boolean normalizedFormats = false;
+            try {
+                normalizedFormats = mergePackFormatDeclaration(sourcePack, targetPack);
+            } catch (RuntimeException malformed) {
+                logger.warn("Could not read the format numbers of " + sourceFile.getPath() + " or of a higher priority pack: "
+                        + malformed.getMessage());
+            }
             for (String key : sourcePack.keySet()) {
                 if (!targetPack.has(key) && !(normalizedFormats && isPackFormatField(key))) {
                     targetPack.add(key, sourcePack.get(key).deepCopy());

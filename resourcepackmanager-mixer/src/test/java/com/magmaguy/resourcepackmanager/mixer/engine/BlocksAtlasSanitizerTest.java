@@ -367,7 +367,7 @@ class BlocksAtlasSanitizerTest {
     }
 
     @Test
-    void nonIntegralAnimationSheetScaleFailsWithItsExactPath(@TempDir Path tempDir) throws Exception {
+    void nonIntegralAnimationSheetScaleIsNamedAndKept(@TempDir Path tempDir) throws Exception {
         Map<String, byte[]> entries = minimalUiDirectoryPack();
         entries.put("assets/custom/textures/ui/non_integral.png", png(25, 48));
         entries.put("assets/custom/textures/ui/non_integral.png.mcmeta", utf8("""
@@ -375,9 +375,13 @@ class BlocksAtlasSanitizerTest {
                 """));
         Path pack = createPack(tempDir.resolve("non-integral-sheet.zip"), entries);
 
-        IOException error = assertThrows(IOException.class, () -> runMix(tempDir, pack));
-        assertTrue(normalizedMessage(error).contains("assets/custom/textures/ui/non_integral.png"),
-                error::getMessage);
+        // Minecraft leaves out this sprite and loads the others, and so must one bad file not stop every pack.
+        List<String> warnings = new java.util.ArrayList<>();
+        MixOutput output = runMix(tempDir, warnings, pack);
+        assertTrue(output.mergedZip().isFile());
+        assertTrue(warnings.stream().anyMatch(line -> line.replace('\\', '/').contains("custom:ui/non_integral")), warnings::toString);
+        assertTrue(readJson(output.mergedDir().toPath().resolve("assets/minecraft/atlases/blocks.json"))
+                .getAsJsonArray("sources").toString().contains("\"custom:ui/non_integral\""));
     }
 
     @Test
@@ -441,7 +445,7 @@ class BlocksAtlasSanitizerTest {
     }
 
     @Test
-    void overflowingLogicalFrameRoundFailsWithItsExactPath(@TempDir Path tempDir) throws Exception {
+    void overflowingLogicalFrameRoundIsNamedAndKept(@TempDir Path tempDir) throws Exception {
         Map<String, byte[]> entries = minimalUiDirectoryPack();
         entries.put("assets/custom/textures/ui/overflow.png", png(1, 1));
         entries.put("assets/custom/textures/ui/overflow.png.mcmeta", utf8("""
@@ -449,9 +453,13 @@ class BlocksAtlasSanitizerTest {
                 """));
         Path pack = createPack(tempDir.resolve("overflow-frame.zip"), entries);
 
-        IOException error = assertThrows(IOException.class, () -> runMix(tempDir, pack));
-        assertTrue(normalizedMessage(error).contains("assets/custom/textures/ui/overflow.png"),
-                error::getMessage);
+        // Minecraft leaves out this sprite and loads the others, and so must one bad file not stop every pack.
+        List<String> warnings = new java.util.ArrayList<>();
+        MixOutput output = runMix(tempDir, warnings, pack);
+        assertTrue(output.mergedZip().isFile());
+        assertTrue(warnings.stream().anyMatch(line -> line.replace('\\', '/').contains("custom:ui/overflow")), warnings::toString);
+        assertTrue(readJson(output.mergedDir().toPath().resolve("assets/minecraft/atlases/blocks.json"))
+                .getAsJsonArray("sources").toString().contains("\"custom:ui/overflow\""));
     }
 
     @Test
@@ -472,25 +480,32 @@ class BlocksAtlasSanitizerTest {
     }
 
     @Test
-    void malformedEmittedAnimationMetadataFailsWithItsExactPath(@TempDir Path tempDir) throws Exception {
+    void malformedEmittedAnimationMetadataIsNamedAndKept(@TempDir Path tempDir) throws Exception {
         Map<String, byte[]> entries = minimalUiDirectoryPack();
         entries.put("assets/custom/textures/ui/broken.png", png(1, 1));
         entries.put("assets/custom/textures/ui/broken.png.mcmeta", utf8("{not-json"));
         Path pack = createPack(tempDir.resolve("broken-metadata.zip"), entries);
 
-        IOException error = assertThrows(IOException.class, () -> runMix(tempDir, pack));
-        assertTrue(normalizedMessage(error).contains("assets/custom/textures/ui/broken.png.mcmeta"),
-                error::getMessage);
+        // Minecraft leaves out this sprite and loads the others, and so must one bad file not stop every pack.
+        List<String> warnings = new java.util.ArrayList<>();
+        MixOutput output = runMix(tempDir, warnings, pack);
+        assertTrue(output.mergedZip().isFile());
+        assertTrue(warnings.stream().anyMatch(line -> line.replace('\\', '/').contains("custom:ui/broken")), warnings::toString);
+        assertTrue(readJson(output.mergedDir().toPath().resolve("assets/minecraft/atlases/blocks.json"))
+                .getAsJsonArray("sources").toString().contains("\"custom:ui/broken\""));
     }
 
     @Test
-    void malformedCanonicalBlocksAtlasFailsWithItsExactPath(@TempDir Path tempDir) throws Exception {
+    void malformedCanonicalBlocksAtlasIsNamedAndKept(@TempDir Path tempDir) throws Exception {
         Map<String, byte[]> entries = minimalUiDirectoryPack();
         entries.put("assets/minecraft/atlases/blocks.json", utf8("{not-json"));
         Path pack = createPack(tempDir.resolve("broken-atlas.zip"), entries);
 
-        IOException error = assertThrows(IOException.class, () -> runMix(tempDir, pack));
-        assertTrue(normalizedMessage(error).contains("assets/minecraft/atlases/blocks.json"), error::getMessage);
+        // Minecraft leaves out this sprite and loads the others, and so must one bad file not stop every pack.
+        List<String> warnings = new java.util.ArrayList<>();
+        MixOutput output = runMix(tempDir, warnings, pack);
+        assertTrue(output.mergedZip().isFile());
+        assertTrue(warnings.stream().anyMatch(line -> line.replace('\\', '/').contains("assets/minecraft/atlases/blocks.json")), warnings::toString);
     }
 
     @Test
@@ -528,7 +543,15 @@ class BlocksAtlasSanitizerTest {
     }
 
     private static MixOutput runMix(Path tempDir, Path pack) throws Exception {
-        return new MixEngine(new SilentLogger(), () -> false).run(new MixInput(
+        return runMix(tempDir, new java.util.ArrayList<>(), pack);
+    }
+
+    private static MixOutput runMix(Path tempDir, List<String> warnings, Path pack) throws Exception {
+        return new MixEngine(new MixerLogger() {
+            @Override public void info(String message) { }
+            @Override public void warn(String message) { warnings.add(message); }
+            @Override public void collision(String message) { }
+        }, () -> false).run(new MixInput(
                 List.of(pack.toFile()),
                 tempDir.resolve("output").toFile(),
                 tempDir.resolve("logs").toFile(),

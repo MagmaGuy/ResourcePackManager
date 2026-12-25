@@ -77,10 +77,17 @@ final class BlocksAtlasSanitizer {
     private void sanitizeAtlas(Path blocksAtlas,
                                Map<String, List<TextureVariant>> textures,
                                SafeResourceResolver safeResources) throws IOException {
-        JsonObject atlas = readJson(blocksAtlas, "canonical blocks atlas");
-        if (!atlas.has("sources") || !atlas.get("sources").isJsonArray()) {
-            throw new IOException("Canonical blocks atlas must contain a sources array: "
-                    + blocksAtlas.toAbsolutePath());
+        JsonObject atlas;
+        try {
+            atlas = readJson(blocksAtlas, "canonical blocks atlas");
+            if (!atlas.has("sources") || !atlas.get("sources").isJsonArray()) {
+                throw new IOException("Canonical blocks atlas must contain a sources array: "
+                        + blocksAtlas.toAbsolutePath());
+            }
+        } catch (IOException malformed) {
+            // Minecraft goes on without a list it cannot read, and the other packs must not suffer for it.
+            logger.warn("Left the blocks atlas unchanged. " + malformed.getMessage());
+            return;
         }
 
         var originalSources = atlas.getAsJsonArray("sources");
@@ -204,7 +211,12 @@ final class BlocksAtlasSanitizer {
         Path packMcmeta = normalizedRoot.resolve("pack.mcmeta");
         if (!Files.isRegularFile(packMcmeta)) return new ArrayList<>(roots.values());
 
-        JsonObject metadata = readJson(packMcmeta, "pack metadata");
+        JsonObject metadata;
+        try {
+            metadata = readJson(packMcmeta, "pack metadata");
+        } catch (IOException malformed) {
+            return new ArrayList<>(roots.values());
+        }
         if (!metadata.has("overlays") || !metadata.get("overlays").isJsonObject()) {
             return new ArrayList<>(roots.values());
         }
@@ -305,12 +317,18 @@ final class BlocksAtlasSanitizer {
             List<AnalyzedVariant> analyzedVariants = new ArrayList<>();
             boolean requiresSafeResource = false;
             for (TextureVariant variant : variants) {
-                AnalyzedVariant analyzed = analyze(variant);
+                AnalyzedVariant analyzed = null;
+                String fault = variant.png().toAbsolutePath() + " is not a readable PNG.";
+                try {
+                    analyzed = analyze(variant);
+                } catch (IOException malformed) {
+                    fault = "of its animation: " + malformed.getMessage() + ".";
+                }
                 if (analyzed == null) {
                     // One unreadable texture used to abort the whole merge. Minecraft skips a sprite it cannot
                     // decode and still loads the atlas, so keep this reference as the pack shipped it.
-                    logger.warn("Left blocks-atlas texture " + resource + " unchanged because "
-                            + variant.png().toAbsolutePath() + " is not a readable PNG. Minecraft will skip this"
+                    logger.warn("Left blocks-atlas texture " + resource + " unchanged because " + fault
+                            + " Minecraft will skip this"
                             + " sprite. Replace the file in the resource pack that ships it.");
                     resolutions.put(resource, resource);
                     return resource;
