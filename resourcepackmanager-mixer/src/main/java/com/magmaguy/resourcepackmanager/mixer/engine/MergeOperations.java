@@ -107,7 +107,7 @@ public final class MergeOperations {
         return CollisionOutcome.MERGED;
     }
 
-    private JsonObject readJsonFile(File file) {
+    JsonObject readJsonFile(File file) {
         try (FileReader reader = new FileReader(file)) {
             return JsonParser.parseReader(reader).getAsJsonObject();
         } catch (Exception e) {
@@ -128,7 +128,7 @@ public final class MergeOperations {
      * Files like sounds.json, lang files, atlases, fonts, and vanilla item model overrides can be merged.
      * Custom model files, blockstates, equipment layers, etc. have fixed-size arrays that break when concatenated.
      */
-    private boolean isMergeableJsonFile(File file) {
+    boolean isMergeableJsonFile(File file) {
         String path = file.getPath().replace("\\", "/");
         String fileName = file.getName();
 
@@ -442,40 +442,23 @@ public final class MergeOperations {
         boolean sourceEntriesArray = sourceOverlays != null && sourceOverlays.has("entries")
                 && sourceOverlays.get("entries").isJsonArray();
 
-        if (targetOverlays != null) {
-            if (targetOverlays.has("entries")) {
-                JsonElement entries = targetOverlays.get("entries");
-                if (entries.isJsonArray()) mergedEntries.addAll(entries.getAsJsonArray());
+        // The client puts the last overlay of the list on top, so the higher priority pack's come last.
+        Set<String> targetDirs = new HashSet<>();
+        if (targetEntriesArray) {
+            for (JsonElement e : targetOverlays.getAsJsonArray("entries")) {
+                if (e.isJsonObject() && e.getAsJsonObject().get("directory") instanceof JsonPrimitive directory)
+                    targetDirs.add(directory.getAsString());
             }
         }
-        if (sourceOverlays != null) {
-            if (sourceOverlays.has("entries")) {
-                Set<String> existingDirs = new HashSet<>();
-                for (JsonElement e : mergedEntries) {
-                    if (e.isJsonObject() && e.getAsJsonObject().has("directory")) {
-                        existingDirs.add(e.getAsJsonObject().get("directory").getAsString());
-                    }
-                }
-                JsonElement sourceEntries = sourceOverlays.get("entries");
-                if (!sourceEntries.isJsonArray()) sourceEntries = null;
-                if (sourceEntries == null) {
-                    // Leave an author's non-array declaration untouched when it is the only
-                    // declaration. It cannot be combined into entries, so the source remains
-                    // responsible for repairing it.
-                } else for (JsonElement e : sourceEntries.getAsJsonArray()) {
-                    if (e.isJsonObject() && e.getAsJsonObject().has("directory")
-                            && e.getAsJsonObject().get("directory").isJsonPrimitive()
-                            && e.getAsJsonObject().getAsJsonPrimitive("directory").isString()) {
-                        String dir = e.getAsJsonObject().get("directory").getAsString();
-                        if (existingDirs.add(dir)) mergedEntries.add(e);
-                    } else {
-                        // Preserve malformed/extended entries so the source author can diagnose
-                        // them in the published pack instead of silently deleting metadata.
-                        mergedEntries.add(e);
-                    }
-                }
+        if (sourceEntriesArray) {
+            for (JsonElement e : sourceOverlays.getAsJsonArray("entries")) {
+                // Malformed/extended entries are preserved so the source author can diagnose
+                // them in the published pack instead of silently losing metadata.
+                if (!e.isJsonObject() || !(e.getAsJsonObject().get("directory") instanceof JsonPrimitive directory)
+                        || !targetDirs.contains(directory.getAsString())) mergedEntries.add(e);
             }
         }
+        if (targetEntriesArray) mergedEntries.addAll(targetOverlays.getAsJsonArray("entries"));
 
         int completedEntries = 0;
         if (mergedEntries.size() > 0 || targetEntriesArray || sourceEntriesArray) {
@@ -531,7 +514,7 @@ public final class MergeOperations {
      * clients as the entry's own bounds, so no overlay changes meaning; entries that already
      * declare formats, or whose bounds do not parse, stay exactly as their author wrote them.
      */
-    private int addLegacyFormatsRequiredByCombinedList(JsonArray entries) {
+    int addLegacyFormatsRequiredByCombinedList(JsonArray entries) {
         boolean required = false;
         for (JsonElement element : entries) {
             if (!element.isJsonObject()) continue;
@@ -578,6 +561,31 @@ public final class MergeOperations {
         }
         if (min != null) return formats == null ? min.major() : Math.min(min.major(), formats[0]);
         return formats == null ? null : formats[0];
+    }
+
+    /** The clients an overlay entry is for, by either of its two declarations, or null when neither can be read. */
+    PackFormatRange overlayClients(JsonObject entry) {
+        PackFormat min = readFormatBound(entry.get("min_format"), false);
+        PackFormat max = readFormatBound(entry.get("max_format"), true);
+        try {
+            int[] formats = parseSupportedFormatsRange(entry.get("formats"));
+            if (formats != null) {
+                PackFormat legacyMin = new PackFormat(formats[0], 0);
+                PackFormat legacyMax = new PackFormat(formats[1], Integer.MAX_VALUE);
+                if (min == null || legacyMin.compareTo(min) < 0) min = legacyMin;
+                if (max == null || legacyMax.compareTo(max) > 0) max = legacyMax;
+            }
+        } catch (RuntimeException malformed) {
+            return null;
+        }
+        return min == null || max == null ? null : new PackFormatRange(min, max);
+    }
+
+    /** Declares the clients of an overlay entry. {@code formats}, for clients before 1.21.9, is added where the whole list needs it. */
+    void declareClients(JsonObject entry, JsonElement min, PackFormat max) {
+        entry.add("min_format", min);
+        entry.add("max_format", max.toJson(true));
+        entry.remove("formats");
     }
 
     private boolean mergePackFormatDeclaration(JsonObject sourcePack, JsonObject targetPack) {
@@ -721,13 +729,21 @@ public final class MergeOperations {
         }
     }
 
-    private record PackFormatRange(PackFormat min, PackFormat max) { }
+    record PackFormatRange(PackFormat min, PackFormat max) { }
 
-    private record PackFormat(int major, int minor) implements Comparable<PackFormat> {
+    record PackFormat(int major, int minor) implements Comparable<PackFormat> {
         @Override
         public int compareTo(PackFormat other) {
             int majorOrder = Integer.compare(major, other.major);
             return majorOrder != 0 ? majorOrder : Integer.compare(minor, other.minor);
+        }
+
+        PackFormat next() {
+            return minor == Integer.MAX_VALUE ? new PackFormat(major + 1, 0) : new PackFormat(major, minor + 1);
+        }
+
+        PackFormat previous() {
+            return minor == 0 ? new PackFormat(major - 1, Integer.MAX_VALUE) : new PackFormat(major, minor - 1);
         }
 
         JsonElement toJson(boolean upper) {
@@ -797,7 +813,7 @@ public final class MergeOperations {
         }
     }
 
-    private String readOverlayDirectory(JsonObject entry) {
+    String readOverlayDirectory(JsonObject entry) {
         if (!entry.has("directory")) return null;
         JsonElement directory = entry.get("directory");
         if (!directory.isJsonPrimitive() || !directory.getAsJsonPrimitive().isString()) return null;

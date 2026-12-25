@@ -134,6 +134,7 @@ public final class MixEngine {
             // 3. Assembly: wipe the merged staging dir, then walk-copy every pack into it
             //    in priority order. Collisions are routed to resolveFileCollision below.
             File mergedDir = new File(outputDir, input.outputName());
+            new OverlayLayers(merge, wrapped, cancellationRequested).separateSharedNames(unzippedPackDirs);
             assemble(unzippedPackDirs, mergedDir, merge, wrapped, true);
 
             // 4. Zip.
@@ -260,6 +261,8 @@ public final class MixEngine {
         // disk. Format metadata is intentionally preserved from the source packs.
         checkCancelled();
         merge.normalizeAndValidateOverlayMetadata(mergedDir);
+        checkCancelled();
+        new OverlayLayers(merge, wrapped, cancellationRequested).arrange(packDirs, mergedDir);
         checkCancelled();
 
         // Atlas-overlay reconciliation must happen AFTER all packs have merged into mergedDir,
