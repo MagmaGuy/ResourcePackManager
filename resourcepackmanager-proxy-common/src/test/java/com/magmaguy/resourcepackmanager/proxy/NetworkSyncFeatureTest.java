@@ -261,6 +261,35 @@ class NetworkSyncFeatureTest {
         }
     }
 
+    /** The proxy cannot reach the server's own port, and another listed server has the same Minecraft port. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aServerOnlyTheRelayReachesIsMergedWhenServersShareAMinecraftPort(@TempDir Path tempDir) throws Exception {
+        Fixture fixture = writeFixture(tempDir.resolve("backend"), "relayed");
+        List<String> diagnostics = new CopyOnWriteArrayList<>();
+        List<MergedPack> published = new CopyOnWriteArrayList<>();
+        int closed;
+        try (java.net.ServerSocket free = new java.net.ServerSocket(0)) {
+            closed = free.getLocalPort();
+        }
+        try (Registry registry = new Registry()) {
+            registry.announce("backend-a", closed - OFFSET, closed);
+            registry.relay("backend-a", fixture);
+            NetworkSync sync = new NetworkSync(logger(diagnostics), noScheduler(),
+                    () -> List.of(new BackendListProvider.Backend("lobby", "127.0.0.1", closed - OFFSET),
+                            new BackendListProvider.Backend("survival", "127.0.0.2", closed - OFFSET)),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, true, true, false, null),
+                    mixerLogger(diagnostics), null, NETWORK_KEY, pack -> { if (pack != null) published.add(pack); }, null);
+            try {
+                for (int poll = 0; poll < 8 && published.isEmpty(); poll++) sync.pollOnce();
+                assertEquals(1, published.size(), diagnostics.toString());
+                assertPackContains(published.get(0).packFile().toPath(), fixture);
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
     /** A backend announces itself a moment after its files were already copied by port offset. */
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
@@ -363,6 +392,7 @@ class NetworkSyncFeatureTest {
     /** The hoster's list of announced backends, on loopback. */
     private static final class Registry implements AutoCloseable {
         private final java.util.Map<String, String> announced = new java.util.concurrent.ConcurrentSkipListMap<>();
+        private final java.util.Map<String, Path> relayed = new java.util.concurrent.ConcurrentSkipListMap<>();
         private final HttpServer server;
         private final AutoCloseable override;
         private final String previous;
@@ -378,7 +408,10 @@ class NetworkSyncFeatureTest {
                         exchange.sendResponseHeaders(503, -1);
                         return;
                     }
-                    byte[] body = ("{\"success\":true,\"endpoints\":[" + String.join(",", announced.values()) + "]}")
+                    String path = exchange.getRequestURI().getPath();
+                    byte[] body = path.endsWith("/bedrock/list") ? relayList()
+                            : path.contains("/bedrock/file/") ? Files.readAllBytes(relayed.get(path.substring(path.indexOf("/backend-") + 1)))
+                            : ("{\"success\":true,\"endpoints\":[" + String.join(",", announced.values()) + "]}")
                             .getBytes(StandardCharsets.UTF_8);
                     exchange.sendResponseHeaders(200, body.length);
                     exchange.getResponseBody().write(body);
@@ -405,6 +438,34 @@ class NetworkSyncFeatureTest {
 
         void forget(String backendId) {
             announced.remove(backendId);
+        }
+
+        /** What this backend has uploaded for proxies that cannot reach it. */
+        void relay(String backendId, Fixture fixture) {
+            relayed.put(backendId + "/zip", fixture.pack());
+            relayed.put(backendId + "/mappings", fixture.mappings());
+        }
+
+        private byte[] relayList() throws IOException {
+            JsonArray entries = new JsonArray();
+            for (var file : relayed.entrySet()) {
+                byte[] bytes = Files.readAllBytes(file.getValue());
+                JsonObject entry = new JsonObject();
+                entry.addProperty("backendId", file.getKey().substring(0, file.getKey().indexOf('/')));
+                entry.addProperty("kind", file.getKey().substring(file.getKey().indexOf('/') + 1));
+                entry.addProperty("sizeBytes", bytes.length);
+                entry.addProperty("sha1", sha1(bytes));
+                entries.add(entry);
+            }
+            return ("{\"success\":true,\"entries\":" + entries + "}").getBytes(StandardCharsets.UTF_8);
+        }
+
+        private static String sha1(byte[] bytes) {
+            try {
+                return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-1").digest(bytes));
+            } catch (java.security.NoSuchAlgorithmException impossible) {
+                throw new IllegalStateException(impossible);
+            }
         }
 
         @Override

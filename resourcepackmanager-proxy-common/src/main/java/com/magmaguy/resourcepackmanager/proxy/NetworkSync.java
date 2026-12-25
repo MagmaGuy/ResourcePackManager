@@ -659,7 +659,10 @@ public final class NetworkSync {
                             && z.kind() == FetchOutcome.Kind.NOT_FOUND_404;
                     if (!packAuthoritativelyAbsent
                             && endpoint.backendId() != null && !endpoint.backendId().isBlank()
-                            && !ambiguousBackendIds.contains(endpoint.backendId())) {
+                            // Without knowing whose relay files these are, they only stand in for
+                            // a server nothing was ever copied from.
+                            && (!ambiguousBackendIds.contains(endpoint.backendId())
+                            || !isCommittedArtifactSet(backendInbox))) {
                         correlatedHardFailures.put(sanitized, endpoint.backendId());
                     }
                 }
