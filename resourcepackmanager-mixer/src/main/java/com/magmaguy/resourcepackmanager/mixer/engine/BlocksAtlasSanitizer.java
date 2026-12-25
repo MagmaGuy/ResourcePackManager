@@ -46,7 +46,7 @@ final class BlocksAtlasSanitizer {
     private static final Pattern OVERLAY_DIRECTORY = Pattern.compile("[a-z0-9_-]+");
     private static final Pattern RESOURCE_NAMESPACE = Pattern.compile("[a-z0-9_.-]+");
     private static final Pattern RESOURCE_PATH = Pattern.compile("[a-z0-9/._-]+");
-    private static final String INTERNAL_NAMESPACE = "resourcepackmanager_internal";
+    static final String INTERNAL_NAMESPACE = "resourcepackmanager_internal";
     private static final String INTERNAL_PREFIX = "mip_safe/";
     private static final int REQUIRED_MIP_LEVELS = 5;
     private static final int REQUIRED_DIVISIBILITY = 1 << (REQUIRED_MIP_LEVELS - 1);

@@ -275,6 +275,33 @@ final class FailedSourceTest {
         assertEquals("new", merged("broken.txt"));
     }
 
+    /** A failure that no pack causes, such as a full disk, used to repeat the whole merge every second for good. */
+    @Test
+    void aPackThatCannotBeUsedIsNamedAndLeftOut() throws Exception {
+        good();
+        Path mixer = Files.createDirectories(plugins.resolve("ResourcePackManager/mixer"));
+        zip(mixer.resolve("Outside.zip"), "assets/outside.txt", "outside");
+        zip(mixer.resolve("OwnOutput.zip"), "assets/resourcepackmanager_internal/textures/a.png", "own");
+        Files.write(mixer.resolve("Outside.zip"), zip("outside.txt", "outside",
+                "{\"pack\":{\"pack_format\":46,\"description\":\"\"},\"overlays\":{\"entries\":[{\"directory\":\"../up\",\"formats\":46}]}}"));
+        runUntilMerged();
+        assertEquals("good", merged("good.txt"));
+        assertNull(merged("outside.txt"));
+        for (String name : List.of("Outside.zip", "OwnOutput.zip"))
+            assertEquals(1, server.warnings.stream().filter(line -> line.contains(name) && line.contains("excluded from the merge")).count(),
+                    server.warnings::toString);
+    }
+
+    /** How many merges the watchdog starts in so many seconds. */
+    private int mergesWithin(int seconds) {
+        int merges = 0;
+        for (int tick = 0; tick < seconds; tick++) {
+            server.asyncTimer.run();
+            for (; !server.asyncTasks.isEmpty(); merges++) server.asyncTasks.poll().run();
+        }
+        return merges;
+    }
+
     private void good() {
         new ThirdPartyResourcePack("Good", "Good/pack.zip", null, true, false, null);
     }
@@ -321,10 +348,14 @@ final class FailedSourceTest {
     }
 
     private static byte[] zip(String entry, String content) throws IOException {
+        return zip(entry, content, "{\"pack\":{\"pack_format\":46,\"description\":\"test\"}}");
+    }
+
+    private static byte[] zip(String entry, String content, String metadata) throws IOException {
         var bytes = new java.io.ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
             for (String[] file : new String[][]{
-                    {"pack.mcmeta", "{\"pack\":{\"pack_format\":46,\"description\":\"test\"}}"}, {entry, content}}) {
+                    {"pack.mcmeta", metadata}, {entry, content}}) {
                 zip.putNextEntry(new ZipEntry(file[0]));
                 zip.write(file[1].getBytes());
                 zip.closeEntry();

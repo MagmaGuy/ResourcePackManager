@@ -112,8 +112,9 @@ public final class MixEngine {
                 try {
                     File staged = stagePack(pack, outputDir, inputIndex);
                     if (staged != null) {
-                        unzippedPackDirs.add(staged);
                         stagingDirs.add(staged);
+                        checkUsable(staged, merge);
+                        unzippedPackDirs.add(staged);
                         if (!excluded.contains(pack) || keptForBedrock.contains(pack)) bedrockPackDirs.add(staged);
                         if ((!excluded.contains(pack) && !soundExcluded.contains(pack))
                                 || keptForBedrockSounds.contains(pack)) soundPackDirs.add(staged);
@@ -126,7 +127,7 @@ public final class MixEngine {
                     // identically on every attempt, so an untyped failure leaves the caller
                     // with nothing to act on but the message string.
                     throw new PackStagingException(pack, "Failed to stage enabled resource pack "
-                            + pack.getAbsolutePath()
+                            + pack.getAbsolutePath() + ": " + e.getMessage()
                             + ". Exclude or repair this pack instead of publishing an incomplete merge.", e);
                 }
             }
@@ -448,6 +449,18 @@ public final class MixEngine {
         }
         checkCancelled();
         return destination;
+    }
+
+    /** Refuses a pack that would stop the merge of all packs later, where nothing says any more which one it was. */
+    private static void checkUsable(File staged, MergeOperations merge) throws java.util.zip.ZipException {
+        try {
+            merge.normalizeAndValidateOverlayMetadata(staged);
+        } catch (IOException unsafe) {
+            throw new java.util.zip.ZipException(unsafe.getMessage());
+        }
+        String reserved = "assets/" + BlocksAtlasSanitizer.INTERNAL_NAMESPACE;
+        if (new File(staged, reserved).exists())
+            throw new java.util.zip.ZipException("it contains " + reserved + ", so it is a pack ResourcePackManager merged itself");
     }
 
     /**
