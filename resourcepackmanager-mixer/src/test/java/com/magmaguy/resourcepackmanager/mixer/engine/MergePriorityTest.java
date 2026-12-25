@@ -155,6 +155,24 @@ class MergePriorityTest {
         }
     }
 
+    @Test
+    void aFileNameThisSystemCannotStoreCostsOnlyThatFile() throws Exception {
+        List<String> warnings = new ArrayList<>();
+        // "a" as a file and as a folder fits nowhere, "what?.txt" and "Icon\r" not on Windows.
+        Map<String, String> files = new LinkedHashMap<>();
+        files.put("a", "file");
+        files.put("a/b.txt", "in a folder of the same name");
+        files.put("c/d.txt", "in a folder");
+        files.put("c", "file of the same name");
+        files.put("what?.txt", "question");
+        files.put("Icon\r", "macOS");
+        files.put("assets/x/textures/a.png", "kept");
+        Path merged = mix(warnings, files, Map.of("assets/y/textures/b.png", "other"));
+        assertEquals("kept", Files.readString(merged.resolve("assets/x/textures/a.png")));
+        assertEquals("other", Files.readString(merged.resolve("assets/y/textures/b.png")));
+        assertTrue(warnings.stream().anyMatch(line -> line.contains("pack0.zip") && line.contains("a/b.txt")), warnings::toString);
+    }
+
     private static List<String> leaves(JsonArray choices) {
         List<String> models = new ArrayList<>();
         for (JsonElement choice : choices)
@@ -165,6 +183,11 @@ class MergePriorityTest {
     /** Mixes packs given from the highest priority to the lowest and returns the merged folder. */
     @SafeVarargs
     private Path mix(Map<String, String>... packs) throws Exception {
+        return mix(new ArrayList<>(), packs);
+    }
+
+    @SafeVarargs
+    private Path mix(List<String> warnings, Map<String, String>... packs) throws Exception {
         Path run = Files.createTempDirectory(root, "run");
         List<java.io.File> inputs = new ArrayList<>();
         for (Map<String, String> pack : packs) {
@@ -181,7 +204,11 @@ class MergePriorityTest {
             }
             inputs.add(zip.toFile());
         }
-        return new MixEngine(MixerLogger.SILENT, () -> false)
+        return new MixEngine(new MixerLogger() {
+            @Override public void info(String message) { }
+            @Override public void warn(String message) { warnings.add(message); }
+            @Override public void collision(String message) { }
+        }, () -> false)
                 .run(new MixInput(inputs, run.resolve("output").toFile(), run.toFile(), "merged", false))
                 .mergedDir().toPath();
     }

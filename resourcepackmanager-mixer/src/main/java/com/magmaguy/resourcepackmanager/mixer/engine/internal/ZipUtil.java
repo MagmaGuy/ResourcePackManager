@@ -39,8 +39,17 @@ public final class ZipUtil {
         unzip(zippedFile, destinationUnzippedFile, () -> false);
     }
 
-    public static void unzip(File zippedFile, File destinationUnzippedFile,
-                             BooleanSupplier cancellationRequested) throws IOException {
+    /** More than any pack a client accepts can hold; an archive that unpacks to more would only fill the disk. */
+    private static final long MAX_UNPACKED_BYTES = 8L << 30;
+
+    /**
+     * @return the entries left out because this system cannot store a file under their name: a character
+     *         Windows refuses, or a file and a folder of one name. No client asks for such a file.
+     */
+    public static List<String> unzip(File zippedFile, File destinationUnzippedFile,
+                                     BooleanSupplier cancellationRequested) throws IOException {
+        List<String> leftOut = new ArrayList<>();
+        long unpacked = 0L;
         byte[] buffer = new byte[8192];
         // Read through the central directory rather than streaming local headers:
         // content-deduplicated archives (VanillaTweaks downloads, some pack build
@@ -53,10 +62,21 @@ public final class ZipUtil {
             while (entries.hasMoreElements()) {
                 ZipEntry zipEntry = entries.nextElement();
                 checkCancelled(cancellationRequested);
-                File newFile = newFile(destinationUnzippedFile, zipEntry);
+                File newFile;
+                try {
+                    newFile = newFile(destinationUnzippedFile, zipEntry);
+                } catch (java.nio.file.InvalidPathException unusableName) {
+                    leftOut.add(zipEntry.getName());
+                    continue;
+                }
                 // Check if directory - isDirectory() only checks for trailing '/', but Windows zips may use '\'
                 String entryName = zipEntry.getName();
                 boolean isDirectory = zipEntry.isDirectory() || entryName.endsWith("\\") || entryName.endsWith("/");
+                if (isDirectory ? newFile.isFile() || isInsideFile(newFile, destinationUnzippedFile) : newFile.isDirectory()
+                        || isInsideFile(newFile, destinationUnzippedFile)) {
+                    leftOut.add(entryName);
+                    continue;
+                }
                 if (isDirectory) {
                     if (!newFile.isDirectory() && !newFile.mkdirs()) {
                         throw new IOException("Failed to create directory " + newFile);
@@ -74,6 +94,9 @@ public final class ZipUtil {
                         int len;
                         while ((len = inputStream.read(buffer)) > 0) {
                             checkCancelled(cancellationRequested);
+                            if ((unpacked += len) > MAX_UNPACKED_BYTES)
+                                throw new java.util.zip.ZipException("it unpacks to more than "
+                                        + (MAX_UNPACKED_BYTES >> 30) + " GB");
                             fileOutputStream.write(buffer, 0, len);
                         }
                     }
@@ -82,6 +105,16 @@ public final class ZipUtil {
                 if (entryTime >= 0) newFile.setLastModified(entryTime);
             }
         }
+        return leftOut;
+    }
+
+    /** Whether one of the folders this path goes through is a file already. */
+    private static boolean isInsideFile(File path, File root) {
+        for (File folder = path.getParentFile(); folder != null && !folder.equals(root); folder = folder.getParentFile()) {
+            if (folder.isDirectory()) return false;
+            if (folder.isFile()) return true;
+        }
+        return false;
     }
 
     public static ZipResult zipJavaResourcePackWithSha1(File directory, String targetZipPath,

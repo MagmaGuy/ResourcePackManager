@@ -441,7 +441,10 @@ public final class MixEngine {
         } else {
             String name = pack.getName();
             if (name.endsWith(".zip")) {
-                ZipUtil.unzip(pack, destination, cancellationRequested);
+                List<String> leftOut = ZipUtil.unzip(pack, destination, cancellationRequested);
+                if (!leftOut.isEmpty()) logger.warn("Resource pack " + name + " has " + leftOut.size() + " file(s) whose name"
+                        + " cannot be stored on this system, so they are left out: "
+                        + String.join(", ", leftOut.subList(0, Math.min(5, leftOut.size()))) + (leftOut.size() > 5 ? ", ..." : ""));
             } else {
                 // Non-zip, non-directory input (rare): copy verbatim into the destination.
                 copyFile(pack, new File(destination, name), true);
