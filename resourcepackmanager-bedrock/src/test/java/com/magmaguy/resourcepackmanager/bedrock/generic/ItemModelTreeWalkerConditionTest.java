@@ -63,6 +63,30 @@ class ItemModelTreeWalkerConditionTest {
         assertEquals(1, leaves.get(0).predicates().size(), "the custom model data match above the condition stays");
     }
 
+    /** Java names these two with a slash, Geyser with an underscore. */
+    @Test
+    void aCastRodAndAFillingBundleKeepTheirStates() {
+        List<ResolvedLeaf> rod = walk("""
+                {"model": {
+                  "type": "minecraft:condition",
+                  "property": "minecraft:fishing_rod/cast",
+                  "on_true": {"type": "minecraft:model", "model": "pack:item/rod_cast"},
+                  "on_false": {"type": "minecraft:model", "model": "pack:item/rod"}
+                }}""");
+        assertEquals(List.of("pack:item/rod_cast", "pack:item/rod"), rod.stream().map(ResolvedLeaf::modelRef).toList());
+        assertTrue(rod.get(0).predicates().toString().contains("fishing_rod_cast"), rod.toString());
+
+        List<ResolvedLeaf> bundle = walk("""
+                {"model": {
+                  "type": "minecraft:range_dispatch",
+                  "property": "minecraft:bundle/fullness",
+                  "entries": [{"threshold": 0.5, "model": {"type": "minecraft:model", "model": "pack:item/bundle_full"}}],
+                  "fallback": {"type": "minecraft:model", "model": "pack:item/bundle"}
+                }}""");
+        assertEquals(List.of("pack:item/bundle_full", "pack:item/bundle"), bundle.stream().map(ResolvedLeaf::modelRef).toList());
+        assertTrue(bundle.get(0).predicates().toString().contains("bundle_fullness"), bundle.toString());
+    }
+
     @Test
     void anUnsupportedConditionWithoutAnElseBranchMapsNothing() {
         assertTrue(walk("""

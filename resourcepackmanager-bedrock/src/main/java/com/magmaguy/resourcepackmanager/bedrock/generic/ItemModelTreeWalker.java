@@ -160,7 +160,8 @@ public final class ItemModelTreeWalker {
         String geyserProperty;
 
         switch (property) {
-            case "broken", "damaged", "fishing_rod_cast" -> geyserProperty = property;
+            case "broken", "damaged" -> geyserProperty = property;
+            case "fishing_rod/cast" -> geyserProperty = "fishing_rod_cast";
             case "has_component" -> {
                 geyserProperty = "has_component";
                 if (!node.has("component") || !node.get("component").isJsonPrimitive()) {
@@ -249,7 +250,7 @@ public final class ItemModelTreeWalker {
 
         switch (property) {
             case "damage", "count" -> geyserProperty = property;
-            case "bundle_fullness" -> geyserProperty = "bundle_fullness";
+            case "bundle/fullness" -> geyserProperty = "bundle_fullness";
             case "custom_model_data" -> geyserProperty = "custom_model_data";
             default -> {
                 // Per-property "no Geyser equivalent" — same noise pattern as the
@@ -293,7 +294,7 @@ public final class ItemModelTreeWalker {
                             if (normalize != null) extras.put("normalize", normalize);
                             else extras.put("normalize", new JsonPrimitive(true));
                         }
-                        case "bundle_fullness" -> { /* no extras */ }
+                        case "bundle/fullness" -> { /* no extras */ }
                         default -> { /* unreachable; propertyOk gates */ }
                     }
 
