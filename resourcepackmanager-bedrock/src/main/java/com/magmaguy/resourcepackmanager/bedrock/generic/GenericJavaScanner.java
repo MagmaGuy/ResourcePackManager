@@ -134,8 +134,9 @@ public final class GenericJavaScanner {
                     JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
                     out.add(new ItemsDefinition(namespace, fullRel, entry, root));
                 } catch (Exception e) {
-                    throw new IOException("Failed to parse items definition "
-                            + entry.getPath(), e);
+                    // Java players lose this one item, so Bedrock players must not lose every other one.
+                    BedrockLog.warn("[BedrockConverter] Left out " + entry.getPath()
+                            + ", which is not a readable items definition: " + e.getMessage());
                 }
             }
         }
@@ -199,8 +200,8 @@ public final class GenericJavaScanner {
                         out,
                         cancellationRequested);
             } catch (Exception e) {
-                throw new IOException("Failed to parse legacy item model overrides "
-                        + file.getPath(), e);
+                BedrockLog.warn("[BedrockConverter] Left out the custom model data overrides of " + file.getPath()
+                        + ", which is not a readable model: " + e.getMessage());
             }
         }
     }

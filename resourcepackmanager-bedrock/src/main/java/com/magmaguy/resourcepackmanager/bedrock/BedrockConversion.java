@@ -643,7 +643,13 @@ public class BedrockConversion {
             List<List<ResolvedLeaf>> walkedLeaves = new ArrayList<>(generic.size());
             for (ItemsDefinition def : generic) {
                 if (ctx.isCancellationRequested()) return;
-                walkedLeaves.add(ItemModelTreeWalker.walk(def));
+                try {
+                    walkedLeaves.add(ItemModelTreeWalker.walk(def));
+                } catch (RuntimeException malformed) {
+                    BedrockLog.warn("[BedrockConverter] Left out " + def.itemIdentifier()
+                            + ", whose items definition holds a value of the wrong kind: " + malformed.getMessage());
+                    walkedLeaves.add(List.of());
+                }
             }
             PackCarrierIndex packCarriers = PackCarrierIndex.build(generic, walkedLeaves);
             int packCarried = 0;
@@ -676,7 +682,7 @@ public class BedrockConversion {
                 if (!def.hasExplicitBaseItems() && !def.isRootVanillaItem()
                         && pluginBaseItems.containsKey(def.itemIdentifier())) pluginBased++;
 
-                for (ResolvedLeaf leaf : leaves) {
+                for (ResolvedLeaf leaf : leaves) try {
                     if (ctx.isCancellationRequested()) return;
                     Optional<ResolvedModel> modelOpt = assetResolver.resolveModel(leaf.modelRef());
                     // Unresolved models are silently skipped — aggregate count is
@@ -768,6 +774,11 @@ public class BedrockConversion {
                         }
                         threeEmitted++;
                     }
+                } catch (java.io.UncheckedIOException | CancellationException notThisModel) {
+                    throw notThisModel;
+                } catch (RuntimeException malformed) {
+                    BedrockLog.warn("[BedrockConverter] Left out " + leaf.modelRef()
+                            + ", whose model holds a value of the wrong kind: " + malformed.getMessage());
                 }
             }
 

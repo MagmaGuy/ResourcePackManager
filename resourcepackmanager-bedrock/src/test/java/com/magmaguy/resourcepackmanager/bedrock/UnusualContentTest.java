@@ -35,6 +35,32 @@ class UnusualContentTest {
     private File out;
 
     @Test
+    void aDamagedFileCostsOnlyItsOwnItem() throws Exception {
+        newPack();
+        item("good");
+        write("assets/test/items/cut_off.json", "{\"model\":{");
+        write("assets/test/items/empty.json", "");
+        write("assets/test/items/list.json", "[]");
+        write("assets/test/items/threshold.json", "{\"model\":{\"type\":\"range_dispatch\",\"property\":\"custom_model_data\","
+                + "\"entries\":[{\"threshold\":true,\"model\":{\"type\":\"model\",\"model\":\"test:item/good\"}}]}}");
+        write("assets/minecraft/models/item/stick.json", "{\"parent\":");
+        String[] models = {
+                "{\"textures\":{\"0\":\"test:item/good\"},\"elements\":[{\"from\":[0,0],\"to\":[8,8,8]}]}",
+                "{\"textures\":{\"0\":\"test:item/good\"},\"elements\":[{\"from\":[0,0,0],\"to\":[8,8,8],\"rotation\":{\"angle\":\"a lot\",\"axis\":\"x\"}}]}",
+                CUBE.formatted("good").replace("\"#0\"", "null"),
+                CUBE.formatted("good").replace("{\"textures\"", "{\"display\":{\"head\":{\"scale\":[\"big\",1,1]}},\"textures\"")};
+        for (int index = 0; index < models.length; index++) {
+            write("assets/test/items/model" + index + ".json", "{\"model\":{\"type\":\"model\",\"model\":\"test:item/model" + index + "\"}}");
+            write("assets/test/models/item/model" + index + ".json", models[index]);
+        }
+        cube("solid", 16, 16);
+        assertTrue(convert(), warnings::toString);
+        assertEquals(List.of("test:good", "test:solid"), mapped());
+        for (String name : List.of("cut_off.json", "list.json", "threshold", "stick.json", "model0", "model1", "model2", "model3"))
+            assertTrue(warnings.stream().anyMatch(line -> line.contains(name)), name + " is not named in " + warnings);
+    }
+
+    @Test
     void aFailedConversionKeepsTheLastGoodPack() throws Exception {
         newPack();
         item("good");
