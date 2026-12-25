@@ -640,6 +640,9 @@ public final class MixEngine {
                     wrapped.collision("Kept (higher priority): " + targetFile.getPath());
             case KEPT_NON_MERGEABLE_JSON ->
                     wrapped.collision("Kept (higher priority, non-mergeable JSON): " + targetFile.getPath());
+            case KEPT_NOTHING_TO_ADD ->
+                    wrapped.collision("Kept (higher priority, the other pack has no custom items to combine): "
+                            + targetFile.getPath());
             case BOTH_UNREADABLE ->
                     wrapped.warn("Both JSON files unreadable during merge, skipping: " + targetFile.getPath());
             case REPLACED_UNREADABLE_TARGET ->

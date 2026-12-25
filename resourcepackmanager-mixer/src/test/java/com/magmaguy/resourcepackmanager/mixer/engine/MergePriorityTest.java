@@ -32,6 +32,7 @@ class MergePriorityTest {
     @TempDir
     Path root;
     private String extension = ".zip";
+    private final List<String> collisions = new ArrayList<>();
 
     @Test
     void theHigherPriorityPackDrawsACharacterBothPacksUse() throws Exception {
@@ -112,6 +113,28 @@ class MergePriorityTest {
                 Map.of(paper, "{\"model\":{\"type\":\"select\",\"property\":\"custom_model_data\",\"index\":0,"
                         + "\"cases\":[{\"when\":\"low\",\"model\":{\"type\":\"model\",\"model\":\"low:two\"}}]}}"));
         assertEquals(List.of("low:two", "high:one"), leaves(json(select, paper).getAsJsonObject("model").getAsJsonArray("cases")));
+    }
+
+    /** One pack goes by the number of its items, the other by a text. The other combinations are in {@link ItemLooksTest}. */
+    @Test
+    void packsThatTellTheirItemsApartInOtherWaysBothKeepThem() throws Exception {
+        String paper = "assets/minecraft/items/paper.json";
+        Map<String, String> high = Map.of(paper, "{\"model\":{\"type\":\"range_dispatch\",\"property\":\"custom_model_data\","
+                + "\"entries\":[{\"threshold\":7,\"model\":{\"type\":\"model\",\"model\":\"high:seven\"}}],"
+                + "\"fallback\":{\"type\":\"model\",\"model\":\"high:paper\"}}}");
+        Path merged = mix(high, Map.of(paper, "{\"oversized_in_gui\":true,\"model\":{\"type\":\"select\",\"property\":\"custom_model_data\","
+                + "\"cases\":[{\"when\":\"ruby\",\"model\":{\"type\":\"model\",\"model\":\"low:ruby\"}}],"
+                + "\"fallback\":{\"type\":\"model\",\"model\":\"low:paper\"}}}"));
+        JsonObject numbers = json(merged, paper).getAsJsonObject("model"), texts = numbers.getAsJsonObject("fallback");
+        assertEquals(List.of("high:seven"), leaves(numbers.getAsJsonArray("entries")));
+        assertEquals(List.of("low:ruby"), leaves(texts.getAsJsonArray("cases")));
+        assertEquals("high:paper", texts.getAsJsonObject("fallback").get("model").getAsString());
+        assertTrue(json(merged, paper).get("oversized_in_gui").getAsBoolean());
+        assertEquals(1, collisions.stream().filter(line -> line.startsWith("Merged: ") && line.endsWith("paper.json")).count(), collisions::toString);
+
+        collisions.clear();
+        mix(high, Map.of(paper, "{\"model\":{\"type\":\"model\",\"model\":\"low:paper\"}}"));
+        assertTrue(collisions.stream().noneMatch(line -> line.startsWith("Merged: ") && line.endsWith("paper.json")), "nothing of the lower pack is used");
     }
 
     @Test
@@ -239,13 +262,14 @@ class MergePriorityTest {
             }
             inputs.add(zip.toFile());
         }
-        return new MixEngine(new MixerLogger() {
+        MixOutput output = new MixEngine(new MixerLogger() {
             @Override public void info(String message) { }
             @Override public void warn(String message) { warnings.add(message); }
             @Override public void collision(String message) { }
         }, () -> false)
-                .run(new MixInput(inputs, run.resolve("output").toFile(), run.toFile(), "merged", false))
-                .mergedDir().toPath();
+                .run(new MixInput(inputs, run.resolve("output").toFile(), run.toFile(), "merged", false));
+        collisions.addAll(output.collisionLog());
+        return output.mergedDir().toPath();
     }
 
     private static JsonObject json(Path merged, String file) throws Exception {

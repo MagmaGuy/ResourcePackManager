@@ -12,9 +12,7 @@ import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -36,6 +34,7 @@ public final class MergeOperations {
         MERGED_PACK_MCMETA,
         KEPT_NON_JSON,
         KEPT_NON_MERGEABLE_JSON,
+        KEPT_NOTHING_TO_ADD,
         BOTH_UNREADABLE,
         KEPT_SOURCE_UNREADABLE,
         REPLACED_UNREADABLE_TARGET,
@@ -74,6 +73,7 @@ public final class MergeOperations {
             return CollisionOutcome.REPLACED_UNREADABLE_TARGET;
         }
 
+        JsonObject before = this.isItemsFile(targetFile) ? json2.deepCopy() : null;
         JsonObject mergedJson;
         try {
             mergedJson = this.join(json1, json2, targetFile);
@@ -83,6 +83,8 @@ public final class MergeOperations {
                     + " entries are left out. One of the two holds a value of the wrong kind: " + malformed.getMessage());
             return CollisionOutcome.KEPT_SOURCE_UNREADABLE;
         }
+
+        if (mergedJson.equals(before)) return CollisionOutcome.KEPT_NOTHING_TO_ADD;
 
         try (Writer writer = new BufferedWriter(new FileWriter(targetFile), 1 << 16)) {
             new Gson().toJson(mergedJson, writer);
@@ -1053,131 +1055,14 @@ public final class MergeOperations {
         }
     }
 
+    /** The higher priority pack wins every setting that both packs have. */
     private JsonObject mergeItemsModels(JsonObject source, JsonObject target) {
-        // Items definitions (assets/<ns>/items/*.json, 1.21.4+) are only safely
-        // mergeable when both files have a `model` block of the SAME dispatch
-        // type (range_dispatch or select) with the same property. Those have a
-        // documented "entries/cases" array semantics that can combine across packs.
-        //
-        // Every other shape — plain `model`, `composite`, `bundle/selected_item`,
-        // `special`, `empty`, or two dispatch types that don't match — is NOT
-        // safely mergeable. Falling through to a generic deep-merge would:
-        //   - concatenate `transformation.translation/scale/rotation` (fixed-length
-        //     numeric arrays) into invalid 6-element arrays,
-        //   - concatenate `tints` RGB triplets into double-length nonsense,
-        //   - concatenate `composite.models` arrays, stacking layers from the
-        //     lower-priority pack on top of the higher one (wrong render order).
-        // In all those cases the higher-priority pack wins atomically — the same
-        // policy vanilla itself uses for stacked-pack collisions.
-
-        if (!source.has("model") || !target.has("model")) {
-            return target;
-        }
-
-        JsonObject sourceModel = source.getAsJsonObject("model");
-        JsonObject targetModel = target.getAsJsonObject("model");
-
-        String sourceType = sourceModel.has("type") ? sourceModel.get("type").getAsString().replace("minecraft:", "") : "";
-        String targetType = targetModel.has("type") ? targetModel.get("type").getAsString().replace("minecraft:", "") : "";
-
-        if (sourceType.equals(targetType) && sameDispatch(sourceModel, targetModel)
-                && (sourceType.equals("range_dispatch") || sourceType.equals("select"))) {
-            if (sourceType.equals("range_dispatch")) mergeRangeDispatchEntries(sourceModel, targetModel);
-            else mergeSelectCases(sourceModel, targetModel);
-            copyNonModelKeys(source, target);
-            return target;
-        }
-
-        // Incompatible types or non-dispatch model: higher priority (target) wins atomically.
+        if (!source.has("model") || !target.has("model")) return target;
+        JsonObject before = target.deepCopy();
+        target.add("model", ItemLooks.merge(target.getAsJsonObject("model"), source.getAsJsonObject("model")));
+        if (target.equals(before)) return target;
+        for (String key : source.keySet()) if (!target.has(key)) target.add(key, source.get(key));
         return target;
-    }
-
-    /**
-     * Copies every top-level key except {@code model} from {@code source} into
-     * {@code target} when the target doesn't already define it (higher priority
-     * wins on conflicts).
-     */
-    private void copyNonModelKeys(JsonObject source, JsonObject target) {
-        for (String key : source.keySet()) {
-            if (!key.equals("model") && !target.has(key)) {
-                target.add(key, source.get(key));
-            }
-        }
-    }
-
-    private void mergeRangeDispatchEntries(JsonObject sourceModel, JsonObject targetModel) {
-        JsonArray sourceEntries = sourceModel.has("entries") ? sourceModel.getAsJsonArray("entries") : new JsonArray();
-        JsonArray targetEntries = targetModel.has("entries") ? targetModel.getAsJsonArray("entries") : new JsonArray();
-
-        // Collect all entries, target (higher priority) wins on threshold conflicts
-        Map<Double, JsonElement> entryMap = new LinkedHashMap<>();
-        for (JsonElement e : sourceEntries) {
-            double threshold = e.getAsJsonObject().has("threshold")
-                    ? e.getAsJsonObject().get("threshold").getAsDouble() : 0;
-            entryMap.put(threshold, e);
-        }
-        for (JsonElement e : targetEntries) {
-            double threshold = e.getAsJsonObject().has("threshold")
-                    ? e.getAsJsonObject().get("threshold").getAsDouble() : 0;
-            entryMap.put(threshold, e);
-        }
-
-        List<Map.Entry<Double, JsonElement>> sorted = new ArrayList<>(entryMap.entrySet());
-        sorted.sort(Comparator.comparingDouble(Map.Entry::getKey));
-
-        JsonArray merged = new JsonArray();
-        for (Map.Entry<Double, JsonElement> entry : sorted) {
-            merged.add(entry.getValue());
-        }
-
-        targetModel.add("entries", merged);
-    }
-
-    private void mergeSelectCases(JsonObject sourceModel, JsonObject targetModel) {
-        JsonArray sourceCases = sourceModel.has("cases") ? sourceModel.getAsJsonArray("cases") : new JsonArray();
-        JsonArray targetCases = targetModel.has("cases") ? targetModel.getAsJsonArray("cases") : new JsonArray();
-
-        Map<String, JsonElement> caseMap = new LinkedHashMap<>();
-        addSelectCases(caseMap, sourceCases);
-        addSelectCases(caseMap, targetCases);
-
-        JsonArray merged = new JsonArray();
-        for (JsonElement e : caseMap.values()) {
-            merged.add(e);
-        }
-
-        targetModel.add("cases", merged);
-    }
-
-    /** Whether two dispatches look at the same value of the item, however their packs spell it. */
-    private static boolean sameDispatch(JsonObject source, JsonObject target) {
-        return dispatchParameters(source).equals(dispatchParameters(target));
-    }
-
-    private static JsonObject dispatchParameters(JsonObject dispatch) {
-        JsonObject parameters = dispatch.deepCopy();
-        for (String key : List.of("type", "entries", "cases", "fallback")) parameters.remove(key);
-        for (String key : List.of("property", "component"))
-            if (parameters.has(key) && parameters.get(key).isJsonPrimitive())
-                parameters.addProperty(key, parameters.get(key).getAsString().replace("minecraft:", ""));
-        // The defaults mean the same whether or not a pack writes them out.
-        if (new JsonPrimitive(0).equals(parameters.get("index"))) parameters.remove("index");
-        if (new JsonPrimitive(1).equals(parameters.get("scale"))) parameters.remove("scale");
-        return parameters;
-    }
-
-    private static void addSelectCases(Map<String, JsonElement> cases, JsonArray input) {
-        for (JsonElement element : input) {
-            JsonObject definition = element.getAsJsonObject();
-            JsonElement when = definition.get("when");
-            if (when == null) continue;
-            Iterable<JsonElement> values = when.isJsonArray() ? when.getAsJsonArray() : List.of(when);
-            for (JsonElement value : values) {
-                JsonObject scalarCase = definition.deepCopy();
-                scalarCase.add("when", value);
-                cases.put(value.isJsonPrimitive() ? value.getAsString() : value.toString(), scalarCase);
-            }
-        }
     }
 
     private JsonObject mergeSoundsJson(JsonObject source, JsonObject target) {
