@@ -67,6 +67,9 @@ public class ThirdPartyResourcePack {
     /** Failed attempts in a row before the merge goes on without waiting for a source. */
     private static final int STAGING_ATTEMPTS = 3;
     private static final long RETRY_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(5);
+    /** Merges in a row that failed although every source was ready, such as on a full disk. */
+    private static volatile int failedMerges = 0;
+    private static volatile long lastFailedMergeNanos;
     private volatile int stagingFailures = 0;
     private volatile long lastAttemptNanos;
     private final Object stagingLock = new Object();
@@ -182,6 +185,7 @@ public class ThirdPartyResourcePack {
         // Two sources for one mixer file would keep overwriting each other: the latest registration counts.
         thirdPartyResourcePacks.removeIf(pack -> pack.mixerFilename.equals(mixerFilename));
         thirdPartyResourcePacks.add(this);
+        failedMerges = 0;
         done = true;
     }
 
@@ -268,6 +272,7 @@ public class ThirdPartyResourcePack {
                     String sourceFingerprint = thirdPartyResourcePack.getSourceFingerprint();
                     if (!Objects.equals(sourceFingerprint, thirdPartyResourcePack.SHA1)) {
                         thirdPartyResourcePack.ticksWithoutChange = 0;
+                        failedMerges = 0;
                         thirdPartyResourcePack.SHA1 = sourceFingerprint;
                         if (thirdPartyResourcePack.consideredStable) {
                             thirdPartyResourcePack.consideredStable = false;
@@ -288,7 +293,7 @@ public class ThirdPartyResourcePack {
                     }
                 }
 
-                if (!stableAlreadySent && readyToSend && !mixInProgress) {
+                if (!stableAlreadySent && readyToSend && !mixInProgress && !waitsAfterFailedMerges()) {
                     MixCancellation cancellation = new MixCancellation();
                     synchronized (MIX_COMPLETION_MONITOR) {
                         if (generation != watchdogGeneration || mixInProgress) return;
@@ -309,6 +314,7 @@ public class ThirdPartyResourcePack {
                             } catch (RuntimeException mixFailure) {
                                 Logger.warn("Resource pack mixing failed unexpectedly: "
                                         + mixFailure.getMessage());
+                                countFailedMerge();
                             } finally {
                                 synchronized (MIX_COMPLETION_MONITOR) {
                                     if (activeMixCancellation == cancellation) {
@@ -316,6 +322,7 @@ public class ThirdPartyResourcePack {
                                                 && !isMixRunCancelled(cancellation, generation)) {
                                             rearmResourcePackSending();
                                         }
+                                        if (mixSucceeded) failedMerges = 0;
                                         if (!isMixRunCancelled(cancellation, generation)) {
                                             for (var entry : sourceRevisions.entrySet()) {
                                                 boolean published = mixSucceeded && entry.getKey().stagingFailures == 0;
@@ -359,6 +366,21 @@ public class ThirdPartyResourcePack {
         for (ThirdPartyResourcePack thirdPartyResourcePack : thirdPartyResourcePacks) {
             thirdPartyResourcePack.stableResourcePackSent = false;
         }
+    }
+
+    /**
+     * Counts a merge that failed although every source was ready. The same packs fail the same way again, so
+     * after {@link #STAGING_ATTEMPTS} in a row the next attempt waits instead of repeating the work every second.
+     */
+    public static void countFailedMerge() {
+        lastFailedMergeNanos = System.nanoTime();
+        if (failedMerges < STAGING_ATTEMPTS && ++failedMerges == STAGING_ATTEMPTS)
+            Logger.warn("The resource packs could not be merged " + STAGING_ATTEMPTS + " times in a row. "
+                    + "ResourcePackManager tries again every 5 minutes, and at once when a plugin's pack changes or you run /rspm reload.");
+    }
+
+    private static boolean waitsAfterFailedMerges() {
+        return failedMerges >= STAGING_ATTEMPTS && System.nanoTime() - lastFailedMergeNanos < RETRY_NANOS;
     }
 
     public static void markResourcePackStagingFailed() {
@@ -453,6 +475,7 @@ public class ThirdPartyResourcePack {
         waitForActiveMix();
         for (ThirdPartyResourcePack pack : thirdPartyResourcePacks) pack.pendingSourcePublication.set(null);
         thirdPartyResourcePacks.clear();
+        failedMerges = 0;
         pendingSources.clear();
         configurationExcludedPluginNames.clear();
         configurationExcludedMixerEntries.clear();

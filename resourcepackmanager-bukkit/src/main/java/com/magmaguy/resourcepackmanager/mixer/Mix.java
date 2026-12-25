@@ -280,6 +280,7 @@ public class Mix {
             return false;
         } catch (IOException | RuntimeException e) {
             Logger.warn("Mix engine failed: " + e.getMessage());
+            ThirdPartyResourcePack.countFailedMerge();
             return false;
         }
         if (cancellationRequested.getAsBoolean()) return false;
@@ -324,6 +325,7 @@ public class Mix {
             return false;
         }
         if (!bedrockConversionSucceeded) {
+            ThirdPartyResourcePack.countFailedMerge();
             // A publication-stage failure can restore a still-authoritative
             // last-good set. Keep it available and retry the conversion later;
             // only withdraw when no verified authority remains.

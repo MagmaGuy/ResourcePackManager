@@ -277,6 +277,29 @@ final class FailedSourceTest {
 
     /** A failure that no pack causes, such as a full disk, used to repeat the whole merge every second for good. */
     @Test
+    void aMergeThatKeepsFailingWaitsForAChange() throws Exception {
+        Path obstacle = Files.createDirectories(plugins.resolve("ResourcePackManager/output/ResourcePackManager_RSP.zip"));
+        Files.writeString(obstacle.resolve("in-the-way.txt"), "x");
+        good();
+        ThirdPartyResourcePack.startResourcePackChangeWatchdog();
+        assertEquals(3, mergesWithin(60), server.warnings::toString);
+        assertNotices(1, "5 minutes");
+
+        Files.delete(plugins.resolve("Good/pack.zip"));
+        zip(plugins.resolve("Good/pack.zip"), "good.txt", "changed");
+        assertEquals(3, mergesWithin(60), "a changed pack is worth new attempts");
+
+        Files.delete(obstacle.resolve("in-the-way.txt"));
+        Files.delete(obstacle);
+        assertEquals(0, mergesWithin(60));
+        Field moment = ThirdPartyResourcePack.class.getDeclaredField("lastFailedMergeNanos");
+        moment.setAccessible(true);
+        moment.setLong(null, System.nanoTime() - java.util.concurrent.TimeUnit.MINUTES.toNanos(6));
+        runUntilMerged();
+        assertEquals("changed", merged("good.txt"));
+    }
+
+    @Test
     void aPackThatCannotBeUsedIsNamedAndLeftOut() throws Exception {
         good();
         Path mixer = Files.createDirectories(plugins.resolve("ResourcePackManager/mixer"));
