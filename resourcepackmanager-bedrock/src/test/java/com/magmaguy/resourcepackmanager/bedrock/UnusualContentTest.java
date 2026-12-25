@@ -55,6 +55,16 @@ class UnusualContentTest {
     }
 
     @Test
+    void aTallTextureIsCutOnlyWhenItIsAnimated() throws Exception {
+        newPack();
+        cube("tall", 16, 32);
+        cube("animated", 16, 32);
+        write("assets/test/textures/item/animated.png.mcmeta", "{\"animation\":{}}");
+        assertTrue(convert());
+        assertEquals(new TreeMap<>(Map.of("tall", 32, "animated", 16)), atlasHeights("tall", "animated"));
+    }
+
+    @Test
     void aTextureInTheObjectFormIsUsed() throws Exception {
         newPack();
         item("glass");

@@ -601,10 +601,8 @@ public final class IconRenderer {
 
     /**
      * Loads a texture from {@code assets/<ns>/textures/<path>.png} and caches it.
-     * Returns null on missing file or read error. Flipbook textures (height &gt;
-     * width) are kept as-is; the model's UV coordinates address the first frame
-     * in the top square because Java models always declare UVs in 0..16 of that
-     * frame.
+     * Returns null on missing file or read error. Of an animated texture only the
+     * first frame is kept, because Java models declare UVs in 0..16 of one frame.
      */
     private static BufferedImage loadTexture(String texRef, File mergedJavaPack,
                                              Map<String, BufferedImage> cache,
@@ -621,11 +619,9 @@ public final class IconRenderer {
         }
         try {
             BufferedImage img = decodedTextures.read(f);
-            // Vertical flipbook: keep only the top square frame so UV math
+            // Animated: keep only the first frame so UV math
             // (which scales 0..16 -> source pixels) addresses frame 0.
-            if (img != null && img.getHeight() > img.getWidth()) {
-                img = img.getSubimage(0, 0, img.getWidth(), img.getWidth());
-            }
+            if (img != null) img = TextureStitcher.firstFrame(f, img);
             cache.put(texRef, img);
             return img;
         } catch (IOException e) {
