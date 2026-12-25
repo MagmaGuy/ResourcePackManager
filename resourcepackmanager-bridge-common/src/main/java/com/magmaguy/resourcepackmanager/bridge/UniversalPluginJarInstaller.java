@@ -78,6 +78,12 @@ public final class UniversalPluginJarInstaller {
             throw new IOException("legacy bridge path is not a regular file: " + legacy);
         }
 
+        // An upload that broke off, for example. Neither Geyser nor anything below can use it.
+        if (Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS) && !isReadable(staged)) {
+            Files.delete(staged);
+            deleteIfEmpty(updateDirectory);
+        }
+
         // A newer installed extension can reject this source and still need an older
         // pending update removed; otherwise Geyser would apply that downgrade at boot.
         ExistingArtifact installed = newestValidArtifact(target, legacy);
@@ -190,6 +196,15 @@ public final class UniversalPluginJarInstaller {
             }
         }
         return newest;
+    }
+
+    private static boolean isReadable(Path jar) {
+        try {
+            UniversalPluginJarInspector.inspect(jar);
+            return true;
+        } catch (IOException damaged) {
+            return false;
+        }
     }
 
     private static String retainedVersion(ExistingArtifact artifact) {
