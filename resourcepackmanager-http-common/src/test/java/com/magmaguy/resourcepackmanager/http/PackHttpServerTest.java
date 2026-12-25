@@ -20,6 +20,29 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PackHttpServerTest {
 
+    /** Everyone downloads at once after a restart, and the slow ones must not keep the others out. */
+    @Test
+    void aHundredSlowClientsDoNotKeepTheNextOneWaiting(@TempDir Path tempDir) throws Exception {
+        Path pack = tempDir.resolve("test.zip");
+        Files.write(pack, new byte[1000]);
+        java.util.List<java.net.Socket> slow = new java.util.ArrayList<>();
+        try (PackHttpServer server = PackHttpServer.start(pack.toFile(), 0, "/test.zip");
+             HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()) {
+            for (int index = 0; index < 100; index++) {
+                // A request that has not arrived whole holds its worker, as a slow download does.
+                java.net.Socket socket = new java.net.Socket("127.0.0.1", server.port());
+                slow.add(socket);
+                socket.getOutputStream().write("GET /test.zip HTTP/1.1\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                if (index % 20 == 0) Thread.sleep(20);
+            }
+            HttpResponse<byte[]> response = client.send(request(server.urlOn("127.0.0.1")).timeout(Duration.ofSeconds(5))
+                    .GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, response.statusCode());
+        } finally {
+            for (java.net.Socket socket : slow) socket.close();
+        }
+    }
+
     @Test
     void servesPackWithCacheValidationAndRejectsInvalidRequests(@TempDir Path tempDir) throws Exception {
         Path zipPath = tempDir.resolve("test.zip");

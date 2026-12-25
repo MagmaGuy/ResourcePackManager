@@ -25,9 +25,9 @@ import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -75,7 +75,8 @@ public final class PackHttpServer implements AutoCloseable {
                     .withZone(ZoneOffset.UTC);
 
     private static final int HTTP_WORKERS = 8;
-    private static final int HTTP_QUEUE_CAPACITY = 32;
+    /** Each download holds a worker until it ends, so this is how many clients can be served at once. */
+    private static final int HTTP_WORKERS_WHEN_CROWDED = 256;
     private static final int FILE_BUFFER_SIZE = 64 * 1024;
     private static final AtomicInteger HTTP_THREAD_INDEX = new AtomicInteger();
 
@@ -515,10 +516,10 @@ public final class PackHttpServer implements AutoCloseable {
     private static ExecutorService newHttpExecutor() {
         return new ThreadPoolExecutor(
                 HTTP_WORKERS,
-                HTTP_WORKERS,
-                0L,
-                TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(HTTP_QUEUE_CAPACITY),
+                HTTP_WORKERS_WHEN_CROWDED,
+                30L,
+                TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
                 runnable -> {
                     Thread thread = new Thread(
                             runnable, "RSPM-pack-http-" + HTTP_THREAD_INDEX.incrementAndGet());

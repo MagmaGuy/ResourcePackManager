@@ -153,6 +153,14 @@ class GamePortPackServiceTest {
     }
 
     @Test
+    void aHundredPlayersCanDownloadAtOnce() throws Exception {
+        for (int player = 1; player <= 100; player++) {
+            assertTrue(service.admit(java.net.InetAddress.getByAddress(new byte[]{10, 0, 0, (byte) player}), true),
+                    "player " + player + " is refused");
+        }
+    }
+
+    @Test
     void servesThePublishedPackCompleteWithItsHash() throws Exception {
         HttpResponse<byte[]> response = get(GamePortPackService.packPath(sha1));
         assertEquals(200, response.statusCode());
