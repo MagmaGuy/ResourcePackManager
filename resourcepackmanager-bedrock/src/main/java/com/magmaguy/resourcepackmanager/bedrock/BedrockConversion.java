@@ -160,7 +160,6 @@ public class BedrockConversion {
         File publicationStaging = new File(outputDir,
                 ".rspm-bedrock-publication-" + UUID.randomUUID());
         File pendingMappings = new File(publicationStaging, GEYSER_MAPPINGS_NAME);
-        boolean publicationReplacementAttempted = false;
         ItemAssetSink itemSink = null;
         try {
             Files.createDirectories(publicationStaging.toPath());
@@ -353,7 +352,6 @@ public class BedrockConversion {
             if (bedrockZip == null) {
                 if (ctx.isCancellationRequested()) return false;
                 BedrockLog.warn("Failed to zip Bedrock resource pack!");
-                removePublishedOutputs(outputDir, ctx);
                 return false;
             }
 
@@ -363,7 +361,6 @@ public class BedrockConversion {
             // rollback-capable artifact set. The route/provider authority marker
             // is committed while rollback snapshots are still retained, so a
             // cancelled or failed pre-commit replacement restores last-good bytes.
-            publicationReplacementAttempted = true;
             publishArtifactSet(
                     bedrockZip.toPath(),
                     registry.totalMappings() > 0 ? pendingMappings.toPath() : null,
@@ -389,11 +386,9 @@ public class BedrockConversion {
             }
             BedrockLog.warn("Bedrock conversion failed: " + e.getMessage());
             e.printStackTrace();
-            // Once the publication transaction begins it either commits the
-            // new set or restores the old one. Do not authoritatively delete a
-            // successfully restored last-good set merely because this cycle
-            // failed; the platform caller decides whether valid authority remains.
-            if (!publicationReplacementAttempted) removePublishedOutputs(outputDir, ctx);
+            // The last good set stays, whether the failure came before the publication, which then
+            // never touched it, or during it, which restores it. Bedrock players keep what they
+            // had; the platform caller decides whether valid authority remains.
             return false;
         } finally {
             if (itemSink != null) itemSink.close();

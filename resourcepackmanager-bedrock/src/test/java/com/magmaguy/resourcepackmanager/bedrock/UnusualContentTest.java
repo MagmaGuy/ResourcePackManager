@@ -35,6 +35,19 @@ class UnusualContentTest {
     private File out;
 
     @Test
+    void aFailedConversionKeepsTheLastGoodPack() throws Exception {
+        newPack();
+        item("good");
+        assertTrue(convert());
+        byte[] first = Files.readAllBytes(out.toPath().resolve(BedrockConversion.BEDROCK_PACK_NAME + ".zip"));
+
+        item("another");
+        assertFalse(convert(new java.util.concurrent.atomic.AtomicBoolean(true)));
+        assertArrayEquals(first, Files.readAllBytes(out.toPath().resolve(BedrockConversion.BEDROCK_PACK_NAME + ".zip")));
+        assertEquals(List.of("test:good"), mapped());
+    }
+
+    @Test
     void aLegacyItemIsShownAtRestAndNotInItsLastState() throws Exception {
         newPack();
         for (String name : List.of("bow", "bow_0", "bow_2", "worn_only")) flat(name);
