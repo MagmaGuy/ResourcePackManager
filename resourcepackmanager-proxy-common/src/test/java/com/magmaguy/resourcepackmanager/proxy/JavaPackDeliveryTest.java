@@ -366,6 +366,22 @@ class JavaPackDeliveryTest {
         next.setLong(delivery, 0L);
     }
 
+    @Test
+    void theCopyOfAServerThatLeftTheNetworkIsDeleted() throws Exception {
+        byte[] pack = Files.readAllBytes(writePack("a.zip", 1, 50_000).toPath());
+        addBackend("arena-1", tempDir.resolve("a.zip").toFile());
+        addBackend("arena-2", tempDir.resolve("a.zip").toFile());
+        delivery.poll();
+        assertEquals(2, packCopies());
+
+        backends.removeIf(backend -> backend.name().equals("arena-1"));
+        delivery.poll();
+        assertEquals(1, packCopies());
+        // Both had the same pack; the one still here goes on being served.
+        assertArrayEquals(pack, download("http://127.0.0.1:" + proxyPort
+                + GamePortPackService.packPath(sha1(tempDir.resolve("a.zip").toFile()))).body());
+    }
+
     private long packCopies() throws Exception {
         try (var files = Files.walk(tempDir.resolve("work"))) {
             return files.filter(file -> file.toString().endsWith(".zip")).count();

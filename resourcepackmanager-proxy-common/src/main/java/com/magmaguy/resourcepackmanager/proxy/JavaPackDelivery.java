@@ -336,11 +336,13 @@ public final class JavaPackDelivery {
     private void clearStore() {
         File[] directories = storeDir.listFiles(File::isDirectory);
         if (directories == null) return;
-        for (File directory : directories) {
-            File[] files = directory.listFiles((dir, name) -> name.endsWith(".zip") || name.endsWith(".part"));
-            if (files == null) continue;
-            for (File file : files) deleteQuietly(file);
-        }
+        for (File directory : directories) deleteCopies(directory);
+    }
+
+    private static void deleteCopies(File directory) {
+        File[] files = directory.listFiles((dir, name) -> name.endsWith(".zip") || name.endsWith(".part"));
+        if (files == null) return;
+        for (File file : files) deleteQuietly(file);
     }
 
     /** Starts checking the address a player's client says it connected to. Never blocks. */
@@ -409,7 +411,11 @@ public final class JavaPackDelivery {
                 state.name = backend.name();
                 fetch(backend, state, key);
             }
-            backends.keySet().removeIf(name -> !live.contains(name));
+            for (String gone : List.copyOf(backends.keySet())) {
+                if (live.contains(gone)) continue;
+                backends.remove(gone);
+                deleteCopies(new File(storeDir, gone));
+            }
             republish();
             if (outsideChecks && listenerHooked && System.currentTimeMillis() >= nextPublicCheckMillis) checkPublicAddress();
         } catch (RuntimeException failure) {
