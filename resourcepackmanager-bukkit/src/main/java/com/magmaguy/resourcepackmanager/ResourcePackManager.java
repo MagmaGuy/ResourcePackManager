@@ -196,6 +196,7 @@ public class ResourcePackManager extends JavaPlugin {
         if (!mixerFolder.exists()) {
             mixerFolder.mkdirs();
         }
+        ThirdPartyResourcePack.removeUnfinishedCopies(mixerFolder);
 
         initializationContext.step("Blueprint Folder");
         BlueprintFolder.initialize();

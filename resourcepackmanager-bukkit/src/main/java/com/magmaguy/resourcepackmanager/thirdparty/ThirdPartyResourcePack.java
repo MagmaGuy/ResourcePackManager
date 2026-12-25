@@ -1208,4 +1208,17 @@ public class ThirdPartyResourcePack {
             }
         }
     }
+
+    /** Deletes what a server that was killed while staging a pack left in the mixer folder. Call before any staging. */
+    public static void removeUnfinishedCopies(File mixerFolder) {
+        File[] leftovers = mixerFolder.listFiles((folder, name) -> isUnfinishedCopy(name));
+        if (leftovers != null) for (File leftover : leftovers) {
+            if (leftover.isFile() && !leftover.delete()) RSPLogger.detail("Could not delete " + leftover.getPath());
+        }
+    }
+
+    /** Whether a file of the mixer folder is a copy still being written, not a pack. */
+    public static boolean isUnfinishedCopy(String fileName) {
+        return fileName.startsWith(".rspm-");
+    }
 }

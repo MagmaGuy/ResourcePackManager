@@ -361,6 +361,23 @@ final class FailedSourceTest {
     }
 
     /** What a server that was killed while it packed a plugin's folder leaves behind. */
+    @Test
+    void anUnfinishedCopyIsNeverMerged() throws Exception {
+        Path mixer = Files.createDirectories(plugins.resolve("ResourcePackManager/mixer"));
+        Path complete = mixer.resolve(".rspm-source-1.zip");
+        Path cutOff = mixer.resolve(".rspm-source-2.zip");
+        zip(complete, "good.txt", "outdated");
+        Files.write(cutOff, java.util.Arrays.copyOf(zip("good.txt", "outdated"), 60));
+        good();
+        runUntilMerged();
+        assertEquals("good", merged("good.txt"));
+        assertTrue(server.warnings.stream().noneMatch(line -> line.contains("excluded from the merge")), server.warnings::toString);
+
+        ThirdPartyResourcePack.removeUnfinishedCopies(mixer.toFile());
+        assertFalse(Files.exists(complete) || Files.exists(cutOff));
+        assertTrue(Files.exists(mixer.resolve("Good_resource_pack.zip")));
+    }
+
     /** Out of memory, or a class that is gone after the jar was swapped, is no RuntimeException. */
     /** How many merges the watchdog starts in so many seconds. */
     private int mergesWithin(int seconds) {
