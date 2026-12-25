@@ -101,6 +101,37 @@ class OverlayLayersTest {
     }
 
     @Test
+    void oneFolderNameInSeveralPacksDoesNotLiftTheLowestAboveTheMiddle() throws Exception {
+        Path merged = mix(
+                pack("15,200", List.of("shared"), Map.of("shared/assets/high/textures/own.png", "high")),
+                pack("15,200", List.of("middle"), Map.of("middle/" + STONE, "middle")),
+                pack("15,200", List.of("shared"), Map.of("shared/" + STONE, "low")));
+        String shown = null;
+        for (String overlay : overlays(merged))
+            if (Files.exists(merged.resolve(overlay).resolve(STONE))) shown = Files.readString(merged.resolve(overlay).resolve(STONE));
+        assertEquals("middle", shown);
+        assertEquals("shared", overlays(merged).get(2));
+    }
+
+    @Test
+    void anOverlayThatNamesThePackItselfTakesNothingAway() throws Exception {
+        Path merged = mix(
+                pack("15,200", List.of(), Map.of(STONE, "high")),
+                pack("15,200", List.of("."), Map.of(STONE, "low", "assets/low/textures/own.png", "own")));
+        assertEquals("high", Files.readString(merged.resolve(STONE)));
+        assertTrue(Files.exists(merged.resolve("assets/low/textures/own.png")));
+    }
+
+    @Test
+    void anOverlayWithoutAnUpperLimitStillGetsJoinedLists() throws Exception {
+        Path merged = mix(
+                pack("46," + Integer.MAX_VALUE, List.of("high"), Map.of("high/" + LANG, "{\"high\":\"high\"}")),
+                pack("15,200", List.of(), Map.of(LANG, "{\"low\":\"low\"}")));
+        assertEquals(List.of("high", "rspm_lists_1"), overlays(merged));
+        assertEquals("{high=high, low=low}", flat(merged, "rspm_lists_1/" + LANG));
+    }
+
+    @Test
     void aFolderAPackListsForTwoGroupsOfClientsStaysOneFolder() throws Exception {
         String twice = "{\"pack\":{\"description\":\"\",\"min_format\":15,\"max_format\":200,\"pack_format\":15,\"supported_formats\":[15,64]},"
                 + "\"overlays\":{\"entries\":[{\"directory\":\"twice\",\"formats\":[15,30],\"min_format\":15,\"max_format\":30},"

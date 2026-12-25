@@ -11,11 +11,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -66,46 +66,41 @@ final class OverlayLayers {
     }
 
     /**
-     * Renames an overlay folder of a staged pack when a higher priority pack uses the same name for other
-     * clients. The merged list has room for one entry per folder, so the files of one of them would load on
-     * the wrong clients.
+     * Renames an overlay folder of a staged pack when a higher priority pack uses the same name. The merged
+     * list has room for one entry per folder: the files of one of them would load on the wrong clients, or
+     * would be lifted above a pack in between. Names that differ in capitals are one folder on Windows.
      */
     void separateSharedNames(List<File> stagedPacks) throws IOException {
-        Map<String, Overlay> taken = new HashMap<>();
+        Set<String> taken = new HashSet<>();
         for (File staged : stagedPacks) {
             Path metadata = staged.toPath().resolve("pack.mcmeta");
             JsonObject content = Files.isRegularFile(metadata) ? merge.readJsonFile(metadata.toFile()) : null;
             boolean renamed = false;
-            Map<String, Overlay> own = new HashMap<>();
+            // A pack may list one folder twice, for two groups of clients.
+            Set<String> own = new LinkedHashSet<>();
             for (JsonObject entry : entries(content)) {
                 Overlay overlay = overlay(entry);
-                if (overlay == null) continue;
-                // A pack may list one folder twice, for two groups of clients.
-                own.merge(overlay.directory(), overlay, OverlayLayers::either);
-                Overlay other = taken.get(overlay.directory());
-                Path folder = staged.toPath().resolve(overlay.directory());
-                if (other == null || other.clients() == null || overlay.clients() == null
-                        || other.clients().equals(overlay.clients()) || !Files.isDirectory(folder)) continue;
+                if (overlay != null) own.add(overlay.directory());
+            }
+            Set<String> names = new HashSet<>();
+            own.forEach(directory -> names.add(directory.toLowerCase(Locale.ROOT)));
+            for (String directory : own) {
+                Path folder = staged.toPath().resolve(directory);
+                if (!taken.contains(directory.toLowerCase(Locale.ROOT)) || !Files.isDirectory(folder)) continue;
                 int number = 2;
-                while (taken.containsKey(overlay.directory() + "_" + number)
-                        || own.containsKey(overlay.directory() + "_" + number)
-                        || Files.exists(folder.resolveSibling(overlay.directory() + "_" + number))) number++;
-                String name = overlay.directory() + "_" + number;
-                Files.move(folder, folder.resolveSibling(name));
-                own.remove(overlay.directory());
-                own.put(name, new Overlay(name, overlay.clients()));
-                for (JsonObject same : entries(content))
-                    if (overlay.directory().equals(merge.readOverlayDirectory(same))) same.addProperty("directory", name);
+                while (taken.contains((directory + "_" + number).toLowerCase(Locale.ROOT))
+                        || names.contains((directory + "_" + number).toLowerCase(Locale.ROOT))
+                        || Files.exists(folder.resolveSibling(folder.getFileName() + "_" + number))) number++;
+                String name = directory + "_" + number;
+                Files.move(folder, folder.resolveSibling(folder.getFileName() + "_" + number));
+                names.add(name.toLowerCase(Locale.ROOT));
+                for (JsonObject entry : entries(content))
+                    if (directory.equals(merge.readOverlayDirectory(entry))) entry.addProperty("directory", name);
                 renamed = true;
             }
-            own.forEach(taken::putIfAbsent);
+            taken.addAll(names);
             if (renamed) Files.writeString(metadata, new Gson().toJson(content), StandardCharsets.UTF_8);
         }
-    }
-
-    /** One folder listed twice. Clients that differ are not worked out: null stands for any. */
-    private static Overlay either(Overlay first, Overlay second) {
-        return java.util.Objects.equals(first.clients(), second.clients()) ? first : new Overlay(first.directory(), null);
     }
 
     /** @param stagedPacks the packs merged into {@code mergedDir}, highest priority first */
@@ -242,9 +237,13 @@ final class OverlayLayers {
         return entries;
     }
 
-    /** Null for an entry without a usable folder name; {@link MergeOperations} refuses those that leave the pack. */
+    /**
+     * Null for an entry without a usable folder name; {@link MergeOperations} refuses those that leave the pack.
+     * One that names the pack's own folder, such as ".", adds nothing: its files are the base files.
+     */
     private Overlay overlay(JsonObject entry) {
         String directory = merge.readOverlayDirectory(entry);
-        return directory == null ? null : new Overlay(directory, merge.overlayClients(entry));
+        return directory == null || Path.of(directory).normalize().toString().isEmpty() ? null
+                : new Overlay(directory, merge.overlayClients(entry));
     }
 }

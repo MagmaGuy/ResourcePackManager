@@ -754,7 +754,9 @@ public final class MergeOperations {
             return majorOrder != 0 ? majorOrder : Integer.compare(minor, other.minor);
         }
 
+        /** The next higher one. There is none after the very last, which stands for "no upper limit". */
         PackFormat next() {
+            if (major == Integer.MAX_VALUE) return new PackFormat(major, Integer.MAX_VALUE);
             return minor == Integer.MAX_VALUE ? new PackFormat(major + 1, 0) : new PackFormat(major, minor + 1);
         }
 
