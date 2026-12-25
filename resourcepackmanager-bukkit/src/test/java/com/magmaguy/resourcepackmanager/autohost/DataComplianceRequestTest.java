@@ -1,6 +1,7 @@
 package com.magmaguy.resourcepackmanager.autohost;
 
 import com.magmaguy.resourcepackmanager.StandInServer;
+import com.magmaguy.resourcepackmanager.config.DataConfig;
 import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
 import com.magmaguy.resourcepackmanager.network.NetworkMode;
 import com.sun.net.httpserver.HttpServer;
@@ -52,6 +53,7 @@ class DataComplianceRequestTest {
         hosterOverride = (AutoCloseable) override.invoke(null,
                 URI.create("http://127.0.0.1:" + hoster.getAddress().getPort() + "/"));
         set(AutoHost.class, "rspUUID", "11111111-2222-4333-8444-555555555555");
+        StandInServer.dataFile(temp.resolve("data.yml").toFile());
         set(NetworkMode.class, "cached", true);
         set(NetworkMode.class, "cachedNetworkKey", "test-network-key");
     }
@@ -59,6 +61,7 @@ class DataComplianceRequestTest {
     @AfterEach
     void stop() throws Exception {
         set(AutoHost.class, "rspUUID", null);
+        set(DataConfig.class, "instance", null);
         set(NetworkMode.class, "cached", null);
         set(NetworkMode.class, "cachedNetworkKey", null);
         hosterOverride.close();
