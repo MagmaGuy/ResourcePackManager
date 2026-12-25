@@ -459,8 +459,21 @@ public final class MixEngine {
             String sourceName = source.getName();
             File nestedTarget = new File(target.getAbsolutePath() + File.separatorChar + sourceName);
             nestedTarget.mkdir();
+            Set<String> copiedNames = new HashSet<>();
             for (File file : sortedChildren(source)) {
                 checkCancelled();
+                String name = file.getName();
+                File copy = new File(nestedTarget, name);
+                // A higher pack's texture without metadata is a still picture. The client never
+                // animates it with the metadata of a lower pack, so that must not be copied beside it.
+                if (name.endsWith(".mcmeta") && !copy.exists()) {
+                    String described = name.substring(0, name.length() - ".mcmeta".length());
+                    if (!copiedNames.contains(described) && new File(nestedTarget, described).isFile()) {
+                        wrapped.collision("Left out (its texture comes from a higher priority pack): " + copy.getPath());
+                        continue;
+                    }
+                }
+                if (!copy.exists()) copiedNames.add(name);
                 recursivelyCopyDirectory(file, nestedTarget, merge, wrapped);
             }
         } else {

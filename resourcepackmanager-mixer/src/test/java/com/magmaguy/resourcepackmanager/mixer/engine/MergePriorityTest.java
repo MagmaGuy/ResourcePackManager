@@ -45,6 +45,26 @@ class MergePriorityTest {
         assertEquals(List.of("high:a.png", "low:a.png", "low:b.png"), files);
     }
 
+    @Test
+    void aTextureIsNotAnimatedByTheMetadataOfThePackItReplaced() throws Exception {
+        Path merged = mix(
+                Map.of(TEXTURE, "high"),
+                Map.of(TEXTURE, "low", TEXTURE + ".mcmeta", "{\"animation\":{\"frames\":[0,1,2,3]}}"));
+        assertEquals("high", Files.readString(merged.resolve(TEXTURE)));
+        assertFalse(Files.exists(merged.resolve(TEXTURE + ".mcmeta")));
+    }
+
+    @Test
+    void metadataStaysWithTheTextureItCameWith() throws Exception {
+        Path merged = mix(
+                Map.of("assets/high/textures/other.png", "high", TEXTURE + ".mcmeta", "{\"texture\":{\"blur\":true}}"),
+                Map.of(TEXTURE, "low", TEXTURE + ".mcmeta", "{\"animation\":{}}",
+                        "assets/low/textures/own.png", "low", "assets/low/textures/own.png.mcmeta", "{\"animation\":{}}"));
+        assertEquals("low", Files.readString(merged.resolve(TEXTURE)));
+        assertTrue(json(merged, TEXTURE + ".mcmeta").has("texture"), "a higher pack may give a lower texture its metadata");
+        assertTrue(Files.exists(merged.resolve("assets/low/textures/own.png.mcmeta")));
+    }
+
     private static List<String> leaves(JsonArray choices) {
         List<String> models = new ArrayList<>();
         for (JsonElement choice : choices)
