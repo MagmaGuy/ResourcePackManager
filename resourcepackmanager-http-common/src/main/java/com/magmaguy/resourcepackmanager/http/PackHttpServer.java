@@ -14,6 +14,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
@@ -531,14 +532,18 @@ public final class PackHttpServer implements AutoCloseable {
                 new ThreadPoolExecutor.AbortPolicy());
     }
 
-    private record FileIdentity(Object fileKey, long size, long lastModifiedMillis) {
+    /**
+     * What tells one published file from the next. Windows has no file key, so the times count in full
+     * there: every publication writes a new file, and one written later has another time.
+     */
+    private record FileIdentity(Object fileKey, long size, FileTime created, FileTime modified) {
         private static FileIdentity from(BasicFileAttributes attributes, long pinnedSize) {
-            return new FileIdentity(
-                    attributes.fileKey(), pinnedSize, attributes.lastModifiedTime().toMillis());
+            return new FileIdentity(attributes.fileKey(), pinnedSize, attributes.creationTime(),
+                    attributes.lastModifiedTime());
         }
 
-        private boolean cacheable() {
-            return fileKey != null;
+        private long lastModifiedMillis() {
+            return modified.toMillis();
         }
     }
 
@@ -574,8 +579,7 @@ public final class PackHttpServer implements AutoCloseable {
         private String etagFor(PinnedFile pinned, String publishedSha1) throws IOException {
             String published = etagFromSha1(publishedSha1);
             CachedEtag current = cachedEtag;
-            if (pinned.identity().cacheable()
-                    && current != null
+            if (current != null
                     && current.identity().equals(pinned.identity())) {
                 return published == null || published.equals(current.etag())
                         ? current.etag()
@@ -583,17 +587,14 @@ public final class PackHttpServer implements AutoCloseable {
             }
             synchronized (this) {
                 current = cachedEtag;
-                if (pinned.identity().cacheable()
-                        && current != null
+                if (current != null
                         && current.identity().equals(pinned.identity())) {
                     return published == null || published.equals(current.etag())
                             ? current.etag()
                             : null;
                 }
                 String calculated = sha1Etag(pinned.channel(), pinned.identity().size());
-                if (pinned.identity().cacheable()) {
-                    cachedEtag = new CachedEtag(pinned.identity(), calculated);
-                }
+                cachedEtag = new CachedEtag(pinned.identity(), calculated);
                 return published == null || published.equals(calculated)
                         ? calculated
                         : null;
