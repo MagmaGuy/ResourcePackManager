@@ -402,6 +402,41 @@ final class FailedSourceTest {
         return merges;
     }
 
+    /** Linux stores names of up to 255 bytes, and some protected packs have longer ones. */
+    @Test
+    void aFileNameThatIsTooLongOnlyCostsThatFile() throws Exception {
+        good();
+        Path mixer = Files.createDirectories(plugins.resolve("ResourcePackManager/mixer"));
+        try (var out = new java.util.zip.ZipOutputStream(Files.newOutputStream(mixer.resolve("LongName.zip")))) {
+            for (String name : List.of("assets/x/" + "n".repeat(300) + ".txt", "assets/x/" + "f".repeat(300) + "/a.txt", "short.txt")) {
+                out.putNextEntry(new java.util.zip.ZipEntry(name));
+                out.write("from the same pack".getBytes());
+                out.closeEntry();
+            }
+        }
+        ThirdPartyResourcePack.startResourcePackChangeWatchdog();
+        mergesWithin(10);
+        assertEquals("from the same pack", merged("short.txt"));
+        assertTrue(server.warnings.stream().anyMatch(line -> line.contains("LongName.zip has 2 file(s)")), server.warnings::toString);
+    }
+
+    /** The file list is intact, and the packed content ends too early. */
+    @Test
+    void aPackWhoseContentEndsEarlyIsLeftOutByName() throws Exception {
+        good();
+        Path mixer = Files.createDirectories(plugins.resolve("ResourcePackManager/mixer"));
+        byte[] pack = zip("cut.txt", "some text, some text, some text and more of it");
+        int content = new String(pack, java.nio.charset.StandardCharsets.ISO_8859_1).indexOf("cut.txt") + "cut.txt".length();
+        // A deflate block that announces more stored bytes than the entry holds.
+        byte[] stored = {0x01, (byte) 0xff, 0x0f, 0x00, (byte) 0xf0};
+        System.arraycopy(stored, 0, pack, content, stored.length);
+        Files.write(mixer.resolve("Cut.zip"), pack);
+        ThirdPartyResourcePack.startResourcePackChangeWatchdog();
+        mergesWithin(15);
+        assertTrue(Files.exists(plugins.resolve("ResourcePackManager/output/ResourcePackManager_RSP.zip")), server.warnings::toString);
+        assertTrue(server.warnings.stream().anyMatch(line -> line.contains("Cut.zip") && line.contains("excluded")), server.warnings::toString);
+    }
+
     private void good() {
         new ThirdPartyResourcePack("Good", "Good/pack.zip", null, true, false, null);
     }

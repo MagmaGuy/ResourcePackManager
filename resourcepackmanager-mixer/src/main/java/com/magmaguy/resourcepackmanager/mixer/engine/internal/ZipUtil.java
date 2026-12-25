@@ -44,7 +44,10 @@ public final class ZipUtil {
 
     /**
      * @return the entries left out because this system cannot store a file under their name: a character
-     *         Windows refuses, or a file and a folder of one name. No client asks for such a file.
+     *         Windows refuses, a name that is too long, or a file and a folder of one name. No client asks for
+     *         such a file.
+     * @throws java.util.zip.ZipException when the archive itself is at fault. Every other error, such as a full
+     *         disk, says nothing about the pack.
      */
     public static List<String> unzip(File zippedFile, File destinationUnzippedFile,
                                      BooleanSupplier cancellationRequested) throws IOException {
@@ -62,6 +65,10 @@ public final class ZipUtil {
             while (entries.hasMoreElements()) {
                 ZipEntry zipEntry = entries.nextElement();
                 checkCancelled(cancellationRequested);
+                if (hasNameTooLong(zipEntry.getName())) {
+                    leftOut.add(zipEntry.getName());
+                    continue;
+                }
                 File newFile;
                 try {
                     newFile = newFile(destinationUnzippedFile, zipEntry);
@@ -92,7 +99,7 @@ public final class ZipUtil {
                     try (java.io.InputStream inputStream = zipFile.getInputStream(zipEntry);
                          FileOutputStream fileOutputStream = new FileOutputStream(newFile)) {
                         int len;
-                        while ((len = inputStream.read(buffer)) > 0) {
+                        while ((len = readPacked(inputStream, buffer)) > 0) {
                             checkCancelled(cancellationRequested);
                             if ((unpacked += len) > MAX_UNPACKED_BYTES)
                                 throw new java.util.zip.ZipException("it unpacks to more than "
@@ -106,6 +113,25 @@ public final class ZipUtil {
             }
         }
         return leftOut;
+    }
+
+    /** Content that ends before the file list says so is a fault of the archive like any other. */
+    private static int readPacked(java.io.InputStream input, byte[] buffer) throws IOException {
+        try {
+            return input.read(buffer);
+        } catch (java.io.EOFException cutOff) {
+            throw new java.util.zip.ZipException("its content is cut off (" + cutOff.getMessage() + ")");
+        }
+    }
+
+    /** Windows counts characters and other systems bytes, and both store names of up to 255. */
+    private static boolean hasNameTooLong(String entry) {
+        for (String name : entry.split("[/\\\\]")) {
+            int length = File.separatorChar == '\\' ? name.length()
+                    : name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            if (length > 255) return true;
+        }
+        return false;
     }
 
     /** Whether one of the folders this path goes through is a file already. */
