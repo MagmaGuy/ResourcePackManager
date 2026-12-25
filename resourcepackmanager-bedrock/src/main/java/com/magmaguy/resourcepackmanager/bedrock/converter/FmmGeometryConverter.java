@@ -171,6 +171,24 @@ public class FmmGeometryConverter {
         return new double[]{-((minX + maxX) / 2.0), (minY + maxY) / 2.0, (minZ + maxZ) / 2.0};
     }
 
+    /**
+     * A Java element's rotation about x, y and z in degrees, applied in that order: one {@code axis} with an
+     * {@code angle}, or {@code x}, {@code y} and {@code z} as clients since 1.21.11 also read it.
+     */
+    static double[] elementAngles(JsonObject rotation) {
+        double[] angles = new double[3];
+        if (rotation.has("axis") || rotation.has("angle")) {
+            int axis = rotation.has("axis") ? "xyz".indexOf(rotation.get("axis").getAsString()) : 1;
+            if (axis >= 0 && rotation.has("angle")) angles[axis] = rotation.get("angle").getAsDouble();
+            return angles;
+        }
+        for (int axis = 0; axis < 3; axis++) {
+            String name = "xyz".substring(axis, axis + 1);
+            if (rotation.has(name)) angles[axis] = rotation.get(name).getAsDouble();
+        }
+        return angles;
+    }
+
     private static JsonObject convertElement(JsonObject element, Map<String, SpriteInfo> spriteMap,
                                              int atlasWidth, int atlasHeight) {
         JsonArray from = element.getAsJsonArray("from");
@@ -202,18 +220,10 @@ public class FmmGeometryConverter {
         // (BedrockGeometry.java:221, 291-294); we mirror that here.
         if (element.has("rotation") && element.get("rotation").isJsonObject()) {
             JsonObject javaRot = element.getAsJsonObject("rotation");
-            double angle = javaRot.has("angle") ? javaRot.get("angle").getAsDouble() : 0;
-            String axis = javaRot.has("axis") ? javaRot.get("axis").getAsString() : "y";
-
-            if (angle != 0) {
-                JsonArray rotation = new JsonArray();
-                switch (axis) {
-                    case "x" -> { rotation.add(-angle); rotation.add(0); rotation.add(0); }
-                    case "y" -> { rotation.add(0); rotation.add(angle); rotation.add(0); }
-                    case "z" -> { rotation.add(0); rotation.add(0); rotation.add(angle); }
-                    default  -> { rotation.add(0); rotation.add(0); rotation.add(0); }
-                }
-                cube.add("rotation", rotation);
+            double[] angles = elementAngles(javaRot);
+            // The mirrored X axis turns rotations about X and Y around; both editions apply Rz·Ry·Rx.
+            if (angles[0] != 0 || angles[1] != 0 || angles[2] != 0) {
+                cube.add("rotation", toArray(-angles[0], -angles[1], angles[2]));
             }
 
             if (javaRot.has("origin") && javaRot.get("origin").isJsonArray()) {

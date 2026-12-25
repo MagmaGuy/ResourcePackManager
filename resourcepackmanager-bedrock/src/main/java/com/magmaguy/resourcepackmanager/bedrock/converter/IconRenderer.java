@@ -139,19 +139,12 @@ public final class IconRenderer {
                 double ty = to.get(1).getAsDouble();
                 double tz = to.get(2).getAsDouble();
 
-                // Per-element rotation (axis + angle around its own origin), if any.
-                double[] elementRotAxis = {0, 0, 0};
-                double elementRotAngle = 0;
+                // Per-element rotation around its own origin, if any.
+                double[] elementAngles = {0, 0, 0};
                 double[] elementRotOrigin = {CENTRE, CENTRE, CENTRE};
                 if (element.has("rotation") && element.get("rotation").isJsonObject()) {
                     JsonObject rot = element.getAsJsonObject("rotation");
-                    elementRotAngle = rot.has("angle") ? rot.get("angle").getAsDouble() : 0;
-                    String axis = rot.has("axis") ? rot.get("axis").getAsString() : "y";
-                    switch (axis) {
-                        case "x" -> elementRotAxis = new double[]{1, 0, 0};
-                        case "y" -> elementRotAxis = new double[]{0, 1, 0};
-                        case "z" -> elementRotAxis = new double[]{0, 0, 1};
-                    }
+                    elementAngles = FmmGeometryConverter.elementAngles(rot);
                     if (rot.has("origin") && rot.get("origin").isJsonArray()) {
                         JsonArray o = rot.getAsJsonArray("origin");
                         if (o.size() >= 3) {
@@ -176,8 +169,8 @@ public final class IconRenderer {
                     double[][] transformed = new double[4][3];
                     for (int i = 0; i < 4; i++) {
                         double[] v = cornersWorld[i];
-                        if (elementRotAngle != 0) {
-                            v = rotateAroundAxis(v, elementRotAxis, elementRotAngle, elementRotOrigin);
+                        if (elementAngles[0] != 0 || elementAngles[1] != 0 || elementAngles[2] != 0) {
+                            v = rotateAround(v, elementAngles, elementRotOrigin);
                         }
                         // display.gui transform — order is M = T · R · S (Three.js /
                         // Blockbench convention; Blockbench is Mojang's reference Java-model
@@ -675,13 +668,9 @@ public final class IconRenderer {
      * Rotates a point around an arbitrary axis (must be unit length) anchored
      * at {@code origin}. Used for per-element rotation in Java models.
      */
-    private static double[] rotateAroundAxis(double[] p, double[] axis, double angleDeg, double[] origin) {
-        if (angleDeg == 0) return p;
+    private static double[] rotateAround(double[] p, double[] angles, double[] origin) {
         double[] q = subtract(p, origin[0], origin[1], origin[2]);
-        // Axis is guaranteed unit (only x/y/z basis vectors are produced by the caller).
-        if (axis[0] != 0) q = rotateX(q, angleDeg);
-        else if (axis[1] != 0) q = rotateY(q, angleDeg);
-        else if (axis[2] != 0) q = rotateZ(q, angleDeg);
+        q = rotateZ(rotateY(rotateX(q, angles[0]), angles[1]), angles[2]);
         return new double[]{q[0] + origin[0], q[1] + origin[1], q[2] + origin[2]};
     }
 
