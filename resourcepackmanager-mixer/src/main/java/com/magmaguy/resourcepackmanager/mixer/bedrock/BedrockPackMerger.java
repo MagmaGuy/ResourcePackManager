@@ -232,6 +232,11 @@ public final class BedrockPackMerger {
                             return FileVisitResult.CONTINUE;
 
                         File target = new File(stagingDir, rel);
+                        if (target.exists() && rel.startsWith("texts/") && rel.endsWith(".lang")) {
+                            mergeTexts(file, target.toPath());
+                            lastWriterByRelPath.put(rel, backendIndex);
+                            return FileVisitResult.CONTINUE;
+                        }
                         if (target.exists()) {
                             Integer prev = lastWriterByRelPath.get(rel);
                             logger.warn("[BedrockPackMerger] File collision on '" + rel
@@ -282,6 +287,23 @@ public final class BedrockPackMerger {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    /** One file per language holds the texts of a whole pack: the later backend's, then what only the earlier ones have. */
+    private static void mergeTexts(Path later, Path merged) throws IOException {
+        List<String> lines = new ArrayList<>(Files.readAllLines(later, StandardCharsets.UTF_8));
+        Set<String> keys = new java.util.HashSet<>();
+        for (String line : lines) keys.add(textKey(line));
+        for (String line : Files.readAllLines(merged, StandardCharsets.UTF_8)) {
+            String key = textKey(line);
+            if (key != null && keys.add(key)) lines.add(line);
+        }
+        Files.write(merged, lines, StandardCharsets.UTF_8);
+    }
+
+    private static String textKey(String line) {
+        int equals = line.indexOf('=');
+        return equals <= 0 || line.startsWith("#") ? null : line.substring(0, equals).trim();
     }
 
     private void compactLongPackPaths(File stagingDir) throws IOException {
