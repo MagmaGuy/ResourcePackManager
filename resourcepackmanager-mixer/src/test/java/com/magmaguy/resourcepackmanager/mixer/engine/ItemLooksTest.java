@@ -107,6 +107,30 @@ class ItemLooksTest {
                 "{\"type\":\"select\",\"property\":\"custom_model_data\",\"cases\":[" + names + "],\"fallback\":" + flat("low:plain") + "}"));
     }
 
+    /** What is written into the gaps of the other pack, once for each name or once for each branch counts as well. */
+    @Test
+    void everythingThatIsWrittenAgainCountsTowardsTheLimit() {
+        StringBuilder gaps = new StringBuilder(), states = new StringBuilder(), names = new StringBuilder(), cases = new StringBuilder();
+        for (int i = 1; i <= 2000; i++) {
+            String comma = i == 1 ? "" : ",";
+            gaps.append(comma).append("{\"threshold\":").append(i).append(",\"model\":{\"type\":\"range_dispatch\",\"property\":"
+                    + "\"custom_model_data\",\"entries\":[{\"threshold\":1,\"model\":").append(flat("high:" + i)).append("}]}}");
+            states.append(comma).append("{\"threshold\":").append(i).append(",\"model\":").append(flat("low:" + i)).append("}");
+            names.append(comma).append("\"n").append(i).append("\"");
+            cases.append(comma).append("{\"when\":\"c").append(i).append("\",\"model\":").append(flat("high:" + i)).append("}");
+        }
+        String time = "{\"type\":\"range_dispatch\",\"property\":\"%s\",\"entries\":[%s],\"fallback\":%s}";
+        String text = "{\"type\":\"select\",\"property\":\"custom_model_data\",\"cases\":[%s],\"fallback\":%s%s}";
+        String look = time.formatted("compass", states, flat("low:plain"));
+        assertNull(join(time.formatted("time", gaps, flat("high:plain")), look), "gaps");
+        String named = "{\"when\":[" + names + "],\"model\":" + look + "}";
+        assertNull(join(text.formatted(named, flat("high:plain"), ""), TEXT.formatted("x", flat("low:x"), flat("low:plain"))), "names");
+        assertNull(join(text.formatted(cases, flat("high:plain"), ",\"transformation\":[" + names + "]"),
+                TEXT.formatted("x", flat("low:x"), flat("low:plain"))), "branches");
+        assertEquals("low:x", look(join(text.formatted(cases, flat("high:plain"), ""), TEXT.formatted("x", flat("low:x"), flat("low:plain"))),
+                Map.of("text0", "x")), "many items are no copies");
+    }
+
     /** Found with real packs. The client reads neither the field nor a list without cases. */
     @Test
     void fieldsAndListsWithoutAMeaningDoNotKeepPacksApart() {
@@ -148,6 +172,50 @@ class ItemLooksTest {
             assertEquals("high:sword", look(merged, Map.of()));
         }
         assertEquals("high:sword", look(join(open, gated), Map.of("number0", 3, "holds", "custom_model_data")), "a number no pack knows");
+    }
+
+    /** Two versions of one pack, of which only one asks first whether there is a name. */
+    @Test
+    void aQuestionWithoutAnyAnswerLeftIsNoAnswer() {
+        String names = "{\"type\":\"select\",\"property\":\"component\",\"component\":\"custom_name\",\"cases\":[{\"when\":\"%s\",\"model\":%s}],\"fallback\":%s}";
+        String gate = "{\"type\":\"condition\",\"property\":\"has_component\",\"component\":\"custom_name\",\"on_true\":%s,\"on_false\":%s}";
+        String high = names.formatted("Excalibur", flat("high:excalibur"), flat("high:sword"));
+        for (String unknown : List.of("low:sword", "low:tagged")) {
+            String low = gate.formatted(names.formatted("Excalibur", flat("low:excalibur"), flat(unknown)), flat("low:sword"));
+            JsonObject merged = join(high, low);
+            assertEquals("high:sword", look(merged, Map.of("named", "Bob", "holds", "custom_name")), "renamed in an anvil");
+            assertEquals("high:excalibur", look(merged, Map.of("named", "Excalibur", "holds", "custom_name")));
+            assertEquals("high:sword", look(merged, Map.of()));
+            merged = ItemLooks.merge(merged, json(names.formatted("Mjolnir", flat("third:mjolnir"), flat("third:sword"))));
+            assertEquals("third:mjolnir", look(merged, Map.of("named", "Mjolnir", "holds", "custom_name")), "a third pack");
+            assertEquals("high:sword", look(merged, Map.of("named", "Bob", "holds", "custom_name")));
+            // Without a look for the plain item in the higher pack, the lower one's counts, also for a renamed item.
+            merged = join(high.replace(",\"fallback\":" + flat("high:sword"), ""), low);
+            assertEquals(unknown, look(merged, Map.of("named", "Bob", "holds", "custom_name")));
+            assertEquals("low:sword", look(merged, Map.of()));
+        }
+        // The same where the numbers behind the question are left out, because the higher pack has some in its layers.
+        String layers = "{\"type\":\"composite\",\"models\":[" + flat("high:base") + "," + NUMBER.formatted(7, flat("high:seven"), flat("high:layer")) + "]}";
+        JsonObject merged = join(layers, gate.formatted(NUMBER.formatted(9, flat("low:nine"), flat("low:sword")),
+                TEXT.formatted("ruby", flat("low:ruby"), flat("low:sword"))));
+        assertEquals("low:ruby", look(merged, Map.of("text0", "ruby")));
+        assertFalse(merged.toString().contains("custom_name") || merged.toString().contains("low:sword"), merged::toString);
+    }
+
+    /** The higher pack has numbers in its layers, so those of the lower one are left out, and nothing may be left of an answer. */
+    @Test
+    void anAnswerOfWhichNothingIsLeftShowsTheHigherPacksLook() {
+        String layers = "{\"type\":\"composite\",\"models\":[" + flat("high:base") + "," + NUMBER.formatted(7, flat("high:seven"), flat("high:layer")) + "]}";
+        String numbers = "{\"type\":\"range_dispatch\",\"property\":\"custom_model_data\",\"entries\":[{\"threshold\":9,\"model\":" + flat("low:nine") + "}]}";
+        String drawn = "{\"type\":\"condition\",\"property\":\"using_item\",\"on_true\":%s,\"on_false\":%s}";
+        assertEquals(json(layers), join(layers, drawn.formatted(numbers, flat("low:bow"))), "nothing but numbers");
+        String ruby = TEXT.formatted("ruby", flat("low:ruby"), flat("low:bow"));
+        for (String low : List.of(drawn.formatted(numbers, ruby), TEXT.formatted("jade", numbers, ruby))) {
+            JsonObject merged = join(layers, low);
+            assertEquals("low:ruby", look(merged, Map.of("text0", "ruby")), low);
+            assertFalse(merged.toString().contains("low:nine") || merged.toString().contains("null"), merged::toString);
+            assertEquals(json(layers), below(merged, low.contains("jade") ? Map.of("text0", "jade") : Map.of("using", true)), low);
+        }
     }
 
     /** Minecraft's own shield is one choice with a transformation for all of it, and packs put their shields in there. */
@@ -314,6 +382,27 @@ class ItemLooksTest {
             }
             return node;
         }
+    }
+
+    /** The part with layers that the client comes to for an item. */
+    private static JsonObject below(JsonObject node, Map<String, Object> item) {
+        JsonObject[] found = new JsonObject[1];
+        JsonObject marked = node.deepCopy();
+        mark(marked, found);
+        assertEquals("layers", look(marked, item));
+        return found[0];
+    }
+
+    private static void mark(JsonObject node, JsonObject[] found) {
+        if (node.get("type").getAsString().equals("composite")) {
+            found[0] = node.deepCopy();
+            node.keySet().removeIf(key -> true);
+            node.addProperty("type", "model");
+            node.addProperty("model", "layers");
+            return;
+        }
+        for (String key : List.of("on_true", "on_false", "fallback", "model")) if (node.get(key) instanceof JsonObject next) mark(next, found);
+        for (String key : List.of("cases", "entries")) if (node.has(key)) for (JsonElement answer : node.getAsJsonArray(key)) mark(answer.getAsJsonObject().getAsJsonObject("model"), found);
     }
 
     /** The model the client shows for an item, or null when the definition has none for it. */

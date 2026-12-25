@@ -179,6 +179,74 @@ class MergePriorityTest {
         }
     }
 
+    /** Whatever walks through such a file runs out of stack, and newer clients refuse it. */
+    @Test
+    void aFileNestedTooDeepCostsOnlyThatFile() throws Exception {
+        String paper = "assets/minecraft/items/paper.json";
+        String texture = "assets/good/textures/a.png";
+        String number = "{\"model\":{\"type\":\"range_dispatch\",\"property\":\"custom_model_data\",\"entries\":[{\"threshold\":1,"
+                + "\"model\":{\"type\":\"model\",\"model\":\"%s:one\"}}]}}";
+        String nested = "{\"type\":\"condition\",\"property\":\"using_item\",\"on_false\":{\"type\":\"model\",\"model\":\"bad:n\"},\"on_true\":";
+        String state = "{\"model\":" + nested.repeat(50_000) + "{\"type\":\"model\",\"model\":\"bad:end\"}" + "}".repeat(50_001);
+        String lists = "{\"a\":" + "[".repeat(50_000) + "]".repeat(50_000) + "}";
+        for (String file : List.of(paper, "assets/minecraft/models/item/paper.json", "assets/bad/models/block/a.json", "assets/minecraft/sounds.json",
+                "assets/minecraft/lang/en_us.json", "assets/minecraft/font/default.json", "assets/minecraft/atlases/blocks.json",
+                "assets/minecraft/blockstates/stone.json", "assets/minecraft/equipment/gold.json", "assets/bad/textures/a.png.mcmeta", "pack.mcmeta")) {
+            Map<String, String> good = Map.of(paper, number.formatted("good"), texture, "good", "assets/minecraft/sounds.json", "{\"b\":{\"sounds\":[\"good:a\"]}}");
+            Map<String, String> bad = Map.of(file, file.equals(paper) ? state : lists, "assets/bad/textures/a.png", "bad");
+            for (boolean first : new boolean[]{true, false}) {
+                List<String> warnings = new ArrayList<>();
+                Path merged = first ? mix(warnings, bad, good) : mix(warnings, good, bad);
+                assertEquals("good", Files.readString(merged.resolve(texture)), file);
+                assertEquals("bad", Files.readString(merged.resolve("assets/bad/textures/a.png")), file);
+                assertTrue(Files.readString(merged.resolve(paper)).contains("good:one"), file);
+                assertTrue(json(merged, "pack.mcmeta").has("pack"), file);
+                assertTrue(warnings.stream().anyMatch(line -> line.contains(first ? "pack0" : "pack1") && line.contains(file)), warnings::toString);
+            }
+        }
+    }
+
+    /** Each file is as deep as a client accepts, and the two together are not. */
+    @Test
+    void filesThatWouldBeTooDeepTogetherAreNotJoined() throws Exception {
+        String paper = "assets/minecraft/items/paper.json";
+        String nested = "{\"type\":\"condition\",\"property\":\"has_component\",\"component\":\"%s\",\"on_true\":{\"type\":\"model\",\"model\":\"%s\"},\"on_false\":";
+        List<Map<String, String>> packs = new ArrayList<>();
+        for (String name : List.of("high", "low")) {
+            StringBuilder file = new StringBuilder("{\"model\":");
+            for (int i = 0; i < 253; i++) file.append(nested.formatted(name + i, name + ":" + i));
+            packs.add(Map.of(paper, file.append("{\"type\":\"model\",\"model\":\"").append(name).append(":plain\"}").append("}".repeat(254)).toString()));
+        }
+        List<String> warnings = new ArrayList<>();
+        Path merged = mix(warnings, packs.get(0), packs.get(1));
+        assertEquals(JsonParser.parseString(packs.get(0).get(paper)), json(merged, paper));
+        assertTrue(warnings.stream().anyMatch(line -> line.contains("pack1") && line.contains(paper) && line.contains("priorityOrder")), warnings::toString);
+    }
+
+    /** One line for each pack that loses something, whatever number of overlay folders has the file. */
+    @Test
+    void whatFindsNoRoomIsSaidOnceWithTheNameOfThePack() throws Exception {
+        StringBuilder states = new StringBuilder(), names = new StringBuilder();
+        for (int i = 0; i < 400; i++) {
+            states.append(i == 0 ? "" : ",").append("{\"when\":\"").append(i).append("\",\"model\":{\"type\":\"range_dispatch\",\"property\":\"custom_model_data\","
+                    + "\"entries\":[{\"threshold\":1,\"model\":{\"type\":\"model\",\"model\":\"high:a\"}}],\"fallback\":{\"type\":\"model\",\"model\":\"high:").append(i).append("\"}}}");
+            names.append(i == 0 ? "" : ",").append("{\"when\":\"n").append(i).append("\",\"model\":{\"type\":\"model\",\"model\":\"low:").append(i).append("\"}}");
+        }
+        String high = "{\"model\":{\"type\":\"select\",\"property\":\"block_state\",\"block_state_property\":\"level\",\"cases\":[" + states + "]}}";
+        String low = "{\"model\":{\"type\":\"select\",\"property\":\"custom_model_data\",\"cases\":[" + names + "]}}";
+        String metadata = "{\"pack\":{\"description\":\"\",\"min_format\":46,\"max_format\":200,\"pack_format\":46,\"supported_formats\":[46,64]},\"overlays\":{\"entries\":["
+                + "{\"directory\":\"%s\",\"min_format\":46,\"max_format\":80,\"formats\":[46,80]},{\"directory\":\"%<s_new\",\"min_format\":81,\"max_format\":200,\"formats\":[81,200]}]}}";
+        String light = "assets/minecraft/items/light.json", torch = "assets/minecraft/items/torch.json";
+        List<String> warnings = new ArrayList<>();
+        mix(warnings, Map.of("pack.mcmeta", metadata.formatted("one"), light, high, torch, high, "one/" + light, high, "one_new/" + light, high),
+                Map.of("pack.mcmeta", metadata.formatted("two"), light, low, torch, low, "two/" + light, low, "two_new/" + light, low), Map.of(light, low));
+        List<String> said = warnings.stream().filter(line -> line.contains("too large")).toList();
+        assertEquals(2, said.size(), warnings::toString);
+        assertTrue(said.get(0).startsWith("Resource pack pack1 is merged without its " + light + ", " + torch + ":"), said::toString);
+        assertTrue(said.get(1).startsWith("Resource pack pack2 is merged without its " + light + ":"), said::toString);
+        assertTrue(said.get(0).contains("put pack1 higher in priorityOrder in config.yml"), said::toString);
+    }
+
     @Test
     void aFileNameThisSystemCannotStoreCostsOnlyThatFile() throws Exception {
         List<String> warnings = new ArrayList<>();

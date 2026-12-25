@@ -2,6 +2,7 @@ package com.magmaguy.resourcepackmanager.mixer.engine;
 
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner;
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.Cancellation;
+import com.magmaguy.resourcepackmanager.mixer.engine.internal.JsonDepth;
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.Sha1;
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.ZipUtil;
 import com.magmaguy.resourcepackmanager.mixer.optimize.SoundCompression;
@@ -45,6 +46,8 @@ import java.util.function.BooleanSupplier;
  * performed before return.</p>
  */
 public final class MixEngine {
+    /** Begins the folder a pack is unpacked to. A number and the name of the pack follow. */
+    static final String STAGE_PREFIX = ".rspm_stage_";
     /** Suffix of the second merged folder the Bedrock converter reads when packs are left out of it. */
     public static final String BEDROCK_INPUT_SUFFIX = "_bedrock_input";
     /** Suffix of the sounds-only folder the Bedrock converter reads when packs' sounds are left out of it. */
@@ -275,6 +278,7 @@ public final class MixEngine {
         checkCancelled();
         merge.sanitizeMergedModels(mergedDir);
         checkCancelled();
+        merge.reportTooLarge();
     }
 
     /**
@@ -417,7 +421,7 @@ public final class MixEngine {
         checkCancelled();
         File destination;
         boolean isDirectoryInput = pack.isDirectory();
-        String stagePrefix = String.format(java.util.Locale.ROOT, ".rspm_stage_%04d_", inputIndex);
+        String stagePrefix = String.format(java.util.Locale.ROOT, STAGE_PREFIX + "%04d_", inputIndex);
         if (isDirectoryInput) {
             destination = new File(outputDir, stagePrefix + "cluster_" + pack.getName());
         } else {
@@ -442,10 +446,13 @@ public final class MixEngine {
         } else {
             String name = pack.getName();
             if (isZipName(name)) {
-                List<String> leftOut = ZipUtil.unzip(pack, destination, cancellationRequested);
+                List<String> tooDeep = new ArrayList<>();
+                List<String> leftOut = ZipUtil.unzip(pack, destination, cancellationRequested, tooDeep);
                 if (!leftOut.isEmpty()) logger.warn("Resource pack " + name + " has " + leftOut.size() + " file(s) whose name"
-                        + " cannot be stored on this system, so they are left out: "
-                        + String.join(", ", leftOut.subList(0, Math.min(5, leftOut.size()))) + (leftOut.size() > 5 ? ", ..." : ""));
+                        + " cannot be stored on this system, so they are left out: " + MergeOperations.firstOf(leftOut));
+                if (!tooDeep.isEmpty()) logger.warn("Resource pack " + name + " has " + tooDeep.size() + " file(s) nested more"
+                        + " than " + JsonDepth.LIMIT + " levels deep, which Minecraft cannot read, so they are left out: "
+                        + MergeOperations.firstOf(tooDeep));
             } else {
                 // Non-zip, non-directory input (rare): copy verbatim into the destination.
                 copyFile(pack, new File(destination, name), true);
@@ -618,7 +625,7 @@ public final class MixEngine {
         // straight to the background cleaner.
         AsyncDirectoryCleaner.sweepTrash(outputDir);
         for (File child : sortedChildren(outputDir)) {
-            if (child.getName().startsWith(".rspm_stage_")) {
+            if (child.getName().startsWith(STAGE_PREFIX)) {
                 deleteDirectoryOffCriticalPath(child);
             }
         }
@@ -644,8 +651,7 @@ public final class MixEngine {
                     wrapped.collision("Kept (higher priority, the other pack has no custom items to combine): "
                             + targetFile.getPath());
             case KEPT_TOO_LARGE ->
-                    wrapped.warn("Two packs have so many looks for one item that they would become too large together, so only"
-                            + " the higher priority pack's are used: " + targetFile.getPath());
+                    wrapped.collision("Kept (higher priority, too large together): " + targetFile.getPath());
             case BOTH_UNREADABLE ->
                     wrapped.warn("Both JSON files unreadable during merge, skipping: " + targetFile.getPath());
             case REPLACED_UNREADABLE_TARGET ->

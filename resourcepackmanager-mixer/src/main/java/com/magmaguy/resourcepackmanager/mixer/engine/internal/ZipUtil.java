@@ -36,13 +36,14 @@ public final class ZipUtil {
     }
 
     public static void unzip(File zippedFile, File destinationUnzippedFile) throws IOException {
-        unzip(zippedFile, destinationUnzippedFile, () -> false);
+        unzip(zippedFile, destinationUnzippedFile, () -> false, null);
     }
 
     /** More than any pack a client accepts can hold; an archive that unpacks to more would only fill the disk. */
     private static final long MAX_UNPACKED_BYTES = 8L << 30;
 
     /**
+     * @param tooDeep takes the JSON files left out because of {@link JsonDepth}, or null to keep those
      * @return the entries left out because this system cannot store a file under their name: a character
      *         Windows refuses, a name that is too long, or a file and a folder of one name. No client asks for
      *         such a file.
@@ -50,7 +51,7 @@ public final class ZipUtil {
      *         disk, says nothing about the pack.
      */
     public static List<String> unzip(File zippedFile, File destinationUnzippedFile,
-                                     BooleanSupplier cancellationRequested) throws IOException {
+                                     BooleanSupplier cancellationRequested, List<String> tooDeep) throws IOException {
         List<String> leftOut = new ArrayList<>();
         long unpacked = 0L;
         byte[] buffer = new byte[8192];
@@ -96,6 +97,7 @@ public final class ZipUtil {
                     }
 
                     // Write file content
+                    JsonDepth json = tooDeep != null && JsonDepth.applies(entryName) ? new JsonDepth() : null;
                     try (java.io.InputStream inputStream = zipFile.getInputStream(zipEntry);
                          FileOutputStream fileOutputStream = new FileOutputStream(newFile)) {
                         int len;
@@ -105,7 +107,13 @@ public final class ZipUtil {
                                 throw new java.util.zip.ZipException("it unpacks to more than "
                                         + (MAX_UNPACKED_BYTES >> 30) + " GB");
                             fileOutputStream.write(buffer, 0, len);
+                            if (json != null) json.read(buffer, len);
                         }
+                    }
+                    if (json != null && json.isTooDeep()) {
+                        java.nio.file.Files.delete(newFile.toPath());
+                        tooDeep.add(entryName);
+                        continue;
                     }
                 }
                 long entryTime = zipEntry.getTime();

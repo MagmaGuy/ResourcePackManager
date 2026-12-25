@@ -39,7 +39,7 @@ final class ItemLooks {
     /**
      * How many parts of a definition may be written more than once. Where one pack goes by a state, everything the
      * other goes by is needed in each of its branches. Few files need more than a tenth of this, but three packs
-     * for one crossbow became 25 MB without a limit.
+     * for one crossbow became 25 MB without a limit. Everything that is written again counts, see {@link #count}.
      */
     private static final int MOST_COPIES = 100_000;
     private int copies;
@@ -67,9 +67,13 @@ final class ItemLooks {
 
     private JsonObject copy(JsonObject look) {
         if (look == null) return null;
-        copies += parts(look);
-        if (copies > MOST_COPIES) throw new TooLarge();
+        count(look);
         return look.deepCopy();
+    }
+
+    private void count(JsonElement copied) {
+        copies += parts(copied);
+        if (copies > MOST_COPIES) throw new TooLarge();
     }
 
     private static int parts(JsonElement look) {
@@ -98,12 +102,16 @@ final class ItemLooks {
      * answers: Minecraft's own shield and trident have one at the top, and packs put their rules below it. Choices
      * without an answer, which make the client refuse the whole file, are left out.
      */
-    private static JsonObject tidy(JsonObject look) {
+    private JsonObject tidy(JsonObject look) {
         if (look == null || !isChoice(look)) return look;
         if (look.has("transformation") && containsRule(look) && branches(look).stream().noneMatch(branch -> branch != null
                 && (branch.has("transformation") || type(branch).equals("bundle/selected_item")))) {
             JsonElement transformation = look.remove("transformation");
-            for (JsonObject branch : branches(look)) if (branch != null) branch.add("transformation", transformation.deepCopy());
+            for (JsonObject branch : branches(look)) {
+                if (branch == null) continue;
+                count(transformation);
+                branch.add("transformation", transformation.deepCopy());
+            }
         }
         String answers = answerList(look);
         if (answers != null && list(look, answers).isEmpty() && look.has("fallback") && !look.has("transformation"))
@@ -167,15 +175,15 @@ final class ItemLooks {
     }
 
     /** Without a look for items that no rule knows, the client draws the purple and black one. */
-    private static void fillGaps(JsonObject rules, JsonObject look) {
+    private void fillGaps(JsonObject rules, JsonObject look) {
         if (rules == null || !hasRules(rules)) return;
         if (isRule(rules) && !isGate(rules)) {
-            if (plain(rules) == null) setPlain(rules, look);
+            if (plain(rules) == null) setPlain(rules, copy(look));
             else fillGaps(plain(rules), look);
             return;
         }
         for (JsonObject branch : branches(rules)) fillGaps(branch, look);
-        if (!type(rules).equals("condition") && !rules.has("fallback")) rules.add("fallback", look);
+        if (!type(rules).equals("condition") && !rules.has("fallback")) rules.add("fallback", copy(look));
     }
 
     /** The numbers that {@code rules} has an answer for somewhere, when asked the question of {@code range}. */
@@ -223,6 +231,8 @@ final class ItemLooks {
         if (rules == null || !hasRules(rules)) return copy(look);
         if (isRule(rules) && !isGate(rules)) {
             setPlain(rules, before(plain(rules), look));
+            // An answer of which nothing was left by "without".
+            changeBranches(rules, (branch, known) -> branch == null ? copy(look) : branch);
             return rules;
         }
         changeBranches(rules, (branch, known) -> before(branch, given(copy(look), rules, known)));
@@ -230,7 +240,7 @@ final class ItemLooks {
     }
 
     /** Both packs ask the same question, so their answers go into one list. The higher priority one wins a conflict. */
-    private static void joinAnswers(JsonObject higher, JsonObject lower, boolean rule) {
+    private void joinAnswers(JsonObject higher, JsonObject lower, boolean rule) {
         if (type(higher).equals("range_dispatch")) {
             // Numbers of a pack in between, which had other questions first.
             TreeSet<Double> furtherDown = new TreeSet<>();
@@ -289,21 +299,24 @@ final class ItemLooks {
     /** Changes every look a choice can lead to, also the one for a state the pack does not name. */
     private static void changeBranches(JsonObject choice, BiFunction<JsonObject, Known, JsonObject> change) {
         if (type(choice).equals("condition")) {
-            for (String branch : List.of("on_true", "on_false")) if (choice.has(branch))
-                choice.add(branch, change.apply(model(choice, branch), new Known(Set.of(branch.substring(3)), true, null)));
+            for (String branch : List.of("on_true", "on_false"))
+                put(choice, branch, change.apply(model(choice, branch), new Known(Set.of(branch.substring(3)), true, null)));
             return;
         }
         boolean numbers = type(choice).equals("range_dispatch");
         TreeSet<Double> steps = steps(choice);
-        for (JsonElement answer : list(choice, answerList(choice))) {
-            JsonObject look = change.apply(model(answer.getAsJsonObject(), "model"), numbers
-                    ? new Known(null, false, reach(steps, threshold(answer))) : new Known(values(choice, answer), true, null));
-            if (look != null) answer.getAsJsonObject().add("model", look);
-        }
-        JsonObject look = change.apply(model(choice, "fallback"), numbers
+        for (JsonElement answer : list(choice, answerList(choice)))
+            put(answer.getAsJsonObject(), "model", change.apply(model(answer.getAsJsonObject(), "model"), numbers
+                    ? new Known(null, false, reach(steps, threshold(answer))) : new Known(values(choice, answer), true, null)));
+        put(choice, "fallback", change.apply(model(choice, "fallback"), numbers
                 ? new Known(null, false, new double[]{Double.NEGATIVE_INFINITY, steps.isEmpty() ? Double.POSITIVE_INFINITY : steps.first()})
-                : new Known(named(choice), false, null));
-        if (look != null) choice.add("fallback", look);
+                : new Known(named(choice), false, null)));
+    }
+
+    /** A look that is null is left out. */
+    private static void put(JsonObject owner, String key, JsonObject look) {
+        if (look == null) owner.remove(key);
+        else owner.add(key, look);
     }
 
     private static Set<String> named(JsonObject select) {
@@ -351,7 +364,13 @@ final class ItemLooks {
             if (first != null && (possible.size() == 1 || !isRule(look) && possible.stream().allMatch(first::equals)))
                 return given(first, choice, known);
         }
+        JsonObject asked = isGate(look) ? model(look, "on_true").deepCopy() : null;
         changeBranches(look, (branch, own) -> given(branch, choice, known));
+        // Every answer it leads to is taken. The question alone would look like an answer of its own then.
+        if (asked != null && !isGate(look)) {
+            if (model(look, "on_true").equals(model(look, "on_false"))) return model(look, "on_false");
+            look.add("on_true", asked);
+        }
         return look;
     }
 
@@ -366,8 +385,9 @@ final class ItemLooks {
     private static JsonObject without(JsonObject look, Set<String> kinds) {
         if (look == null || !hasRules(look)) return look;
         if (isRule(look) && kinds.contains(kind(look))) return without(plain(look), kinds);
+        boolean gate = isGate(look);
         changeBranches(look, (branch, known) -> without(branch, kinds));
-        return look;
+        return gate && !isGate(look) ? plain(look) : look;
     }
 
     private static void collectKinds(JsonElement part, Set<String> kinds) {
@@ -461,11 +481,13 @@ final class ItemLooks {
         return parameters;
     }
 
-    private static void addCases(Map<String, JsonElement> cases, JsonObject select) {
+    private void addCases(Map<String, JsonElement> cases, JsonObject select) {
         for (JsonElement element : list(select, "cases")) {
             JsonObject definition = element.getAsJsonObject();
-            for (JsonElement value : when(definition)) {
-                JsonObject scalarCase = definition.deepCopy();
+            Iterable<JsonElement> values = when(definition);
+            JsonObject scalarCase = null;
+            for (JsonElement value : values) {
+                scalarCase = scalarCase == null ? definition : copy(scalarCase);
                 scalarCase.add("when", value);
                 cases.put(spelled(value, hasIds(select)), scalarCase);
             }

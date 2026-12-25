@@ -2,6 +2,7 @@ package com.magmaguy.resourcepackmanager.mixer.engine;
 
 import com.google.gson.*;
 import com.google.gson.stream.JsonReader;
+import com.magmaguy.resourcepackmanager.mixer.engine.internal.JsonDepth;
 
 import java.io.File;
 import java.io.FileReader;
@@ -12,10 +13,13 @@ import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 public final class MergeOperations {
     private static final int LAST_PRE_MINOR_CLIENT_PACK_FORMAT = 64;
@@ -24,6 +28,40 @@ public final class MergeOperations {
 
     public MergeOperations(MixerLogger logger) {
         this.logger = logger;
+    }
+
+    /** Files of a pack that found no room next to those of the packs above it, by the name of the pack. */
+    private final Map<String, Set<String>> tooLarge = new LinkedHashMap<>();
+
+    /** Says once for each pack what was left out of it, whichever of its overlay folders that was in. */
+    void reportTooLarge() {
+        tooLarge.forEach((pack, files) -> logger.warn("Resource pack " + pack + " is merged without its " + firstOf(files)
+                + ": together with what the packs above it have for the same items, that would become too large. If these"
+                + " items matter more, put " + pack + " higher in priorityOrder in config.yml."));
+        tooLarge.clear();
+    }
+
+    static String firstOf(Collection<String> names) {
+        return names.stream().limit(5).collect(java.util.stream.Collectors.joining(", ")) + (names.size() > 5 ? ", ..." : "");
+    }
+
+    /** The name of the pack that a staged file came from, or null for a file from elsewhere. */
+    private static String packOf(File file) {
+        for (File folder = file; folder != null; folder = folder.getParentFile())
+            if (folder.getName().startsWith(MixEngine.STAGE_PREFIX))
+                return folder.getName().substring(MixEngine.STAGE_PREFIX.length()).replaceFirst("^\\d+_(cluster_)?", "");
+        return null;
+    }
+
+    private static String shownPath(File file) {
+        String path = pathInPack(file);
+        return path.startsWith("/assets/") ? path.substring(1) : path;
+    }
+
+    private CollisionOutcome keptTooLarge(File sourceFile) {
+        String pack = packOf(sourceFile);
+        if (pack != null) tooLarge.computeIfAbsent(pack, name -> new TreeSet<>()).add(shownPath(sourceFile));
+        return CollisionOutcome.KEPT_TOO_LARGE;
     }
 
     /**
@@ -80,12 +118,15 @@ public final class MergeOperations {
             mergedJson = this.join(json1, json2, targetFile);
         } catch (RuntimeException malformed) {
             // A list or number where another kind of value belongs. That must not stop the other packs.
-            logger.warn("Could not join " + sourceFile.getPath() + " with the same file of a higher priority pack, so its"
-                    + " entries are left out. One of the two holds a value of the wrong kind: " + malformed.getMessage());
+            String pack = packOf(sourceFile);
+            logger.warn("Could not join " + (pack == null ? sourceFile.getPath() : shownPath(sourceFile) + " of resource pack " + pack)
+                    + " with the same file of a higher priority pack, so its entries are left out. One of the two holds a value of the wrong kind: " + malformed.getMessage());
             return CollisionOutcome.KEPT_SOURCE_UNREADABLE;
+        } catch (StackOverflowError tooDeep) {
+            return keptTooLarge(sourceFile);
         }
 
-        if (mergedJson == null) return CollisionOutcome.KEPT_TOO_LARGE;
+        if (mergedJson == null || JsonDepth.isTooDeep(mergedJson)) return keptTooLarge(sourceFile);
         if (mergedJson.equals(before)) return CollisionOutcome.KEPT_NOTHING_TO_ADD;
 
         try (Writer writer = new BufferedWriter(new FileWriter(targetFile), 1 << 16)) {
@@ -124,15 +165,20 @@ public final class MergeOperations {
         return mergedJson;
     }
 
+    private static JsonObject shallow(JsonObject json) {
+        if (JsonDepth.isTooDeep(json)) throw new JsonParseException("too deep");
+        return json;
+    }
+
     JsonObject readJsonFile(File file) {
         try (FileReader reader = new FileReader(file)) {
-            return JsonParser.parseReader(reader).getAsJsonObject();
+            return shallow(JsonParser.parseReader(reader).getAsJsonObject());
         } catch (Exception e) {
             logger.warn("Malformed JSON: " + file.getAbsolutePath());
             try (FileReader reader = new FileReader(file);
                  JsonReader jsonReader = new JsonReader(reader)) {
                 jsonReader.setStrictness(Strictness.LENIENT);
-                return JsonParser.parseReader(jsonReader).getAsJsonObject();
+                return shallow(JsonParser.parseReader(jsonReader).getAsJsonObject());
             } catch (Exception ex) {
                 logger.warn("Unreadable JSON: " + file.getAbsolutePath());
                 return null;
