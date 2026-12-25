@@ -27,12 +27,18 @@ public final class ServerChannelInjector {
      * false when it already did or the listener is closed
      */
     public static boolean inject(Channel listener, GamePortPackService service) {
+        if (!injectWithoutWaiting(listener, service)) return false;
+        awaitAttached(listener);
+        return true;
+    }
+
+    /** As {@link #inject}, for a caller holding a lock that the listener's own thread may need. */
+    public static boolean injectWithoutWaiting(Channel listener, GamePortPackService service) {
         if (listener == null || service == null || !listener.isOpen()) return false;
         ChannelPipeline pipeline = listener.pipeline();
         if (pipeline.get(ACCEPTOR_NAME) != null) return false;
         try {
             pipeline.addFirst(ACCEPTOR_NAME, new Acceptor(service));
-            awaitAttached(listener);
             return true;
         } catch (RuntimeException raced) {
             return false;
@@ -46,7 +52,11 @@ public final class ServerChannelInjector {
      */
     private static void awaitAttached(Channel listener) {
         if (listener.eventLoop().inEventLoop()) return;
-        listener.eventLoop().submit(() -> { }).awaitUninterruptibly(1_000L);
+        try {
+            listener.eventLoop().submit(() -> { }).awaitUninterruptibly(1_000L);
+        } catch (java.util.concurrent.RejectedExecutionException closing) {
+            // Nothing is accepted any more.
+        }
     }
 
     /** Stops handing new connections of this listener to the service. */

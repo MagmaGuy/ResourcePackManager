@@ -158,7 +158,7 @@ public final class BungeeJavaDeliveryListener implements Listener {
             List<Channel> listeners = listenerChannels();
             lastReadFailure = null;
             for (Channel listener : listeners) {
-                if (ServerChannelInjector.inject(listener, service)) {
+                if (ServerChannelInjector.injectWithoutWaiting(listener, service)) {
                     synchronized (attached) {
                         attached.add(listener);
                     }
