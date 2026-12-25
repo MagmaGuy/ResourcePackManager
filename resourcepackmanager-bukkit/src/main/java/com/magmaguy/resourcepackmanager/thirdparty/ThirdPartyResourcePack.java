@@ -749,6 +749,8 @@ public class ThirdPartyResourcePack {
             mixerResourcePack = null;
             return false;
         }
+        // The first pack wins a clash. Linux lists a folder in no particular order.
+        java.util.Arrays.sort(clusterContents);
 
         File mixerDir = new File(ResourcePackManager.plugin.getDataFolder().toString() + File.separatorChar + "mixer");
         if (!mixerDir.exists()) mixerDir.mkdir();
@@ -1062,6 +1064,11 @@ public class ThirdPartyResourcePack {
         }
     }
 
+    /** What a staged copy was made from and how. The number goes up when several packs are joined differently. */
+    private String stagingIdentity() throws IOException {
+        return (cluster ? "stage-v3" : "stage-v2") + "|cluster=" + cluster + "|" + directoryContentFingerprint();
+    }
+
     private boolean stageSource() {
         if (!isEnabled) return true;
         if (localPath != null && !file.exists()) {
@@ -1070,7 +1077,7 @@ public class ThirdPartyResourcePack {
         }
         if (file != null && file.isDirectory()) {
             try {
-                String sourceFingerprint = "stage-v2|cluster=" + cluster + "|" + directoryContentFingerprint();
+                String sourceFingerprint = stagingIdentity();
                 if (stagedSourceFingerprint == null) readStagedSourceIdentity();
                 if (sourceFingerprint.equals(stagedSourceFingerprint) && stagedArchiveFingerprint != null
                         && stagedArchiveFingerprint.equals(getSHA1(getTarget().toFile()))) {
@@ -1079,7 +1086,7 @@ public class ThirdPartyResourcePack {
                 }
                 boolean staged = cluster ? processCluster() : process();
                 if (!staged) return false;
-                if (!sourceFingerprint.equals("stage-v2|cluster=" + cluster + "|" + directoryContentFingerprint())) {
+                if (!sourceFingerprint.equals(stagingIdentity())) {
                     throw new IOException("Resource pack source changed while staging " + file);
                 }
                 stagedSourceFingerprint = sourceFingerprint;
