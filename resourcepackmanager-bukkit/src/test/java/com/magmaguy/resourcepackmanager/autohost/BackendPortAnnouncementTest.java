@@ -116,6 +116,7 @@ final class BackendPortAnnouncementTest {
         set(DefaultConfig.class, "selfHostExternalHost", "");
         set(DefaultConfig.class, "selfHostPort", -1);
         set(DefaultConfig.class, "selfHostExternalUrl", "");
+        set(DefaultConfig.class, "networkHttpOffset", 1);
         hosterOverride.close();
         hoster.stop(0);
         if (previousRelay != null) System.setProperty(MagmaguyRspClient.DISABLE_REMOTE_RELAY_PROPERTY, previousRelay);
@@ -197,6 +198,19 @@ final class BackendPortAnnouncementTest {
         set(DefaultConfig.class, "remoteHosting", true);
         set(DefaultConfig.class, "endpointRegistry", false);
         assertTrue(String.join(" ", AutoHost.unknownPortAdvice(25999, 25565)).contains("because endpointRegistry is false"));
+    }
+
+    @Test
+    void theConsoleSaysThatTheProxyNeedsTheSameOffset() throws Exception {
+        set(DefaultConfig.class, "networkHttpOffset", 3);
+        assertNull(AutoHost.unknownPortAdvice(25568, 25565), "registered when the proxy needs it");
+        set(DefaultConfig.class, "remoteHosting", false);
+        String advice = String.join(" ", AutoHost.unknownPortAdvice(25568, 25565));
+        assertTrue(advice.contains("25568") && advice.contains("network-http-offset-v2") && advice.contains(" 3")
+                && advice.contains("because remoteHosting is false"), advice);
+        // The value both sides start with needs no word.
+        set(DefaultConfig.class, "networkHttpOffset", 1);
+        assertNull(AutoHost.unknownPortAdvice(25566, 25565));
     }
 
     private PackHttpServer startPackServer() throws Exception {

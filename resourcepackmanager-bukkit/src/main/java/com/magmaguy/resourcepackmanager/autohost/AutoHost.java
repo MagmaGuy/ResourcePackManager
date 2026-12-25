@@ -132,6 +132,8 @@ public class AutoHost {
     private static volatile boolean done = false;
 
     private static BukkitTask keepAlive = null;
+    /** What networkHttpOffset-v2 and the proxy's network-http-offset-v2 are until someone changes them. */
+    private static final int DEFAULT_NETWORK_HTTP_OFFSET = 1;
     @Getter
     private static String rspUUID = null;
     private static boolean firstUpload = true;
@@ -2442,8 +2444,11 @@ public class AutoHost {
                     + " (serving /rspm.zip, " + PackHttpServer.BEDROCK_PACK_PATH
                     + ", " + PackHttpServer.GEYSER_MAPPINGS_PATH + ", and protected "
                     + PackHttpServer.EXECUTABLE_UPDATE_PATH + ")");
-            List<String> advice = unknownPortAdvice(server.port(), Bukkit.getServer().getPort());
-            if (advice != null) advice.forEach(Logger::warn);
+            int minecraftPort = Bukkit.getServer().getPort();
+            List<String> advice = unknownPortAdvice(server.port(), minecraftPort);
+            // A port that follows the offset is fine as long as the proxy has the same one.
+            if (advice != null) advice.forEach(server.port() == minecraftPort + DefaultConfig.getNetworkHttpOffset()
+                    ? Logger::info : Logger::warn);
             // The existing relay task registers the port on its first asynchronous tick.
             // Never hold initialize/shutdown's monitor across the HTTP request.
         } catch (IOException e) {
@@ -2707,12 +2712,20 @@ public class AutoHost {
     }
 
     /**
-     * What to do when the proxy has no way to learn this backend's pack port, or {@code null} when it has one:
-     * the port follows the offset, or it is registered with magmaguy.com.
+     * What to do when the proxy may have no way to learn this backend's pack port, or {@code null} when it has
+     * one: the port is registered with magmaguy.com, or follows the offset that both sides start with. The proxy's
+     * own offset is not known here, so another one is named for the admin to compare.
      */
     static List<String> unknownPortAdvice(int port, int minecraftPort) {
-        if (port == minecraftPort + DefaultConfig.getNetworkHttpOffset()) return null;
         if (DefaultConfig.isRemoteHosting() && DefaultConfig.isEndpointRegistry()) return null;
+        int offset = DefaultConfig.getNetworkHttpOffset();
+        if (port == minecraftPort + offset) {
+            if (offset == DEFAULT_NETWORK_HTTP_OFFSET) return null;
+            return List.of("The proxy finds this server's pack port " + port + " only when network-http-offset-v2 in "
+                    + "the proxy's config is " + offset + " too, like networkHttpOffset-v2 here. The port is not "
+                    + "registered with magmaguy.com because "
+                    + (DefaultConfig.isRemoteHosting() ? "endpointRegistry" : "remoteHosting") + " is false.");
+        }
         return List.of("The proxy does not know this server's pack port " + port + ", so players who join through "
                         + "the proxy may not get this server's resource pack. The port is not registered with "
                         + "magmaguy.com because " + (DefaultConfig.isRemoteHosting() ? "endpointRegistry" : "remoteHosting")
