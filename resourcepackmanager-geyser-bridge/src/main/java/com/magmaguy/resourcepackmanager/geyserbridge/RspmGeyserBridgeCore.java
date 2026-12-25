@@ -365,45 +365,10 @@ public class RspmGeyserBridgeCore {
                 return DEFINITIONS.size();
             }
 
-            int loaded = 0;
-            try (ZipFile zipFile = new ZipFile(packPath.toFile())) {
-                ControllerPropertyIndex controllers = new ControllerPropertyIndex();
-                Enumeration<? extends ZipEntry> controllerEntries = zipFile.entries();
-                while (controllerEntries.hasMoreElements()) {
-                    ZipEntry entry = controllerEntries.nextElement();
-                    String name = entry.getName();
-                    if (entry.isDirectory() || !name.endsWith(".json")
-                            || !(name.startsWith("animation_controllers/") || name.startsWith("render_controllers/"))) {
-                        continue;
-                    }
-                    try {
-                        controllers.addControllerFile(readZipEntry(zipFile, entry));
-                    } catch (RuntimeException unreadable) {
-                        // One malformed controller must not hide every other entity's properties.
-                    }
-                }
-
-                Enumeration<? extends ZipEntry> entries = zipFile.entries();
-                while (entries.hasMoreElements()) {
-                    ZipEntry entry = entries.nextElement();
-                    if (entry.isDirectory()
-                            || !entry.getName().startsWith("entity/")
-                            || !entry.getName().endsWith(".entity.json")) {
-                        continue;
-                    }
-
-                    String identifier = readClientEntityIdentifier(zipFile, entry);
-                    if (identifier == null || identifier.isBlank()) {
-                        continue;
-                    }
-
-                    BridgeEntityDefinition definition = new BridgeEntityDefinition(
-                            identifier, 1.0f, 2.0f, readPropertyDefinitions(zipFile, entry, controllers));
-                    BridgeEntityDefinition merged = mergeDefinition(DEFINITIONS.get(identifier), definition);
-                    DEFINITIONS.put(identifier, merged);
-                    loaded++;
-                }
-            }
+            Map<String, BridgeEntityDefinition> definitions = readEntityDefinitions(packPath);
+            definitions.forEach((identifier, definition) ->
+                    DEFINITIONS.put(identifier, mergeDefinition(DEFINITIONS.get(identifier), definition)));
+            int loaded = definitions.size();
 
             preloadedPackSignature = signature;
             if (loaded > 0) {
@@ -422,6 +387,51 @@ public class RspmGeyserBridgeCore {
             }
             return 0;
         }
+    }
+
+    /** Every custom entity the pack defines. A file that cannot be read is named and costs only its own mob. */
+    Map<String, BridgeEntityDefinition> readEntityDefinitions(Path packPath) throws Exception {
+        Map<String, BridgeEntityDefinition> definitions = new LinkedHashMap<>();
+        try (ZipFile zipFile = new ZipFile(packPath.toFile())) {
+            ControllerPropertyIndex controllers = new ControllerPropertyIndex();
+            Enumeration<? extends ZipEntry> controllerEntries = zipFile.entries();
+            while (controllerEntries.hasMoreElements()) {
+                ZipEntry entry = controllerEntries.nextElement();
+                String name = entry.getName();
+                if (entry.isDirectory() || !name.endsWith(".json")
+                        || !(name.startsWith("animation_controllers/") || name.startsWith("render_controllers/"))) {
+                    continue;
+                }
+                try {
+                    controllers.addControllerFile(readZipEntry(zipFile, entry));
+                } catch (RuntimeException unreadable) {
+                    // One malformed controller must not hide every other entity's properties.
+                }
+            }
+
+            Enumeration<? extends ZipEntry> entries = zipFile.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                if (entry.isDirectory()
+                        || !entry.getName().startsWith("entity/")
+                        || !entry.getName().endsWith(".entity.json")) {
+                    continue;
+                }
+                try {
+                    String identifier = readClientEntityIdentifier(zipFile, entry);
+                    if (identifier == null || identifier.isBlank()) {
+                        continue;
+                    }
+                    BridgeEntityDefinition definition = new BridgeEntityDefinition(
+                            identifier, 1.0f, 2.0f, readPropertyDefinitions(zipFile, entry, controllers));
+                    definitions.merge(identifier, definition, this::mergeDefinition);
+                } catch (Exception unreadable) {
+                    logger().warning("Could not read " + entry.getName() + " in " + packPath
+                            + ", so Bedrock players do not see this custom mob: " + unreadable.getMessage());
+                }
+            }
+        }
+        return definitions;
     }
 
     private Path findBedrockPackPath() {

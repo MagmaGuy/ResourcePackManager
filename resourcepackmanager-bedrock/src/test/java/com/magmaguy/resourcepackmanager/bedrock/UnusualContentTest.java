@@ -93,6 +93,29 @@ class UnusualContentTest {
         assertEquals(2, icons.size());
     }
 
+    /** Another plugin's own Bedrock files, with everything wrong that can be. */
+    @Test
+    void aBadBundleFileCostsOnlyItself() throws Exception {
+        newPack();
+        item("glass");
+        String good = "{\"minecraft:client_entity\":{\"description\":{\"identifier\":\"%s\"}}}";
+        write("assets/one/rspm_bedrock_pack/entity/good.entity.json", good.formatted("one:good"));
+        write("assets/one/rspm_bedrock_pack/entity/cut.entity.json", "{\"minecraft:client_entity\":{");
+        write("assets/one/rspm_bedrock_pack/entity/shared.entity.json", good.formatted("one:shared"));
+        write("assets/two/rspm_bedrock_pack/entity/shared.entity.json", good.formatted("two:shared"));
+        // A path Geyser would warn about, which makes the importer rewrite the references of the whole bundle.
+        write("assets/one/rspm_bedrock_pack/entity/" + "l".repeat(80) + ".entity.json", good.formatted("one:long"));
+        assertTrue(convert(), warnings::toString);
+        assertEquals(List.of("test:glass"), mapped());
+        try (var zip = new java.util.zip.ZipFile(new File(out, BedrockConversion.BEDROCK_PACK_NAME + ".zip"))) {
+            assertTrue(zip.getEntry("entity/good.entity.json") != null);
+            assertNull(zip.getEntry("entity/cut.entity.json"));
+            assertTrue(new String(zip.getInputStream(zip.getEntry("entity/shared.entity.json")).readAllBytes()).contains("one:shared"));
+        }
+        assertEquals(1, warnings.stream().filter(line -> line.contains("cut.entity.json")).count(), warnings::toString);
+        assertEquals(1, warnings.stream().filter(line -> line.contains("shared.entity.json") && line.contains("two")).count(), warnings::toString);
+    }
+
     @Test
     void thePlainFishingRodStaysBedrocksOwn() throws Exception {
         newPack();
