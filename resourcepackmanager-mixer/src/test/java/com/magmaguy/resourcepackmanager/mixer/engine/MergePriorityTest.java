@@ -31,6 +31,7 @@ class MergePriorityTest {
 
     @TempDir
     Path root;
+    private String extension = ".zip";
 
     @Test
     void theHigherPriorityPackDrawsACharacterBothPacksUse() throws Exception {
@@ -180,6 +181,15 @@ class MergePriorityTest {
         return models;
     }
 
+    @Test
+    void aPackWhoseNameEndsInCapitalsIsMerged() throws Exception {
+        extension = ".ZIP";
+        Path merged = mix(Map.of("assets/high/textures/a.png", "high"), Map.of("assets/low/textures/a.png", "low"));
+        assertTrue(Files.exists(merged.resolve("assets/high/textures/a.png")));
+        assertTrue(Files.exists(merged.resolve("assets/low/textures/a.png")));
+        assertFalse(Files.exists(merged.resolve("pack0.ZIP")));
+    }
+
     /** Mixes packs given from the highest priority to the lowest and returns the merged folder. */
     @SafeVarargs
     private Path mix(Map<String, String>... packs) throws Exception {
@@ -191,7 +201,7 @@ class MergePriorityTest {
         Path run = Files.createTempDirectory(root, "run");
         List<java.io.File> inputs = new ArrayList<>();
         for (Map<String, String> pack : packs) {
-            Path zip = run.resolve("pack" + inputs.size() + ".zip");
+            Path zip = run.resolve("pack" + inputs.size() + extension);
             Map<String, String> files = new LinkedHashMap<>(pack);
             files.putIfAbsent("pack.mcmeta", "{\"pack\":{\"description\":\"\",\"min_format\":15,\"max_format\":200,"
                     + "\"pack_format\":15,\"supported_formats\":[15,64]}}");

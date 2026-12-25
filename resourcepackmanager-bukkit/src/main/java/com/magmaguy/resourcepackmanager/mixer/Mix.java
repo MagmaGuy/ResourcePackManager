@@ -743,7 +743,7 @@ public class Mix {
         File[] mixerContents = mixerFolder.listFiles();
         if (mixerContents != null) {
             for (File file : mixerContents) {
-                if (file.isDirectory() || !file.getName().endsWith(".zip")
+                if (file.isDirectory() || !MixEngine.isZipName(file.getName())
                         || ThirdPartyResourcePack.isUnfinishedCopy(file.getName())) continue;
                 if (ThirdPartyResourcePack.isConfigurationExcludedMixerEntry(file.getName())) continue;
                 if (configuredExcludedEntries.contains(

@@ -423,7 +423,7 @@ public final class MixEngine {
             // Strip the .zip suffix if present so the staged folder name matches the
             // pack name (callers may pass non-zip files; treat them as raw copies).
             String name = pack.getName();
-            String staged = name.endsWith(".zip") ? name.substring(0, name.length() - 4) : name;
+            String staged = isZipName(name) ? name.substring(0, name.length() - 4) : name;
             destination = new File(outputDir, stagePrefix + staged);
         }
 
@@ -440,7 +440,7 @@ public final class MixEngine {
             recursivelyCopyDirectoryRaw(pack, destination);
         } else {
             String name = pack.getName();
-            if (name.endsWith(".zip")) {
+            if (isZipName(name)) {
                 List<String> leftOut = ZipUtil.unzip(pack, destination, cancellationRequested);
                 if (!leftOut.isEmpty()) logger.warn("Resource pack " + name + " has " + leftOut.size() + " file(s) whose name"
                         + " cannot be stored on this system, so they are left out: "
@@ -452,6 +452,11 @@ public final class MixEngine {
         }
         checkCancelled();
         return destination;
+    }
+
+    /** Whether a file is named like a pack. Windows shows PACK.ZIP and pack.zip as the same kind of file. */
+    public static boolean isZipName(String name) {
+        return name.toLowerCase(java.util.Locale.ROOT).endsWith(".zip");
     }
 
     /** Refuses a pack that would stop the merge of all packs later, where nothing says any more which one it was. */
