@@ -129,19 +129,11 @@ public class DefaultConfig extends ConfigurationFile {
             return false;
         }
 
-        boolean previousConfigValue = instance.fileConfiguration.getBoolean(
-                "verboseLogging", verboseLogging);
-        instance.fileConfiguration.set("verboseLogging", enabled);
-        try {
-            instance.fileConfiguration.save(instance.file);
-            verboseLogging = enabled;
-            return true;
-        } catch (Exception exception) {
-            instance.fileConfiguration.set("verboseLogging", previousConfigValue);
-            Logger.warn("Failed to save verboseLogging to RSPM's config.yml: "
-                    + exception.getMessage());
-            return false;
-        }
+        // Changes this one value in the file as it is now, so an edit the admin made since the last reload stays.
+        if (!com.magmaguy.magmacore.config.ConfigurationEngine.writeValue(
+                enabled, instance.file, instance.fileConfiguration, "verboseLogging")) return false;
+        verboseLogging = enabled;
+        return true;
     }
 
     /**

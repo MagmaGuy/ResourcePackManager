@@ -27,6 +27,8 @@ public final class StandInServer implements AutoCloseable {
     public final List<String> warnings = new CopyOnWriteArrayList<>();
     public final Deque<Runnable> asyncTasks = new ArrayDeque<>();
     public Runnable asyncTimer;
+    /** How often the plugin was disabled. */
+    public static int disabled;
 
     public StandInServer(File dataFolder) throws ReflectiveOperationException {
         Logger logger = Logger.getAnonymousLogger();
@@ -80,6 +82,11 @@ public final class StandInServer implements AutoCloseable {
         @SuppressWarnings("deprecation")
         private TestPlugin(JavaPluginLoader loader, File dataFolder) {
             super(loader, new PluginDescriptionFile("ResourcePackManager", "test", "test"), dataFolder, dataFolder);
+        }
+
+        @Override
+        public void onDisable() {
+            disabled++;
         }
     }
 }
