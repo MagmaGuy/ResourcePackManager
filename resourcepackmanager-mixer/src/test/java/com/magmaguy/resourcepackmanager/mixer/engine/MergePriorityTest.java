@@ -190,6 +190,16 @@ class MergePriorityTest {
         assertFalse(Files.exists(merged.resolve("pack0.ZIP")));
     }
 
+    @Test
+    void theFolderTheServerIsInDoesNotDecideHowFilesAreJoined() throws Exception {
+        root = Files.createDirectories(root.resolve("lang").resolve("server"));
+        String model = "assets/shared/models/block/a.json";
+        Path merged = mix(Map.of(model, "{\"textures\":{\"0\":\"high:a\"}}"),
+                Map.of(model, "{\"textures\":{\"1\":\"low:a\"},\"elements\":[{\"from\":[0,0,0],\"to\":[1,1,1]}]}"));
+        assertFalse(json(merged, model).has("elements"), "the higher priority model is used as it is");
+        assertFalse(json(merged, model).getAsJsonObject("textures").has("1"));
+    }
+
     /** Mixes packs given from the highest priority to the lowest and returns the merged folder. */
     @SafeVarargs
     private Path mix(Map<String, String>... packs) throws Exception {

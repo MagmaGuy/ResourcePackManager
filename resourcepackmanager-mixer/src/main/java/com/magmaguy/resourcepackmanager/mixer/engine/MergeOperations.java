@@ -143,6 +143,8 @@ public final class MergeOperations {
      */
     boolean isMergeableJsonFile(File file) {
         String path = file.getPath().replace("\\", "/");
+        // Only the path inside the pack counts. The server may be in a folder called "lang" itself.
+        path = path.substring(Math.max(0, path.lastIndexOf("/assets/")));
         String fileName = file.getName();
 
         // sounds.json files should be merged
