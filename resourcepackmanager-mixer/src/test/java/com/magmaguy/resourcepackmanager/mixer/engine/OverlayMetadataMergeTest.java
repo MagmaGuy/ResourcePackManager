@@ -325,7 +325,8 @@ class OverlayMetadataMergeTest {
     }
 
     @Test
-    void unrepresentableOverlayStopsPublication(@TempDir Path tempDir) throws Exception {
+    void aPackTheClientWouldRefuseGoesWithoutItsOverlays(@TempDir Path tempDir) throws Exception {
+        // Half a range: Minecraft 26.4 cannot read it and refuses the whole pack.
         Path invalidPack = createPack(tempDir.resolve("invalid.zip"), """
                 {
                   "pack": {"pack_format": 75},
@@ -340,9 +341,9 @@ class OverlayMetadataMergeTest {
         RecordingLogger logger = new RecordingLogger();
 
         MixOutput output = runMix(tempDir, logger, invalidPack);
-        JsonObject entry = overlayEntry(readJson(output.mergedDir().toPath().resolve("pack.mcmeta")),
-                "broken_assets");
-        assertTrue(entry.getAsJsonObject("formats").has("min_inclusive"));
+        assertFalse(readJson(output.mergedDir().toPath().resolve("pack.mcmeta")).has("overlays"));
+        assertTrue(logger.warnings.stream().anyMatch(line -> line.contains("invalid.zip") && line.contains("broken_assets")),
+                logger.warnings.toString());
     }
 
     private static MixOutput runMix(Path tempDir, RecordingLogger logger, Path... packs) throws Exception {

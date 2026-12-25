@@ -829,6 +829,56 @@ public final class MergeOperations {
         }
     }
 
+    /**
+     * Minecraft refuses a whole pack over one overlay entry it cannot read, or over a feature it does not
+     * know. In the merged pack that would take the content of every plugin from every player, so a pack with
+     * such an entry goes without its overlays. Features are only switched on by data packs.
+     */
+    void leaveOutWhatTheClientRefuses(File packRoot, String packName) throws IOException {
+        File packMcmeta = new File(packRoot, "pack.mcmeta");
+        JsonObject content = packMcmeta.isFile() ? readJsonFile(packMcmeta) : null;
+        if (content == null) return;
+        boolean changed = content.remove("features") != null;
+        if (content.get("overlays") instanceof JsonObject overlays && overlays.get("entries") instanceof JsonArray entries) {
+            for (JsonElement entry : entries) {
+                if (isReadableOverlay(entry)) continue;
+                logger.warn("Resource pack " + packName + " is merged without its overlays. Minecraft refuses a pack that has"
+                        + " this entry in the overlays of its pack.mcmeta: " + entry);
+                content.remove("overlays");
+                changed = true;
+                break;
+            }
+        }
+        if (changed) writeJsonAtomically(packMcmeta, content);
+    }
+
+    private boolean isReadableOverlay(JsonElement element) {
+        if (!(element instanceof JsonObject entry) || !(entry.get("directory") instanceof JsonPrimitive directory)
+                || !directory.isString() || !directory.getAsString().matches("[-_a-zA-Z0-9.]+")) return false;
+        PackFormat min = readFormatBound(entry.get("min_format"), false);
+        PackFormat max = readFormatBound(entry.get("max_format"), true);
+        if (entry.has("min_format") && min == null || entry.has("max_format") && max == null
+                || min != null && max != null && min.compareTo(max) > 0) return false;
+        return !entry.has("formats") || isReadableRange(entry.get("formats"));
+    }
+
+    private boolean isReadableRange(JsonElement formats) {
+        JsonElement first = formats;
+        JsonElement last = formats;
+        if (formats instanceof JsonArray list) {
+            if (list.size() != 2) return false;
+            first = list.get(0);
+            last = list.get(1);
+        } else if (formats instanceof JsonObject range) {
+            first = range.get("min_inclusive");
+            last = range.get("max_inclusive");
+        }
+        if (first == null || last == null) return false;
+        Integer from = readNonNegativeInteger(first);
+        Integer to = readNonNegativeInteger(last);
+        return from != null && to != null && from <= to;
+    }
+
     String readOverlayDirectory(JsonObject entry) {
         if (!entry.has("directory")) return null;
         JsonElement directory = entry.get("directory");

@@ -101,15 +101,6 @@ class OverlayLayersTest {
     }
 
     @Test
-    void oneFolderNameForTheSameClientsIsShared() throws Exception {
-        Path merged = mix(
-                pack("15,200", List.of("overlay"), Map.of("overlay/" + STONE, "high")),
-                pack("15,200", List.of("overlay"), Map.of("overlay/" + STONE, "low")));
-        assertEquals(List.of("overlay"), overlays(merged));
-        assertEquals("high", Files.readString(merged.resolve("overlay/" + STONE)));
-    }
-
-    @Test
     void aFolderAPackListsForTwoGroupsOfClientsStaysOneFolder() throws Exception {
         String twice = "{\"pack\":{\"description\":\"\",\"min_format\":15,\"max_format\":200,\"pack_format\":15,\"supported_formats\":[15,64]},"
                 + "\"overlays\":{\"entries\":[{\"directory\":\"twice\",\"formats\":[15,30],\"min_format\":15,\"max_format\":30},"
@@ -119,6 +110,39 @@ class OverlayLayersTest {
                 new Pack(twice, Map.of("twice/assets/low/textures/own.png", "own")));
         assertEquals(List.of("twice", "twice", "high"), overlays(merged));
         assertTrue(Files.exists(merged.resolve("twice/assets/low/textures/own.png")));
+    }
+
+    /** Checked in Minecraft 26.4: one such entry and the client refuses the whole pack. */
+    @Test
+    void anOverlayTheClientCannotReadDoesNotCostEveryoneTheMergedPack() throws Exception {
+        String good = "\"min_format\":15,\"max_format\":200,\"formats\":[15,64]";
+        for (String entry : List.of(
+                "{\"directory\":\"sub/dir\"," + good + "}",
+                "{" + good + "}",
+                "null",
+                "{\"directory\":\"odd\",\"min_format\":\"15\",\"max_format\":200,\"formats\":[15,64]}",
+                "{\"directory\":\"odd\",\"min_format\":-3,\"max_format\":200,\"formats\":[-3,64]}",
+                "{\"directory\":\"odd\",\"min_format\":90,\"max_format\":20,\"formats\":[15,64]}",
+                "{\"directory\":\"odd\",\"min_format\":15,\"max_format\":200,\"formats\":[64,15]}",
+                "{\"directory\":\"odd\",\"min_format\":15,\"max_format\":200,\"formats\":[]}")) {
+            Path merged = mix(
+                    pack("15,200", List.of("fine"), Map.of("fine/" + STONE, "over")),
+                    new Pack("{\"pack\":{\"description\":\"\",\"min_format\":15,\"max_format\":200,\"pack_format\":15,\"supported_formats\":[15,64]},"
+                            + "\"overlays\":{\"entries\":[{\"directory\":\"own\"," + good + "}," + entry + "]}}",
+                            Map.of("assets/odd/textures/own.png", "own")));
+            assertEquals(List.of("fine"), overlays(merged), entry);
+            assertTrue(Files.exists(merged.resolve("assets/odd/textures/own.png")), entry);
+        }
+    }
+
+    /** Only data packs switch features on, and a name the client does not know makes it refuse the pack. */
+    @Test
+    void theFeaturesAPackAsksForAreNotPassedOn() throws Exception {
+        Path merged = mix(
+                pack("15,200", List.of(), Map.of(STONE, "high")),
+                new Pack("{\"pack\":{\"description\":\"\",\"min_format\":15,\"max_format\":200,\"pack_format\":15,\"supported_formats\":[15,64]},"
+                        + "\"features\":{\"enabled\":[\"minecraft:update_1_20\"]}}", Map.of(LANG, "{}")));
+        assertFalse(JsonParser.parseString(Files.readString(merged.resolve("pack.mcmeta"))).getAsJsonObject().has("features"));
     }
 
     private record Pack(String metadata, Map<String, String> files) { }

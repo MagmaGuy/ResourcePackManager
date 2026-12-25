@@ -113,7 +113,7 @@ public final class MixEngine {
                     File staged = stagePack(pack, outputDir, inputIndex);
                     if (staged != null) {
                         stagingDirs.add(staged);
-                        checkUsable(staged, merge);
+                        checkUsable(staged, pack.getName(), merge);
                         unzippedPackDirs.add(staged);
                         if (!excluded.contains(pack) || keptForBedrock.contains(pack)) bedrockPackDirs.add(staged);
                         if ((!excluded.contains(pack) && !soundExcluded.contains(pack))
@@ -460,9 +460,10 @@ public final class MixEngine {
     }
 
     /** Refuses a pack that would stop the merge of all packs later, where nothing says any more which one it was. */
-    private static void checkUsable(File staged, MergeOperations merge) throws java.util.zip.ZipException {
+    private static void checkUsable(File staged, String packName, MergeOperations merge) throws java.util.zip.ZipException {
         try {
             merge.normalizeAndValidateOverlayMetadata(staged);
+            merge.leaveOutWhatTheClientRefuses(staged, packName);
         } catch (IOException unsafe) {
             throw new java.util.zip.ZipException(unsafe.getMessage());
         }
