@@ -85,6 +85,8 @@ public final class PlayerHostRoutes {
     private final PinnedTransport transport;
     private final LocalNameResolver resolver;
     private final Map<String, Entry> entries = new LinkedHashMap<>(16, 0.75f, true);
+    /** When to check a confirmed address again whose last check could not run. */
+    private final Map<String, Long> postponed = new java.util.HashMap<>();
     /**
      * Raised by {@link #forgetAll()} and {@link #portUnserved(boolean)}; a check started before it
      * does not record its result.
@@ -217,6 +219,8 @@ public final class PlayerHostRoutes {
             // refusing the check itself, so it is tried again sooner than a confirmed address is.
             long recheckAfter = known != null && known.trust() == Trust.UNTRUSTED ? RETRY_MILLIS : WINDOW_MILLIS;
             if (known != null && now - known.atMillis() < recheckAfter) return;
+            if (now < postponed.getOrDefault(address.authority(), 0L)) return;
+            postponed.remove(address.authority());
             // A confirmed address keeps serving while it is checked again.
             boolean refreshing = known != null && known.trust() == Trust.TRUSTED
                     && now - known.atMillis() < TRUST_MILLIS;
@@ -258,6 +262,7 @@ public final class PlayerHostRoutes {
      */
     public synchronized void forgetAll() {
         entries.clear();
+        postponed.clear();
         generation++;
     }
 
@@ -437,7 +442,7 @@ public final class PlayerHostRoutes {
             return entry(address, Trust.UNTRUSTED, "a public address, and no outside check is available");
         }
         if (!outsideBudget()) {
-            return entry(address, Trust.UNTRUSTED, "a public address; outside checks are used up for now");
+            return notRun(entry(address, Trust.UNTRUSTED, "a public address; outside checks are used up for now"));
         }
         String base = address.httpBase();
         RouteVerifier.Result result = verifier.verifyFromOutside(
@@ -445,8 +450,24 @@ public final class PlayerHostRoutes {
         boolean verified = result.outcome() == RouteVerifier.Outcome.VERIFIED;
         // Checked only when the request got as far as the address: a name that does not resolve, an
         // address that is not public, or an outside checker that could not run says nothing about it.
-        return new Entry(address, verified ? Trust.TRUSTED : Trust.UNTRUSTED, result.detail(),
+        Entry found = new Entry(address, verified ? Trust.TRUSTED : Trust.UNTRUSTED, result.detail(),
                 System.currentTimeMillis(), !verified && result.reachedAddress());
+        return result.outcome() == RouteVerifier.Outcome.UNKNOWN ? notRun(found) : found;
+    }
+
+    /**
+     * A check that could not run says nothing against an address, so what an earlier one confirmed
+     * stands for as long as it would have anyway.
+     *
+     * @param otherwise what to record for an address that was not confirmed
+     */
+    private synchronized Entry notRun(Entry otherwise) {
+        String authority = otherwise.address().authority();
+        Entry known = entries.get(authority);
+        long now = System.currentTimeMillis();
+        if (known == null || known.trust() != Trust.TRUSTED || now - known.atMillis() >= TRUST_MILLIS) return otherwise;
+        postponed.put(authority, now + WINDOW_MILLIS);
+        return known;
     }
 
     private synchronized boolean outsideBudget() {
@@ -465,6 +486,7 @@ public final class PlayerHostRoutes {
         while (entries.size() > MAX_ENTRIES) {
             String eldest = entries.keySet().iterator().next();
             entries.remove(eldest);
+            postponed.remove(eldest);
         }
     }
 

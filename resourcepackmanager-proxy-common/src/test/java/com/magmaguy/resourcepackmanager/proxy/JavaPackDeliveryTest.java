@@ -320,6 +320,59 @@ class JavaPackDeliveryTest {
     }
 
     @Test
+    void aConfirmedPortStaysOfferedWhileItCannotBeCheckedAgain() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<String> trouble = new java.util.concurrent.atomic.AtomicReference<>("");
+        delivery.publicIpSource = () -> trouble.get().equals("no address")
+                ? java.util.Optional.empty() : java.util.Optional.of("127.0.0.1");
+        delivery.publicPortProbe = url -> {
+            if (trouble.get().equals("checker down")) throw new java.io.IOException("magmaguy.com is down");
+            if (trouble.get().equals("closed")) {
+                return new com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.ProbeResult(false, 0, 3, "CONNECT_TIMEOUT");
+            }
+            try {
+                return new com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.ProbeResult(true,
+                        download(url).statusCode(), 1, null);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new java.io.IOException(interrupted);
+            } catch (Exception failure) {
+                throw new java.io.IOException(failure);
+            }
+        };
+        addBackend("lobby", writePack("a.zip", 1, 50_000));
+        delivery.poll();
+        String publicBase = "http://127.0.0.1:" + proxyPort;
+        assertEquals(List.of(publicBase), offer(UUID.randomUUID(), null, "lobby").baseUrls());
+
+        changed.clear();
+        for (String passing : new String[]{"checker down", "no address"}) {
+            trouble.set(passing);
+            portCheckDue();
+            delivery.poll();
+            assertEquals(List.of(publicBase), offer(UUID.randomUUID(), null, "lobby").baseUrls(), passing);
+            assertTrue(changed.isEmpty(), "nobody is sent a new offer because of " + passing);
+        }
+        // A check that did run and found the port closed still counts.
+        trouble.set("closed");
+        portCheckDue();
+        delivery.poll();
+        assertTrue(offer(UUID.randomUUID(), null, "lobby").baseUrls().isEmpty());
+        assertEquals(List.of("lobby"), changed);
+    }
+
+    private void portCheckDue() throws Exception {
+        var next = JavaPackDelivery.class.getDeclaredField("nextPublicCheckMillis");
+        next.setAccessible(true);
+        next.setLong(delivery, 0L);
+    }
+
+    private long packCopies() throws Exception {
+        try (var files = Files.walk(tempDir.resolve("work"))) {
+            return files.filter(file -> file.toString().endsWith(".zip")).count();
+        }
+    }
+
+    @Test
     void aPassedPortIsNotOfferedOnceThePlatformRequiresTheHeader() throws Exception {
         UUID player = UUID.randomUUID();
         HostPort unusable = HostPort.parse("127.0.0.1", 1);

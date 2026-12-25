@@ -198,6 +198,61 @@ class PlayerHostRoutesTest {
     }
 
     @Test
+    void aConfirmedNameStaysUsedWhileTheOutsideCheckerIsDown() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<ProbeResult> answer = new java.util.concurrent.atomic.AtomicReference<>();
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of()), List.of(), url -> {
+            if (answer.get() != null) return answer.get();
+            if (outsideUrls.size() > 1) throw new IOException("magmaguy.com is down");
+            assertTrue(verifier.observe(url.substring(url.lastIndexOf('-') + 1)));
+            return new ProbeResult(true, 200, 20, null);
+        }, null);
+        HostPort claim = HostPort.parse("play.example.com", 25565);
+        routes.prepare(claim);
+        assertEquals("http://play.example.com:25565", routes.trustedBase(claim));
+
+        // Checked again after a while, when nothing can be checked: that says nothing about the address.
+        age(routes, PlayerHostRoutes.WINDOW_MILLIS + 1);
+        routes.prepare(claim);
+        assertEquals(2, outsideUrls.size());
+        assertEquals("http://play.example.com:25565", routes.trustedBase(claim));
+        // It is not tried again for every player who joins in the meantime.
+        routes.prepare(claim);
+        assertEquals(2, outsideUrls.size());
+
+        // The confirmation still ends in time, however long the checker stays away.
+        age(routes, PlayerHostRoutes.TRUST_MILLIS);
+        assertNull(routes.trustedBase(claim));
+        routes.prepare(claim);
+        assertNull(routes.trustedBase(claim));
+    }
+
+    @Test
+    void aConfirmedNameIsDroppedAsSoonAsACheckSaysItNoLongerLeadsHere() throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean moved = new java.util.concurrent.atomic.AtomicBoolean();
+        PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of()), List.of(), url -> {
+            if (moved.get()) return new ProbeResult(false, 0, 3, "CONNECT_TIMEOUT");
+            assertTrue(verifier.observe(url.substring(url.lastIndexOf('-') + 1)));
+            return new ProbeResult(true, 200, 20, null);
+        }, null);
+        HostPort claim = HostPort.parse("play.example.com", 25565);
+        routes.prepare(claim);
+        moved.set(true);
+        age(routes, PlayerHostRoutes.WINDOW_MILLIS + 1);
+        routes.prepare(claim);
+        assertNull(routes.trustedBase(claim));
+    }
+
+    /** Makes everything the routes remember this much older. */
+    @SuppressWarnings("unchecked")
+    private static void age(PlayerHostRoutes routes, long millis) throws Exception {
+        var field = PlayerHostRoutes.class.getDeclaredField("entries");
+        field.setAccessible(true);
+        ((java.util.Map<String, PlayerHostRoutes.Entry>) field.get(routes)).replaceAll((key, entry) ->
+                new PlayerHostRoutes.Entry(entry.address(), entry.trust(), entry.detail(), entry.atMillis() - millis,
+                        entry.checked()));
+    }
+
+    @Test
     void aPublicNameAnsweredBySomeoneElseIsNotUsed() {
         // The outside request got HTTP 200 from somebody, but never arrived at this server.
         PlayerHostRoutes routes = routes(listeners("0.0.0.0", Set.of()), List.of(),
