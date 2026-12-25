@@ -643,6 +643,9 @@ public final class MixEngine {
             case KEPT_NOTHING_TO_ADD ->
                     wrapped.collision("Kept (higher priority, the other pack has no custom items to combine): "
                             + targetFile.getPath());
+            case KEPT_TOO_LARGE ->
+                    wrapped.warn("Two packs have so many looks for one item that they would become too large together, so only"
+                            + " the higher priority pack's are used: " + targetFile.getPath());
             case BOTH_UNREADABLE ->
                     wrapped.warn("Both JSON files unreadable during merge, skipping: " + targetFile.getPath());
             case REPLACED_UNREADABLE_TARGET ->

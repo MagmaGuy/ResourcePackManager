@@ -14,6 +14,9 @@ import java.util.Map;
 import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Two packs that tell their custom items apart in different ways. {@link #look} answers as the client does, so
@@ -59,13 +62,134 @@ class ItemLooksTest {
         assertEquals("high:bow", look(merged, Map.of("using", true)));
     }
 
+    /** Found with real packs: a mace changed its art when it was worn down to a fifth. */
+    @Test
+    void aWornOutItemKeepsTheArtOfItsPack() {
+        String worn = "{\"type\":\"range_dispatch\",\"property\":\"damage\",\"entries\":[{\"threshold\":0,\"model\":%s},{\"threshold\":0.8,\"model\":%s}]}";
+        String low = worn.formatted(flat("low:new"), flat("low:worn"));
+        assertEquals("high:mace", look(join(flat("high:mace"), low), Map.of("damage", 0.9)));
+        JsonObject merged = join(NUMBER.formatted(7, flat("high:seven"), flat("high:mace")), low);
+        assertEquals("high:mace", look(merged, Map.of("damage", 0.9)));
+        merged = join(worn.formatted(flat("high:new"), flat("high:worn")), NUMBER.formatted(9, flat("low:nine"), flat("low:mace")));
+        assertEquals("high:worn", look(merged, Map.of("damage", 0.9)));
+        assertEquals("low:nine", look(merged, Map.of("damage", 0.9, "number0", 9)));
+        // Minecraft's own compass asks for a lodestone in the same way as packs ask for their items.
+        String compass = "{\"type\":\"condition\",\"property\":\"has_component\",\"component\":\"minecraft:lodestone_tracker\",\"on_true\":%s,\"on_false\":%s}";
+        assertEquals(json(flat("high:compass")), join(flat("high:compass"), compass.formatted(flat("low:lodestone"), flat("low:compass"))));
+    }
+
+    /** Found with real packs that both go by the hand, the trim and the name: 71 KB became 1.4 MB. */
+    @Test
+    void twoPacksThatGoByTheSameStatesDoNotMultiply() {
+        StringBuilder[] cases = {new StringBuilder(), new StringBuilder()};
+        for (int hand = 0; hand < 12; hand++) for (int pack = 0; pack < 2; pack++)
+            cases[pack].append(hand == 0 ? "" : ",").append("{\"when\":\"place").append(hand).append("\",\"model\":")
+                    .append(TEXT.formatted("name" + pack, flat("p" + pack + ":named" + hand), flat("p" + pack + ":plain" + hand))).append("}");
+        String state = "{\"type\":\"select\",\"property\":\"display_context\",\"cases\":[%s],\"fallback\":%s}";
+        String high = state.formatted(cases[0], flat("high:other")), low = state.formatted(cases[1], flat("low:other"));
+        JsonObject merged = join(high, low);
+        assertTrue(merged.toString().length() < high.length() + low.length(), merged::toString);
+        assertEquals("p1:named3", look(merged, Map.of("context", "place3", "text0", "name1")));
+        assertEquals("p0:plain3", look(merged, Map.of("context", "place3")));
+        assertEquals("high:other", look(merged, Map.of("context", "elsewhere", "text0", "name1")), "the lower pack has no look of its own there");
+    }
+
+    /** Found with three real packs, whose crossbow became 25 MB. */
+    @Test
+    void looksThatWouldBecomeTooLargeAreNotJoined() {
+        StringBuilder states = new StringBuilder(), names = new StringBuilder();
+        for (int i = 0; i < 400; i++) {
+            states.append(i == 0 ? "" : ",").append("{\"when\":\"s").append(i).append("\",\"model\":")
+                    .append(NUMBER.formatted(1, flat("high:a" + i), flat("high:b" + i))).append("}");
+            names.append(i == 0 ? "" : ",").append("{\"when\":\"n").append(i).append("\",\"model\":").append(flat("low:" + i)).append("}");
+        }
+        assertNull(join("{\"type\":\"select\",\"property\":\"block_state\",\"block_state_property\":\"level\",\"cases\":[" + states + "]}",
+                "{\"type\":\"select\",\"property\":\"custom_model_data\",\"cases\":[" + names + "],\"fallback\":" + flat("low:plain") + "}"));
+    }
+
+    /** Found with real packs. The client reads neither the field nor a list without cases. */
+    @Test
+    void fieldsAndListsWithoutAMeaningDoNotKeepPacksApart() {
+        JsonObject merged = join(TEXT.formatted("ruby", flat("high:ruby"), flat("high:plain")).replaceFirst("\\{", "{\"model\":\"left over\","),
+                TEXT.formatted("jade", flat("low:jade"), flat("low:plain")));
+        assertEquals(2, merged.getAsJsonArray("cases").size(), merged::toString);
+        String empty = "{\"type\":\"select\",\"property\":\"custom_model_data\",\"cases\":[],\"fallback\":" + flat("high:plain") + "}";
+        merged = join(empty, NUMBER.formatted(9, flat("low:nine"), flat("low:plain")));
+        assertFalse(merged.toString().contains("[]"), "Minecraft refuses the whole file: " + merged);
+        assertEquals("low:nine", look(merged, Map.of("number0", 9)));
+        assertEquals("high:plain", look(merged, Map.of()));
+    }
+
+    /** Found with real packs of potions. The client refuses a file in which one value has two looks. */
+    @Test
+    void oneValueInTwoSpellingsIsOneValue() {
+        String potions = "{\"type\":\"select\",\"property\":\"component\",\"component\":\"potion_contents\",\"cases\":[{\"when\":%s,\"model\":%s}]}";
+        JsonObject merged = join(potions.formatted("\"minecraft:luck\"", flat("high:luck")), potions.formatted("\"luck\"", flat("low:luck")));
+        assertEquals("[\"high:luck\"]", merged.getAsJsonArray("cases").toString().replaceAll(".*\"model\":(\"[a-z:]+\").*", "[$1]"));
+        assertEquals(1, merged.getAsJsonArray("cases").size(), merged::toString);
+        // The client reads both forms, so the second must not come into the same list.
+        merged = join(potions.formatted("\"luck\"", flat("high:luck")), potions.formatted("{\"potion\":\"luck\"}", flat("low:luck")));
+        assertEquals(1, merged.getAsJsonArray("cases").size(), merged::toString);
+        // A text is what somebody chose, and there the difference counts.
+        merged = join(TEXT.formatted("minecraft:ruby", flat("high:ruby"), flat("high:plain")), TEXT.formatted("ruby", flat("low:ruby"), flat("low:plain")));
+        assertEquals(2, merged.getAsJsonArray("cases").size(), merged::toString);
+    }
+
+    /** Found with real packs: one asks for a number at once, the other first whether there is any. */
+    @Test
+    void aQuestionThatOnlyLeadsToTheNextIsNoAnswer() {
+        String gate = "{\"type\":\"condition\",\"property\":\"has_component\",\"component\":\"custom_model_data\",\"on_true\":%s,\"on_false\":%s}";
+        String gated = gate.formatted(NUMBER.formatted(9, flat("low:nine"), flat("low:unknown")), flat("low:sword"));
+        String open = NUMBER.formatted(7, flat("high:seven"), flat("high:sword"));
+        for (JsonObject merged : List.of(join(open, gated), join(gated.replace("low:", "high:").replace("nine", "seven").replace(":9,", ":7,"),
+                NUMBER.formatted(9, flat("low:nine"), flat("low:sword"))))) {
+            assertEquals("high:seven", look(merged, Map.of("number0", 7, "holds", "custom_model_data")));
+            assertEquals("low:nine", look(merged, Map.of("number0", 9, "holds", "custom_model_data")));
+            assertEquals("high:sword", look(merged, Map.of()));
+        }
+        assertEquals("high:sword", look(join(open, gated), Map.of("number0", 3, "holds", "custom_model_data")), "a number no pack knows");
+    }
+
+    /** Minecraft's own shield is one choice with a transformation for all of it, and packs put their shields in there. */
+    @Test
+    void rulesBelowATransformationAreFound() {
+        String shield = "{\"type\":\"condition\",\"property\":\"using_item\",\"on_true\":%s,\"on_false\":%s,\"transformation\":{\"scale\":[1,-1,-1]}}"
+                .formatted(TEXT.formatted("round", flat("low:round_up"), flat("low:up")), TEXT.formatted("round", flat("low:round"), flat("low:down")));
+        JsonObject merged = join(NUMBER.formatted(7, flat("high:seven"), flat("high:shield")), shield);
+        assertEquals("low:round_up", look(merged, Map.of("text0", "round", "using", true)));
+        assertEquals("high:shield", look(merged, Map.of("using", true)));
+        assertEquals("high:seven", look(merged, Map.of("number0", 7)));
+        assertEquals(2, merged.toString().split("\\[1,-1,-1]", -1).length - 1, "only the models of the pack that moves them are moved: " + merged);
+    }
+
+    /** Found with real packs. The name counts, although its own pack shows the same model without it. */
+    @Test
+    void aCustomItemThatLooksLikeThePlainOneOfItsPackKeepsItsLook() {
+        String named = "{\"type\":\"select\",\"property\":\"display_context\",\"cases\":[{\"when\":\"gui\",\"model\":"
+                + TEXT.formatted("Mace", flat("low:mace"), flat("low:mace")) + "}],\"fallback\":" + flat("low:hand") + "}";
+        JsonObject merged = join(TEXT.formatted("Hammer", flat("high:hammer"), flat("high:mace")), named);
+        assertEquals("low:mace", look(merged, Map.of("text0", "Mace", "context", "gui")));
+        assertEquals("high:mace", look(merged, Map.of("context", "gui")));
+    }
+
+    /** Found with packs that draw an outline for every enchantment on top of the item. */
+    @Test
+    void itemsOfAnotherPackAreFoundBeforeAnItemWithLayers() {
+        String layers = "{\"type\":\"composite\",\"models\":[" + flat("high:sword") + ",{\"type\":\"condition\",\"property\":\"has_component\","
+                + "\"component\":\"enchantments\",\"on_true\":" + flat("high:outline") + ",\"on_false\":{\"type\":\"empty\"}}]}";
+        JsonObject merged = join(layers, NUMBER.formatted(9, flat("low:nine"), flat("low:sword")));
+        assertEquals("low:nine", look(merged, Map.of("number0", 9)));
+        assertEquals(json(layers), merged.getAsJsonObject("fallback"));
+    }
+
     /** Neither the layers of a composite nor what a transformation moves can take in another pack's items. */
     @Test
     void whatCannotBeCombinedStaysAsTheHigherPriorityPackHasIt() {
         String items = NUMBER.formatted(9, flat("low:nine"), flat("low:plain"));
+        String moved = ",\"transformation\":{\"scale\":[2,2,2]}}";
         for (String whole : List.of(
                 "{\"type\":\"composite\",\"models\":[" + flat("high:base") + "," + NUMBER.formatted(7, flat("high:seven"), "{\"type\":\"empty\"}") + "]}",
-                NUMBER.formatted(7, flat("high:seven"), flat("high:plain")).replaceFirst("}$", ",\"transformation\":{\"scale\":[2,2,2]}}"))) {
+                NUMBER.formatted(7, flat("high:seven").replace("}", moved), flat("high:plain")).replaceFirst("}$", moved))) {
             assertEquals(JsonParser.parseString(whole), join(whole, items));
             assertEquals(JsonParser.parseString(items), join(items, whole));
         }
@@ -104,13 +228,13 @@ class ItemLooksTest {
 
         Pack(String name, Random random) {
             Map<String, List<Object>> values = new LinkedHashMap<>();
-            List<String> kinds = new ArrayList<>(List.of("number0", "number1", "text0", "damage", "flag", "holds"));
+            List<String> kinds = new ArrayList<>(List.of("number0", "number1", "text0", "named", "flag", "holds"));
             Collections.shuffle(kinds, random);
             for (String kind : kinds.subList(0, random.nextInt(4))) {
                 List<Object> own = new ArrayList<>();
                 for (int i = 0; i <= random.nextInt(3); i++) {
                     Object value = switch (kind) {
-                        case "text0" -> "text" + random.nextInt(9);
+                        case "text0", "named" -> "text" + random.nextInt(9);
                         case "flag", "holds" -> name;
                         default -> 1 + random.nextInt(12);
                     };
@@ -139,10 +263,13 @@ class ItemLooksTest {
                 node.add("on_false", next);
                 return node;
             }
-            boolean text = kind.equals("text0");
+            boolean text = kind.equals("text0") || kind.equals("named");
             node.addProperty("type", text ? "select" : "range_dispatch");
-            node.addProperty("property", kind.equals("damage") ? "damage" : "custom_model_data");
-            if (kind.equals("damage")) node.addProperty("normalize", false);
+            node.addProperty("property", kind.equals("named") ? "component" : "custom_model_data");
+            if (kind.equals("named")) node.addProperty("component", "minecraft:custom_name");
+            // Two packs can count in other steps.
+            int scale = kind.startsWith("number") && random.nextInt(4) == 0 ? 2 : 1;
+            if (scale == 2) node.addProperty("scale", 2);
             if (kind.equals("number1")) node.addProperty("index", 1);
             JsonArray answers = new JsonArray();
             List<Object> values = new ArrayList<>(rule.getValue());
@@ -152,7 +279,7 @@ class ItemLooksTest {
                 answers.add(answer("threshold", 0, next));
                 next = random.nextBoolean() ? null : shown(name + "/unused", random);
             }
-            for (Object value : values) answers.add(answer(text ? "when" : "threshold", value, shown(name + "/" + kind + "=" + value, random)));
+            for (Object value : values) answers.add(answer(text ? "when" : "threshold", text ? value : (Integer) value * scale, shown(name + "/" + kind + "=" + value, random)));
             node.add(text ? "cases" : "entries", answers);
             if (next != null) node.add("fallback", next);
             return node;
@@ -207,14 +334,16 @@ class ItemLooksTest {
                 return look(node.getAsJsonObject(holds ? "on_true" : "on_false"), item);
             }
             case "select" -> {
-                Object value = property.equals("display_context") ? item.getOrDefault("context", "hand") : item.get("text" + index);
+                Object value = property.equals("display_context") ? item.getOrDefault("context", "hand")
+                        : item.get(property.equals("component") ? "named" : "text" + index);
                 for (JsonElement answer : node.getAsJsonArray("cases"))
                     if (answer.getAsJsonObject().get("when").getAsString().equals(value))
                         return look(answer.getAsJsonObject().getAsJsonObject("model"), item);
                 return look(node.getAsJsonObject("fallback"), item);
             }
             case "range_dispatch" -> {
-                int value = (Integer) item.getOrDefault(property.equals("damage") ? "damage" : "number" + index, 0);
+                double value = property.equals("damage") ? (Double) item.getOrDefault("damage", 0D)
+                        : (Integer) item.getOrDefault("number" + index, 0) * (node.has("scale") ? node.get("scale").getAsDouble() : 1);
                 JsonObject last = node.getAsJsonObject("fallback");
                 double before = Double.NEGATIVE_INFINITY;
                 for (JsonElement answer : node.getAsJsonArray("entries")) {

@@ -35,6 +35,7 @@ public final class MergeOperations {
         KEPT_NON_JSON,
         KEPT_NON_MERGEABLE_JSON,
         KEPT_NOTHING_TO_ADD,
+        KEPT_TOO_LARGE,
         BOTH_UNREADABLE,
         KEPT_SOURCE_UNREADABLE,
         REPLACED_UNREADABLE_TARGET,
@@ -84,6 +85,7 @@ public final class MergeOperations {
             return CollisionOutcome.KEPT_SOURCE_UNREADABLE;
         }
 
+        if (mergedJson == null) return CollisionOutcome.KEPT_TOO_LARGE;
         if (mergedJson.equals(before)) return CollisionOutcome.KEPT_NOTHING_TO_ADD;
 
         try (Writer writer = new BufferedWriter(new FileWriter(targetFile), 1 << 16)) {
@@ -1055,11 +1057,13 @@ public final class MergeOperations {
         }
     }
 
-    /** The higher priority pack wins every setting that both packs have. */
+    /** The higher priority pack wins every setting that both packs have. Null when the looks of both are too many. */
     private JsonObject mergeItemsModels(JsonObject source, JsonObject target) {
         if (!source.has("model") || !target.has("model")) return target;
         JsonObject before = target.deepCopy();
-        target.add("model", ItemLooks.merge(target.getAsJsonObject("model"), source.getAsJsonObject("model")));
+        JsonObject model = ItemLooks.merge(target.getAsJsonObject("model"), source.getAsJsonObject("model"));
+        if (model == null) return null;
+        target.add("model", model);
         if (target.equals(before)) return target;
         for (String key : source.keySet()) if (!target.has(key)) target.add(key, source.get(key));
         return target;
