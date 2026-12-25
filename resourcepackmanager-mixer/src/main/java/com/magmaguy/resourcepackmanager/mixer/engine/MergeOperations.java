@@ -94,6 +94,8 @@ public final class MergeOperations {
         // Legacy item models (pre-1.21.4) sort overrides by custom_model_data so
         // numeric ordering survives a deep merge — without this the higher CMD
         // entries can leapfrog lower ones and the wrong model resolves at runtime.
+        // The last matching override wins there, so those without a number come first:
+        // a vanilla "pulling" state must not replace the model of every custom bow.
         if (legacyItemModel && mergedJson.has("overrides")) {
             this.sortModelOverrides(mergedJson);
         }
@@ -822,18 +824,18 @@ public final class MergeOperations {
 
         JsonObject merged = target.deepCopy();
         JsonArray mergedOverrides = new JsonArray();
-        Set<String> existingKeys = new HashSet<>();
+        Set<String> targetKeys = new HashSet<>();
 
         if (target.has("overrides") && target.get("overrides").isJsonArray()) {
             for (JsonElement element : target.getAsJsonArray("overrides")) {
                 mergedOverrides.add(element);
-                existingKeys.add(legacyOverrideKey(element));
+                targetKeys.add(legacyOverrideKey(element));
             }
         }
 
         for (JsonElement element : source.getAsJsonArray("overrides")) {
-            String key = legacyOverrideKey(element);
-            if (existingKeys.add(key)) {
+            // An item can have several overrides for one number, such as a bow's pulling states.
+            if (!targetKeys.contains(legacyOverrideKey(element))) {
                 mergedOverrides.add(element);
             }
         }
@@ -887,7 +889,7 @@ public final class MergeOperations {
                     .getAsJsonObject("predicate")
                     .get("custom_model_data").getAsInt();
         } catch (Exception e) {
-            return Integer.MAX_VALUE;
+            return Integer.MIN_VALUE;
         }
     }
 

@@ -78,6 +78,24 @@ class MergePriorityTest {
     }
 
     @Test
+    void everyStateOfACustomItemSurvivesInLegacyOverrides() throws Exception {
+        // Before 1.21.4 the last override that matches wins, so the general ones have to come first.
+        String bow = "assets/minecraft/models/item/bow.json";
+        Path merged = mix(
+                Map.of(bow, "{\"parent\":\"item/generated\",\"overrides\":["
+                        + "{\"predicate\":{\"pulling\":1},\"model\":\"item/bow_pulling_0\"},"
+                        + "{\"predicate\":{\"custom_model_data\":9},\"model\":\"high:nine\"}]}"),
+                Map.of(bow, "{\"parent\":\"item/generated\",\"overrides\":["
+                        + "{\"predicate\":{\"custom_model_data\":7},\"model\":\"low:seven\"},"
+                        + "{\"predicate\":{\"custom_model_data\":7,\"pulling\":1},\"model\":\"low:seven_pulled\"},"
+                        + "{\"predicate\":{\"custom_model_data\":9},\"model\":\"low:nine\"}]}"));
+        List<String> models = new ArrayList<>();
+        for (JsonElement override : json(merged, bow).getAsJsonArray("overrides"))
+            models.add(override.getAsJsonObject().get("model").getAsString());
+        assertEquals(List.of("item/bow_pulling_0", "low:seven", "low:seven_pulled", "high:nine"), models);
+    }
+
+    @Test
     void bothPacksKeepTheirItemsHoweverTheySpellTheProperty() throws Exception {
         String paper = "assets/minecraft/items/paper.json";
         Path range = mix(
