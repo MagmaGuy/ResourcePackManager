@@ -918,25 +918,12 @@ public final class MergeOperations {
         String sourceType = sourceModel.has("type") ? sourceModel.get("type").getAsString().replace("minecraft:", "") : "";
         String targetType = targetModel.has("type") ? targetModel.get("type").getAsString().replace("minecraft:", "") : "";
 
-        if (sourceType.equals("range_dispatch") && targetType.equals("range_dispatch")) {
-            String sourceProp = sourceModel.has("property") ? sourceModel.get("property").getAsString() : "";
-            String targetProp = targetModel.has("property") ? targetModel.get("property").getAsString() : "";
-            if (!sourceProp.equals(targetProp)) return target;
-            mergeRangeDispatchEntries(sourceModel, targetModel);
-            target.add("model", targetModel);
+        if (sourceType.equals(targetType) && sameDispatch(sourceModel, targetModel)
+                && (sourceType.equals("range_dispatch") || sourceType.equals("select"))) {
+            if (sourceType.equals("range_dispatch")) mergeRangeDispatchEntries(sourceModel, targetModel);
+            else mergeSelectCases(sourceModel, targetModel);
             copyNonModelKeys(source, target);
             return target;
-        }
-
-        if (sourceType.equals("select") && targetType.equals("select")) {
-            String sourceProp = sourceModel.has("property") ? sourceModel.get("property").getAsString() : "";
-            String targetProp = targetModel.has("property") ? targetModel.get("property").getAsString() : "";
-            if (sourceProp.equals(targetProp) && sameSelectDispatch(sourceModel, targetModel)) {
-                mergeSelectCases(sourceModel, targetModel);
-                target.add("model", targetModel);
-                copyNonModelKeys(source, target);
-                return target;
-            }
         }
 
         // Incompatible types or non-dispatch model: higher priority (target) wins atomically.
@@ -1000,14 +987,21 @@ public final class MergeOperations {
         targetModel.add("cases", merged);
     }
 
-    private static boolean sameSelectDispatch(JsonObject source, JsonObject target) {
-        JsonObject sourceParameters = source.deepCopy();
-        JsonObject targetParameters = target.deepCopy();
-        for (String key : List.of("type", "cases", "fallback")) {
-            sourceParameters.remove(key);
-            targetParameters.remove(key);
-        }
-        return sourceParameters.equals(targetParameters);
+    /** Whether two dispatches look at the same value of the item, however their packs spell it. */
+    private static boolean sameDispatch(JsonObject source, JsonObject target) {
+        return dispatchParameters(source).equals(dispatchParameters(target));
+    }
+
+    private static JsonObject dispatchParameters(JsonObject dispatch) {
+        JsonObject parameters = dispatch.deepCopy();
+        for (String key : List.of("type", "entries", "cases", "fallback")) parameters.remove(key);
+        for (String key : List.of("property", "component"))
+            if (parameters.has(key) && parameters.get(key).isJsonPrimitive())
+                parameters.addProperty(key, parameters.get(key).getAsString().replace("minecraft:", ""));
+        // The defaults mean the same whether or not a pack writes them out.
+        if (new JsonPrimitive(0).equals(parameters.get("index"))) parameters.remove("index");
+        if (new JsonPrimitive(1).equals(parameters.get("scale"))) parameters.remove("scale");
+        return parameters;
     }
 
     private static void addSelectCases(Map<String, JsonElement> cases, JsonArray input) {
@@ -1017,10 +1011,9 @@ public final class MergeOperations {
             if (when == null) continue;
             Iterable<JsonElement> values = when.isJsonArray() ? when.getAsJsonArray() : List.of(when);
             for (JsonElement value : values) {
-                if (!value.isJsonPrimitive()) continue;
                 JsonObject scalarCase = definition.deepCopy();
                 scalarCase.add("when", value);
-                cases.put(value.getAsString(), scalarCase);
+                cases.put(value.isJsonPrimitive() ? value.getAsString() : value.toString(), scalarCase);
             }
         }
     }

@@ -77,6 +77,46 @@ class MergePriorityTest {
         assertEquals("[\"high:b\"]", json(merged, sounds).getAsJsonObject("entity.cow.hurt").getAsJsonArray("sounds").toString());
     }
 
+    @Test
+    void bothPacksKeepTheirItemsHoweverTheySpellTheProperty() throws Exception {
+        String paper = "assets/minecraft/items/paper.json";
+        Path range = mix(
+                Map.of(paper, "{\"model\":{\"type\":\"minecraft:range_dispatch\",\"property\":\"minecraft:custom_model_data\","
+                        + "\"entries\":[{\"threshold\":1,\"model\":{\"type\":\"minecraft:model\",\"model\":\"high:one\"}}]}}"),
+                Map.of(paper, "{\"model\":{\"type\":\"range_dispatch\",\"property\":\"custom_model_data\",\"index\":0,\"scale\":1.0,"
+                        + "\"entries\":[{\"threshold\":2,\"model\":{\"type\":\"model\",\"model\":\"low:two\"}}]}}"));
+        assertEquals(List.of("high:one", "low:two"), leaves(json(range, paper).getAsJsonObject("model").getAsJsonArray("entries")));
+
+        Path select = mix(
+                Map.of(paper, "{\"model\":{\"type\":\"minecraft:select\",\"property\":\"minecraft:custom_model_data\","
+                        + "\"cases\":[{\"when\":\"high\",\"model\":{\"type\":\"minecraft:model\",\"model\":\"high:one\"}}]}}"),
+                Map.of(paper, "{\"model\":{\"type\":\"select\",\"property\":\"custom_model_data\",\"index\":0,"
+                        + "\"cases\":[{\"when\":\"low\",\"model\":{\"type\":\"model\",\"model\":\"low:two\"}}]}}"));
+        assertEquals(List.of("low:two", "high:one"), leaves(json(select, paper).getAsJsonObject("model").getAsJsonArray("cases")));
+    }
+
+    @Test
+    void entriesForAnotherNumberOfTheItemAreNotMixedIn() throws Exception {
+        String stick = "assets/minecraft/items/stick.json";
+        Path merged = mix(
+                Map.of(stick, "{\"model\":{\"type\":\"range_dispatch\",\"property\":\"custom_model_data\",\"index\":0,"
+                        + "\"entries\":[{\"threshold\":1,\"model\":{\"type\":\"model\",\"model\":\"high:one\"}}]}}"),
+                Map.of(stick, "{\"model\":{\"type\":\"range_dispatch\",\"property\":\"custom_model_data\",\"index\":1,"
+                        + "\"entries\":[{\"threshold\":5,\"model\":{\"type\":\"model\",\"model\":\"low:five\"}}]}}"));
+        assertEquals(List.of("high:one"), leaves(json(merged, stick).getAsJsonObject("model").getAsJsonArray("entries")));
+    }
+
+    @Test
+    void casesWithoutAPlainValueAreKept() throws Exception {
+        String sword = "assets/minecraft/items/iron_sword.json";
+        String select = "{\"model\":{\"type\":\"select\",\"property\":\"component\",\"component\":\"minecraft:custom_name\",\"cases\":[%s]}}";
+        Path merged = mix(
+                Map.of(sword, select.formatted("{\"when\":{\"text\":\"High\"},\"model\":{\"type\":\"model\",\"model\":\"high:one\"}}")),
+                Map.of(sword, select.formatted("{\"when\":[{\"text\":\"Low\"},\"Plain\"],\"model\":{\"type\":\"model\",\"model\":\"low:one\"}}")));
+        assertEquals(List.of("low:one", "low:one", "high:one"),
+                leaves(json(merged, sword).getAsJsonObject("model").getAsJsonArray("cases")));
+    }
+
     private static List<String> leaves(JsonArray choices) {
         List<String> models = new ArrayList<>();
         for (JsonElement choice : choices)
