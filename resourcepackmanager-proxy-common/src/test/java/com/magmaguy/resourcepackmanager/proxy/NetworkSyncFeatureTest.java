@@ -301,6 +301,29 @@ class NetworkSyncFeatureTest {
         }
     }
 
+    /** An outage of the list's host must not hold up every poll for as long as a request can take. */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void theWaitAfterAFailedEndpointListStartsWhenItFailed(@TempDir Path tempDir) throws Exception {
+        try (Registry registry = new Registry()) {
+            registry.failAfterMillis = 1_500L;
+            NetworkSync sync = new NetworkSync(logger(new ArrayList<>()), noScheduler(),
+                    () -> List.of(new BackendListProvider.Backend("lobby", "127.0.0.1", 1)),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, false, true, false, null),
+                    mixerLogger(new ArrayList<>()), null, NETWORK_KEY, pack -> { }, null);
+            try {
+                java.time.Instant started = java.time.Instant.now();
+                sync.pollOnce();
+                var next = NetworkSync.class.getDeclaredField("nextEndpointListAttemptAt");
+                next.setAccessible(true);
+                java.time.Duration wait = java.time.Duration.between(started, (java.time.Instant) next.get(sync));
+                assertTrue(wait.toMillis() >= 31_500L, "the next attempt is due " + wait + " after the failed one began");
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
     /** A server that crashes or loses its network halfway through leaves the connection open and silent. */
     @Test
     @Timeout(value = 30, unit = TimeUnit.SECONDS)

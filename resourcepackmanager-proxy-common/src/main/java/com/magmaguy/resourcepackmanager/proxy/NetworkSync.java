@@ -1111,7 +1111,8 @@ public final class NetworkSync {
                             now));
         } catch (IOException e) {
             if (!isActive(pollGeneration)) return;
-            nextEndpointListAttemptAt = now.plus(ENDPOINT_LIST_FAILURE_BACKOFF);
+            // Counted from here: a request that found no answer can have taken longer than the wait.
+            nextEndpointListAttemptAt = Instant.now().plus(ENDPOINT_LIST_FAILURE_BACKOFF);
             lastFetchOutcomes.put("endpoint-registry:list",
                     new FetchOutcome(FetchOutcome.Kind.CONNECT_FAILED, 0,
                             e.getClass().getSimpleName()
@@ -1172,7 +1173,7 @@ public final class NetworkSync {
                             now));
         } catch (IOException e) {
             if (!isActive(pollGeneration)) return RelayFetchResult.unavailable();
-            nextRelayListAttemptAt = now.plus(RELAY_LIST_FAILURE_BACKOFF);
+            nextRelayListAttemptAt = Instant.now().plus(RELAY_LIST_FAILURE_BACKOFF);
             lastFetchOutcomes.put("relay-magmaguy.com:list",
                     new FetchOutcome(FetchOutcome.Kind.CONNECT_FAILED, 0,
                             e.getClass().getSimpleName()
