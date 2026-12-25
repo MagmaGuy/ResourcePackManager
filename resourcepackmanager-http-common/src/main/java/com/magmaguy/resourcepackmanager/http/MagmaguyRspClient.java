@@ -7,6 +7,7 @@ import com.google.gson.JsonObject;
 import org.apache.hc.client5.http.classic.methods.HttpPost;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.entity.mime.FileBody;
 import org.apache.hc.client5.http.entity.mime.MultipartEntityBuilder;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpResponse;
@@ -22,6 +23,7 @@ import org.apache.hc.core5.util.Timeout;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.file.Files;
@@ -329,6 +331,27 @@ public final class MagmaguyRspClient implements AutoCloseable {
         return doUpload(uuid, pack, expectedSha1);
     }
 
+    /**
+     * The file as an upload part, opened so that the next merge can replace it meanwhile. Windows refuses to
+     * replace a file that a {@link java.io.FileInputStream} holds open, and an upload can take minutes.
+     */
+    private static FileBody replaceable(File file) {
+        return new FileBody(file, ContentType.APPLICATION_OCTET_STREAM, file.getName()) {
+            @Override
+            public InputStream getInputStream() throws IOException {
+                return Files.newInputStream(file.toPath());
+            }
+
+            @Override
+            public void writeTo(OutputStream out) throws IOException {
+                try (InputStream in = getInputStream()) {
+                    in.transferTo(out);
+                }
+                out.flush();
+            }
+        };
+    }
+
     private UploadResult doUpload(String uuid, File pack, String expectedSha1) throws IOException {
         long size = Files.size(pack.toPath());
         if (size > MAX_JAVA_UPLOAD_BYTES) {
@@ -359,7 +382,7 @@ public final class MagmaguyRspClient implements AutoCloseable {
                         expectedSha1,
                         ContentType.TEXT_PLAIN.withCharset(StandardCharsets.UTF_8));
             }
-            builder.addBinaryBody("file", pack, ContentType.APPLICATION_OCTET_STREAM, pack.getName());
+            builder.addPart("file", replaceable(pack));
 
             uploadRequest.setEntity(builder.build());
 
@@ -843,7 +866,7 @@ public final class MagmaguyRspClient implements AutoCloseable {
             if (sha1HexOrNull != null && !sha1HexOrNull.isBlank()) {
                 builder.addTextBody("sha1", sha1HexOrNull, ContentType.TEXT_PLAIN.withCharset(StandardCharsets.UTF_8));
             }
-            builder.addBinaryBody("file", file, ContentType.APPLICATION_OCTET_STREAM, file.getName());
+            builder.addPart("file", replaceable(file));
             req.setEntity(builder.build());
 
             try (CloseableHttpResponse response = uploadClient.execute(req)) {
