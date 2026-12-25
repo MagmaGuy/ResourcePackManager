@@ -34,7 +34,7 @@ public final class RspmBungeePlugin extends Plugin {
         try {
             this.config = RspmProxyConfig.loadOrCreate(getDataFolder().toPath());
         } catch (Exception e) {
-            getLogger().severe("Failed to load config; plugin will not start.");
+            getLogger().log(java.util.logging.Level.SEVERE, "Failed to load config; plugin will not start.", e);
             return;
         }
 
