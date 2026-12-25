@@ -68,6 +68,24 @@ class SavedSettingsTest {
     }
 
     @Test
+    void theUploadSecretIsMadeOnceAndKept() throws Exception {
+        Path file = folder.resolve("data.yml");
+        loaded(DataConfig.class, file, "uuid: 123e4567-e89b-42d3-a456-426614174000\nnetworkKey: key\n");
+        String secret = DataConfig.getUploadSecret();
+        assertTrue(secret.matches("[0-9a-f]{64}"), secret);
+        assertEquals(secret, DataConfig.getUploadSecret());
+        YamlConfiguration saved = YamlConfiguration.loadConfiguration(file.toFile());
+        assertEquals(secret, saved.getString("uploadSecret"));
+        assertEquals("key", saved.getString("networkKey"));
+
+        // After a restart it is the same one, and one that the host would refuse is replaced.
+        loaded(DataConfig.class, file, Files.readString(file));
+        assertEquals(secret, DataConfig.getUploadSecret());
+        loaded(DataConfig.class, file, "uploadSecret: 'x y'\n");
+        assertNotEquals(secret, DataConfig.getUploadSecret());
+    }
+
+    @Test
     void aReloadWithATypoInTheSettingsChangesNothingAndSaysWhere() throws Exception {
         Files.writeString(folder.resolve("config.yml"), "autoHost: true\n  remoteHosting: [false\n");
         List<String> answers = new ArrayList<>();

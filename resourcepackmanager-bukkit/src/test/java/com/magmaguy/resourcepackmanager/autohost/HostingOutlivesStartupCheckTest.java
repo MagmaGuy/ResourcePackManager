@@ -42,7 +42,11 @@ class HostingOutlivesStartupCheckTest {
 
     @TempDir
     Path temp;
+    private static final String SECRET = "0123456789abcdef".repeat(4);
     private final List<String> requests = new CopyOnWriteArrayList<>();
+    private final List<String> forms = new CopyOnWriteArrayList<>();
+    private final YamlConfiguration saved = new YamlConfiguration();
+    private volatile String assignedId = ID;
     private final AtomicBoolean startupCheckCancelled = new AtomicBoolean();
     private StandInServer server;
     private HttpServer hoster;
@@ -54,11 +58,11 @@ class HostingOutlivesStartupCheckTest {
         hoster = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         hoster.createContext("/", exchange -> {
             try (exchange) {
-                exchange.getRequestBody().readAllBytes();
+                forms.add(new String(exchange.getRequestBody().readAllBytes()));
                 String path = exchange.getRequestURI().getPath();
                 requests.add(path);
                 byte[] answer = (path.equals("/sha1") ? "{\"success\":true,\"uploadNeeded\":false}"
-                        : "{\"success\":true,\"uuid\":\"" + ID + "\"}").getBytes();
+                        : "{\"success\":true,\"uuid\":\"" + assignedId + "\"}").getBytes();
                 exchange.sendResponseHeaders(200, answer.length);
                 exchange.getResponseBody().write(answer);
             }
@@ -77,10 +81,14 @@ class HostingOutlivesStartupCheckTest {
         Field unsafe = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
         unsafe.setAccessible(true);
         Object data = ((sun.misc.Unsafe) unsafe.get(null)).allocateInstance(DataConfig.class);
-        YamlConfiguration saved = new YamlConfiguration();
         saved.set("uuid", ID);
+        saved.set("uploadSecret", SECRET);
         for (Class<?> type = data.getClass(); type != null; type = type.getSuperclass()) {
             for (Field field : type.getDeclaredFields()) {
+                if (field.getType() == java.io.File.class) {
+                    field.setAccessible(true);
+                    field.set(data, temp.resolve("data.yml").toFile());
+                }
                 if (!FileConfiguration.class.isAssignableFrom(field.getType())) continue;
                 field.setAccessible(true);
                 field.set(data, saved);
@@ -138,6 +146,20 @@ class HostingOutlivesStartupCheckTest {
         startupCheckCancelled.set(true);
         AutoHost.initialize(startupCheckCancelled::get);
         assertEquals(null, server.asyncTimer);
+    }
+
+    /** The id of an older version's session is known to players, so magmaguy.com opens another one. */
+    @Test
+    void theServerGoesOnWithTheSessionItGetsAndShowsItsSecret() throws Exception {
+        assignedId = "99999999-2222-4333-8444-555555555555";
+        savedPackIsPublished();
+        timePasses();
+        server.asyncTimer.run();
+        assertEquals(List.of("/initialize", "/sha1", "/still_alive"), requests);
+        assertTrue(forms.stream().allMatch(form -> form.contains(SECRET)), forms::toString);
+        assertTrue(forms.get(0).contains(ID), forms.get(0));
+        assertTrue(forms.stream().skip(1).allMatch(form -> form.contains(assignedId) && !form.contains(ID)), forms::toString);
+        assertEquals(assignedId, saved.getString("uuid"));
     }
 
     /** Behind a proxy the same check starts the timer that renews the Bedrock files and the pack port. */

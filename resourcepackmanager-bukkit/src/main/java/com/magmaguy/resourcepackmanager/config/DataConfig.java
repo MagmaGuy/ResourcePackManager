@@ -5,6 +5,8 @@ import com.magmaguy.magmacore.config.ConfigurationFile;
 import com.magmaguy.magmacore.util.Logger;
 import com.magmaguy.resourcepackmanager.utils.RSPLogger;
 
+import java.security.SecureRandom;
+import java.util.HexFormat;
 import java.util.UUID;
 
 public class DataConfig extends ConfigurationFile {
@@ -54,6 +56,20 @@ public class DataConfig extends ConfigurationFile {
         } else {
             Logger.info("Successfully cleared UUID from config.");
         }
+    }
+
+    /**
+     * The secret this server sends to magmaguy.com with everything about its hosted pack, made on first use.
+     * The session's id does not show who is asking: it is in the pack link that every player gets.
+     */
+    public static synchronized String getUploadSecret() {
+        String secret = instance.getFileConfiguration().getString("uploadSecret");
+        if (secret != null && secret.matches("[0-9a-zA-Z]{32,128}")) return secret;
+        byte[] random = new byte[32];
+        new SecureRandom().nextBytes(random);
+        secret = HexFormat.of().formatHex(random);
+        save("uploadSecret", secret);
+        return secret;
     }
 
     /**

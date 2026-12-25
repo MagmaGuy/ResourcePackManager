@@ -140,6 +140,8 @@ public final class MagmaguyRspClient implements AutoCloseable {
     private final Logger log;
     private final CloseableHttpClient httpClient;
     private final int uploadSocketTimeoutSeconds;
+    /** Sent with every request about the hosted Java pack, or null. Never log it. */
+    private final String uploadSecret;
 
     private final Set<CloseableHttpClient> abortableClients =
             ConcurrentHashMap.newKeySet();
@@ -164,6 +166,17 @@ public final class MagmaguyRspClient implements AutoCloseable {
      * @param uploadSocketTimeoutSeconds  applied to upload calls (file transfers can take minutes)
      */
     public MagmaguyRspClient(Logger logger, int defaultSocketTimeoutSeconds, int uploadSocketTimeoutSeconds) {
+        this(logger, defaultSocketTimeoutSeconds, uploadSocketTimeoutSeconds, null);
+    }
+
+    /**
+     * @param uploadSecret what proves to magmaguy.com that a session belongs to this server. The session's id
+     *                     cannot do that: it is in the pack link, so every player knows it. A host from before
+     *                     the secret existed ignores it. Null for a client that hosts no Java pack.
+     */
+    public MagmaguyRspClient(Logger logger, int defaultSocketTimeoutSeconds, int uploadSocketTimeoutSeconds,
+                             String uploadSecret) {
+        this.uploadSecret = uploadSecret;
         this.log = logger != null ? logger : Logger.getLogger(MagmaguyRspClient.class.getName());
         if (STARTUP_OVERRIDE.warning() != null) this.log.warning(STARTUP_OVERRIDE.warning());
         this.httpClient = buildClient(defaultSocketTimeoutSeconds);
@@ -204,20 +217,26 @@ public final class MagmaguyRspClient implements AutoCloseable {
     // Existing protocol — preserves AutoHost's prior behavior
     // ------------------------------------------------------------------
 
+    /** The fields that name the session of a hosted Java pack. */
+    private MultipartEntityBuilder sessionForm(String uuid) {
+        MultipartEntityBuilder builder = MultipartEntityBuilder.create();
+        builder.addTextBody("uuid", uuid, ContentType.TEXT_PLAIN.withCharset(StandardCharsets.UTF_8));
+        if (uploadSecret != null) builder.addTextBody("secret", uploadSecret);
+        return builder;
+    }
+
     /**
      * POST {@code /rsp/initialize}. Pass {@code null} (or empty) to request a new
-     * UUID, or pass an existing one to resume that session.
+     * UUID, or pass an existing one to resume that session. The answer can name
+     * another UUID than the one asked for, when that session is not protected by
+     * this client's secret; the caller has to go on with the one it gets.
      *
      * @return the server-assigned uuid on success, or empty on error. Detailed
      *         error info is logged via JUL.
      */
     public Optional<String> initialize(String existingUuidOrNull) throws IOException {
         HttpPost httpPost = new HttpPost(requestBaseUrl() + "initialize");
-        MultipartEntityBuilder builder = MultipartEntityBuilder.create();
-        builder.addTextBody(
-                "uuid",
-                existingUuidOrNull == null ? "" : existingUuidOrNull,
-                ContentType.TEXT_PLAIN.withCharset(StandardCharsets.UTF_8));
+        MultipartEntityBuilder builder = sessionForm(existingUuidOrNull == null ? "" : existingUuidOrNull);
         httpPost.setEntity(builder.build());
 
         try (CloseableHttpResponse response = httpClient.execute(httpPost)) {
@@ -272,8 +291,7 @@ public final class MagmaguyRspClient implements AutoCloseable {
     public Sha1Result sha1Check(String uuid, String sha1) throws IOException {
         HttpPost httpPost = new HttpPost(requestBaseUrl() + "sha1");
 
-        MultipartEntityBuilder builder = MultipartEntityBuilder.create();
-        builder.addTextBody("uuid", uuid, ContentType.TEXT_PLAIN.withCharset(StandardCharsets.UTF_8));
+        MultipartEntityBuilder builder = sessionForm(uuid);
         builder.addTextBody("sha1", sha1, ContentType.TEXT_PLAIN.withCharset(StandardCharsets.UTF_8));
 
         HttpEntity entity = builder.build();
@@ -374,8 +392,7 @@ public final class MagmaguyRspClient implements AutoCloseable {
         try {
             HttpPost uploadRequest = new HttpPost(requestBaseUrl() + "upload");
 
-            MultipartEntityBuilder builder = MultipartEntityBuilder.create();
-            builder.addTextBody("uuid", uuid, ContentType.TEXT_PLAIN.withCharset(StandardCharsets.UTF_8));
+            MultipartEntityBuilder builder = sessionForm(uuid);
             if (expectedSha1 != null && !expectedSha1.isBlank()) {
                 builder.addTextBody(
                         "sha1",
@@ -416,10 +433,7 @@ public final class MagmaguyRspClient implements AutoCloseable {
      */
     public boolean stillAlive(String uuid) throws IOException {
         HttpPost httpPost = new HttpPost(requestBaseUrl() + "still_alive");
-
-        MultipartEntityBuilder builder = MultipartEntityBuilder.create();
-        builder.addTextBody("uuid", uuid);
-        httpPost.setEntity(builder.build());
+        httpPost.setEntity(sessionForm(uuid).build());
 
         try (CloseableHttpResponse response = httpClient.execute(httpPost)) {
             String responseString = readEntity(response.getEntity());
@@ -504,10 +518,7 @@ public final class MagmaguyRspClient implements AutoCloseable {
      */
     public void downloadDataCompliance(String uuid, File destination) throws IOException {
         HttpPost httpPost = new HttpPost(requestBaseUrl() + "data_compliance");
-
-        MultipartEntityBuilder builder = MultipartEntityBuilder.create();
-        builder.addTextBody("uuid", uuid);
-        httpPost.setEntity(builder.build());
+        httpPost.setEntity(sessionForm(uuid).build());
 
         try (CloseableHttpResponse response = httpClient.execute(httpPost)) {
             int statusCode = response.getCode();

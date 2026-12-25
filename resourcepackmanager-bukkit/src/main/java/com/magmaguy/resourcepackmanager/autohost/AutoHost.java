@@ -903,7 +903,7 @@ public class AutoHost {
         boolean needsClient = remoteJavaAllowed() || (javaDeliveryEnabled && DefaultConfig.isOutsideChecks())
                 || (networkModeActive && networkServicesEnabled());
         client = needsClient ? new MagmaguyRspClient(ResourcePackManager.plugin.getLogger(),
-                DEFAULT_SOCKET_TIMEOUT, UPLOAD_SOCKET_TIMEOUT) : null;
+                DEFAULT_SOCKET_TIMEOUT, UPLOAD_SOCKET_TIMEOUT, DataConfig.getUploadSecret()) : null;
 
         // In network mode, start the always-on backend HTTP server immediately so the
         // proxy plugin's NetworkSync can pull /bedrock.zip and /mappings.json from
@@ -1792,7 +1792,8 @@ public class AutoHost {
         List<String> found = new ArrayList<>();
         // A client of its own: the hosting client is closed and replaced by reloads, and absent when hosting is off.
         try (MagmaguyRspClient ownClient = new MagmaguyRspClient(
-                ResourcePackManager.plugin.getLogger(), DEFAULT_SOCKET_TIMEOUT, UPLOAD_SOCKET_TIMEOUT)) {
+                ResourcePackManager.plugin.getLogger(), DEFAULT_SOCKET_TIMEOUT, UPLOAD_SOCKET_TIMEOUT,
+                DataConfig.getUploadSecret())) {
             String session = rspUUID != null ? rspUUID : DataConfig.getRspUUID();
             Path data = folder.resolve("data.zip");
             Files.deleteIfExists(data);
