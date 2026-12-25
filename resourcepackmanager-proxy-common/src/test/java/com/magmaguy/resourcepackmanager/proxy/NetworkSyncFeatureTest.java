@@ -261,6 +261,51 @@ class NetworkSyncFeatureTest {
         }
     }
 
+    /** A login server without the plugin has the same Minecraft port, and the relay still has an older upload. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void anOlderUploadDoesNotJoinThePackCopiedFromTheServerItself(@TempDir Path tempDir) throws Exception {
+        Fixture current = writeFixture(tempDir.resolve("current"), "current_pack");
+        Fixture older = writeFixture(tempDir.resolve("older"), "older_upload");
+        List<String> diagnostics = new CopyOnWriteArrayList<>();
+        List<MergedPack> published = new CopyOnWriteArrayList<>();
+        // Bound to 127.0.0.1 alone, so nothing answers for the login server on 127.0.0.2.
+        HttpServer server = HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                String path = exchange.getRequestURI().getPath();
+                Path file = path.equals(PackHttpServer.BEDROCK_PACK_PATH) ? current.pack()
+                        : path.equals(PackHttpServer.GEYSER_MAPPINGS_PATH) ? current.mappings() : null;
+                byte[] body = file == null ? new byte[0] : Files.readAllBytes(file);
+                exchange.sendResponseHeaders(file == null ? 404 : 200, file == null ? -1 : body.length);
+                if (file != null) exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        int httpPort = server.getAddress().getPort();
+        try (Registry registry = new Registry()) {
+            registry.announce("backend-a", httpPort - OFFSET, httpPort);
+            registry.relay("backend-a", older);
+            NetworkSync sync = new NetworkSync(logger(diagnostics), noScheduler(),
+                    () -> List.of(new BackendListProvider.Backend("lobby", "127.0.0.1", httpPort - OFFSET),
+                            new BackendListProvider.Backend("login", "127.0.0.2", httpPort - OFFSET)),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, true, true, false, null),
+                    mixerLogger(diagnostics), null, NETWORK_KEY, pack -> { if (pack != null) published.add(pack); }, null);
+            try {
+                for (int poll = 0; poll < 6; poll++) sync.pollOnce();
+                Path merged = published.get(published.size() - 1).packFile().toPath();
+                assertPackContains(merged, current);
+                try (ZipFile zip = new ZipFile(merged.toFile())) {
+                    assertNull(zip.getEntry(older.texture()), "from an upload the server itself has replaced since");
+                }
+            } finally {
+                sync.stop();
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void theConsoleSaysOnceWhichServersTheProxyCannotTellApart(@TempDir Path tempDir) throws Exception {

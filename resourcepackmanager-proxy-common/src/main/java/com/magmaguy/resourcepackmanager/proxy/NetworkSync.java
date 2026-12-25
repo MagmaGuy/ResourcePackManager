@@ -662,10 +662,10 @@ public final class NetworkSync {
                             && z.kind() == FetchOutcome.Kind.NOT_FOUND_404;
                     if (!packAuthoritativelyAbsent
                             && endpoint.backendId() != null && !endpoint.backendId().isBlank()
-                            // Without knowing whose relay files these are, they only stand in for
-                            // a server nothing was ever copied from.
+                            // Without knowing whose relay files these are, they only stand in when
+                            // nothing was ever copied from any server they can belong to.
                             && (!ambiguousBackendIds.contains(endpoint.backendId())
-                            || !isCommittedArtifactSet(backendInbox))) {
+                            || !hasDirectCopy(endpoint.backendId(), backends))) {
                         correlatedHardFailures.put(sanitized, endpoint.backendId());
                     }
                 }
@@ -786,6 +786,15 @@ public final class NetworkSync {
 
     private boolean isActive(long generation) {
         return !stopped && lifecycleGeneration.get() == generation;
+    }
+
+    /** Whether the files of any listed server that this identity fits were copied from the server itself. */
+    private boolean hasDirectCopy(String backendId, List<BackendListProvider.Backend> backends) {
+        for (BackendListProvider.Backend backend : backends) {
+            if (backendId.equals(resolveBackendHttpEndpoint(backend, networkHttpOffset, announcedEndpoints).backendId())
+                    && isCommittedArtifactSet(new File(inboxRoot, sanitizeBackendName(backend.name())))) return true;
+        }
+        return false;
     }
 
     /**
