@@ -82,6 +82,11 @@ public final class MergeOperations {
             mergedJson = this.mergeItemsModels(json1, json2);
         } else if (targetFile.getName().equals("sounds.json")) {
             mergedJson = this.mergeSoundsJson(json1, json2);
+        } else if (targetFile.getPath().replace("\\", "/").contains("/font/")) {
+            // The client draws a character with the first provider in the list that has it.
+            mergedJson = this.mergeJsonObjects(json1, json2);
+            if (json1.get("providers") instanceof JsonArray lower && json2.get("providers") instanceof JsonArray higher)
+                mergedJson.add("providers", this.mergeJsonArrays(higher, lower));
         } else {
             mergedJson = this.mergeJsonObjects(json1, json2);
         }
