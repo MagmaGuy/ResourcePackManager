@@ -143,6 +143,8 @@ public final class NetworkSync {
 
     /** Per-backend HTTP timeout. Tight enough that a dead backend doesn't stall a poll. */
     private static final Duration PER_BACKEND_TIMEOUT = Duration.ofSeconds(5);
+    /** How long a server may send nothing in the middle of an answer before the request ends. */
+    private static final Duration MAX_SILENCE = Duration.ofSeconds(60);
 
     /** Far above any pack a client accepts; only keeps an endless answer from filling the disk. */
     private static final long MAX_PACK_ANSWER_BYTES = 1024L * 1024L * 1024L;
@@ -1774,13 +1776,21 @@ public final class NetworkSync {
     /**
      * {@link HttpResponse.BodyHandlers#ofFile}, except that an answer over {@code maxBytes} fails the
      * request. Whoever answers on a backend's port decides how much is sent, before anything is checked.
+     * It also fails when nothing arrives for {@link #MAX_SILENCE}: the request's own timeout ends with
+     * the headers, and a server that crashed halfway through would otherwise hold every later poll up.
      */
     static HttpResponse.BodyHandler<Path> toFile(Path file, long maxBytes) {
+        return toFile(file, maxBytes, MAX_SILENCE);
+    }
+
+    static HttpResponse.BodyHandler<Path> toFile(Path file, long maxBytes, Duration maxSilence) {
         return response -> new HttpResponse.BodySubscriber<>() {
             private final HttpResponse.BodySubscriber<Path> target = HttpResponse.BodySubscribers.ofFile(
                     file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
             private java.util.concurrent.Flow.Subscription subscription;
             private long remaining = maxBytes;
+            private long lastDataNanos;
+            private boolean ended;
 
             @Override
             public java.util.concurrent.CompletionStage<Path> getBody() {
@@ -1788,31 +1798,56 @@ public final class NetworkSync {
             }
 
             @Override
-            public void onSubscribe(java.util.concurrent.Flow.Subscription subscription) {
+            public synchronized void onSubscribe(java.util.concurrent.Flow.Subscription subscription) {
                 this.subscription = subscription;
                 target.onSubscribe(subscription);
+                lastDataNanos = System.nanoTime();
+                watch(maxSilence.toNanos());
             }
 
             @Override
-            public void onNext(List<java.nio.ByteBuffer> buffers) {
-                if (remaining < 0) return;
+            public synchronized void onNext(List<java.nio.ByteBuffer> buffers) {
+                if (ended) return;
                 for (java.nio.ByteBuffer buffer : buffers) remaining -= buffer.remaining();
-                if (remaining >= 0) {
-                    target.onNext(buffers);
+                if (remaining < 0) {
+                    fail("the answer is larger than " + maxBytes + " bytes");
                     return;
                 }
+                target.onNext(buffers);
+                lastDataNanos = System.nanoTime();
+            }
+
+            @Override
+            public synchronized void onError(Throwable failure) {
+                if (ended) return;
+                ended = true;
+                target.onError(failure);
+            }
+
+            @Override
+            public synchronized void onComplete() {
+                if (ended) return;
+                ended = true;
+                target.onComplete();
+            }
+
+            private void fail(String reason) {
+                ended = true;
+                // The reason first: ending the connection makes the client report a cut-off answer.
+                target.onError(new IOException(reason));
                 subscription.cancel();
-                target.onError(new IOException("the answer is larger than " + maxBytes + " bytes"));
             }
 
-            @Override
-            public void onError(Throwable failure) {
-                if (remaining >= 0) target.onError(failure);
+            private void watch(long nanos) {
+                java.util.concurrent.CompletableFuture.delayedExecutor(nanos, java.util.concurrent.TimeUnit.NANOSECONDS)
+                        .execute(this::checkSilence);
             }
 
-            @Override
-            public void onComplete() {
-                if (remaining >= 0) target.onComplete();
+            private synchronized void checkSilence() {
+                if (ended) return;
+                long left = maxSilence.toNanos() - (System.nanoTime() - lastDataNanos);
+                if (left > 0) watch(left);
+                else fail("the server stopped sending in the middle of the answer");
             }
         };
     }

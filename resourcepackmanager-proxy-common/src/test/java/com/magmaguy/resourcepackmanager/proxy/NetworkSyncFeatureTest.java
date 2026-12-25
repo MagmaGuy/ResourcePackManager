@@ -301,6 +301,42 @@ class NetworkSyncFeatureTest {
         }
     }
 
+    /** A server that crashes or loses its network halfway through leaves the connection open and silent. */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void aDownloadThatFallsSilentEnds(@TempDir Path tempDir) throws Exception {
+        try (java.net.ServerSocket silent = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            Thread server = new Thread(() -> {
+                try (java.net.Socket client = silent.accept()) {
+                    client.getInputStream().read(new byte[4096]);
+                    java.io.OutputStream out = client.getOutputStream();
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    // Slow but steady for longer than the allowed silence, then nothing more.
+                    for (int part = 0; part < 8; part++) {
+                        out.write(new byte[1000]);
+                        out.flush();
+                        Thread.sleep(150);
+                    }
+                    client.getInputStream().read();
+                } catch (IOException | InterruptedException ended) {
+                    // The client gave up, as it should.
+                }
+            });
+            server.setDaemon(true);
+            server.start();
+            Path file = tempDir.resolve("pack.part");
+            var request = java.net.http.HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + silent.getLocalPort() + "/"))
+                    .timeout(java.time.Duration.ofSeconds(5)).build();
+            long started = System.nanoTime();
+            IOException failure = assertThrows(IOException.class, () -> java.net.http.HttpClient.newHttpClient()
+                    .send(request, NetworkSync.toFile(file, 2_000_000L, java.time.Duration.ofMillis(700))));
+            long millis = (System.nanoTime() - started) / 1_000_000L;
+            assertTrue(failure.getMessage().contains("stopped sending"), failure.toString());
+            assertTrue(millis >= 1_500L && millis < 10_000L, millis + " ms");
+            assertEquals(8000L, Files.size(file));
+        }
+    }
+
     /** The hoster's list of announced backends, on loopback. */
     private static final class Registry implements AutoCloseable {
         private final java.util.Map<String, String> announced = new java.util.concurrent.ConcurrentSkipListMap<>();
