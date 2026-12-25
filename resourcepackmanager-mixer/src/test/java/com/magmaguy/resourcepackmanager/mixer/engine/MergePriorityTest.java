@@ -192,12 +192,14 @@ class MergePriorityTest {
 
     @Test
     void theFolderTheServerIsInDoesNotDecideHowFilesAreJoined() throws Exception {
-        root = Files.createDirectories(root.resolve("lang").resolve("server"));
+        root = Files.createDirectories(root.resolve("lang").resolve("items").resolve("server"));
         String model = "assets/shared/models/block/a.json";
-        Path merged = mix(Map.of(model, "{\"textures\":{\"0\":\"high:a\"}}"),
-                Map.of(model, "{\"textures\":{\"1\":\"low:a\"},\"elements\":[{\"from\":[0,0,0],\"to\":[1,1,1]}]}"));
+        String text = "assets/shared/lang/en_us.json";
+        Path merged = mix(Map.of(text, "{\"high\":\"high\"}", model, "{\"textures\":{\"0\":\"high:a\"}}"),
+                Map.of(text, "{\"low\":\"low\"}", model, "{\"textures\":{\"1\":\"low:a\"},\"elements\":[{\"from\":[0,0,0],\"to\":[1,1,1]}]}"));
         assertFalse(json(merged, model).has("elements"), "the higher priority model is used as it is");
         assertFalse(json(merged, model).getAsJsonObject("textures").has("1"));
+        assertEquals(java.util.Set.of("high", "low"), json(merged, text).keySet());
     }
 
     /** Mixes packs given from the highest priority to the lowest and returns the merged folder. */

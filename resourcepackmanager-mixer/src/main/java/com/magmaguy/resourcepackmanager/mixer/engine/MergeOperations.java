@@ -100,7 +100,7 @@ public final class MergeOperations {
             mergedJson = this.mergeItemsModels(json1, json2);
         } else if (targetFile.getName().equals("sounds.json")) {
             mergedJson = this.mergeSoundsJson(json1, json2);
-        } else if (targetFile.getPath().replace("\\", "/").contains("/font/")) {
+        } else if (pathInPack(targetFile).contains("/font/")) {
             // The client draws a character with the first provider in the list that has it.
             mergedJson = this.mergeJsonObjects(json1, json2);
             if (json1.get("providers") instanceof JsonArray lower && json2.get("providers") instanceof JsonArray higher)
@@ -141,10 +141,14 @@ public final class MergeOperations {
      * Files like sounds.json, lang files, atlases, fonts, and vanilla item model overrides can be merged.
      * Custom model files, blockstates, equipment layers, etc. have fixed-size arrays that break when concatenated.
      */
-    boolean isMergeableJsonFile(File file) {
+    /** Only the path inside the pack says what a file is. The server may be in a folder called "lang" itself. */
+    private static String pathInPack(File file) {
         String path = file.getPath().replace("\\", "/");
-        // Only the path inside the pack counts. The server may be in a folder called "lang" itself.
-        path = path.substring(Math.max(0, path.lastIndexOf("/assets/")));
+        return path.substring(Math.max(0, path.lastIndexOf("/assets/")));
+    }
+
+    boolean isMergeableJsonFile(File file) {
+        String path = pathInPack(file);
         String fileName = file.getName();
 
         // sounds.json files should be merged
@@ -898,7 +902,7 @@ public final class MergeOperations {
     }
 
     private boolean isLegacyItemModel(File file) {
-        return file.getPath().replace("\\", "/").contains("/minecraft/models/item/");
+        return pathInPack(file).contains("/minecraft/models/item/");
     }
 
     private JsonObject mergeLegacyItemModelOverrides(JsonObject source, JsonObject target) {
@@ -945,7 +949,7 @@ public final class MergeOperations {
     }
 
     private boolean isItemsFile(File file) {
-        String path = file.getPath().replace("\\", "/");
+        String path = pathInPack(file);
         return path.contains("/items/") && !path.contains("/models/item/");
     }
 
