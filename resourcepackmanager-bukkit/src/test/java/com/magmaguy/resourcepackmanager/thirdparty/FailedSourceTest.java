@@ -315,6 +315,53 @@ final class FailedSourceTest {
                     server.warnings::toString);
     }
 
+    @Test
+    void aDownloadWithoutAnEndDoesNotHoldBackTheOtherPacks() throws Exception {
+        http.removeContext("/");
+        http.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, 0);
+                for (byte[] chunk = new byte[64 << 10]; ; ) exchange.getResponseBody().write(chunk);
+            }
+        });
+        set(ThirdPartyResourcePack.class, "maxDownloadBytes", 4L << 20);
+        try {
+            good();
+            download();
+            org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(30), this::runUntilMerged);
+            assertEquals("good", merged("good.txt"));
+            assertNotices(1, "It is missing from the merged pack");
+            assertTrue(server.warnings.stream().anyMatch(line -> line.contains("too large")), server.warnings::toString);
+        } finally {
+            set(ThirdPartyResourcePack.class, "maxDownloadBytes", 1L << 30);
+        }
+    }
+
+    @Test
+    void aReloadEndsADownloadThatIsRunning() throws Exception {
+        var started = new java.util.concurrent.CountDownLatch(1);
+        http.removeContext("/");
+        http.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, 0);
+                started.countDown();
+                for (byte[] chunk = new byte[1024]; ; Thread.sleep(20)) {
+                    exchange.getResponseBody().write(chunk);
+                    exchange.getResponseBody().flush();
+                }
+            } catch (InterruptedException ended) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        download();
+        var staging = java.util.concurrent.CompletableFuture.supplyAsync(FailedSourceTest::prepare);
+        assertTrue(started.await(10, java.util.concurrent.TimeUnit.SECONDS));
+        ThirdPartyResourcePack.shutdown();
+        assertFalse(staging.get(10, java.util.concurrent.TimeUnit.SECONDS));
+    }
+
+    /** What a server that was killed while it packed a plugin's folder leaves behind. */
+    /** Out of memory, or a class that is gone after the jar was swapped, is no RuntimeException. */
     /** How many merges the watchdog starts in so many seconds. */
     private int mergesWithin(int seconds) {
         int merges = 0;

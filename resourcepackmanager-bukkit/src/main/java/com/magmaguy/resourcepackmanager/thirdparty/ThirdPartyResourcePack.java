@@ -889,6 +889,24 @@ public class ThirdPartyResourcePack {
         }
     }
 
+    /** More than any pack a client accepts, as for the packs a proxy fetches. */
+    private static long maxDownloadBytes = 1L << 30;
+    /** A server that keeps sending without an end, however slowly, must not hold up the other packs for good. */
+    private static final long MAX_DOWNLOAD_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(5);
+
+    private static void download(InputStream from, Path to, long generation) throws IOException {
+        long deadline = System.nanoTime() + MAX_DOWNLOAD_NANOS;
+        long total = 0L;
+        byte[] buffer = new byte[64 * 1024];
+        try (var out = Files.newOutputStream(to)) {
+            for (int read; (read = from.read(buffer)) >= 0; out.write(buffer, 0, read)) {
+                if ((total += read) > maxDownloadBytes) throw new IOException("the answer is too large, more than " + (maxDownloadBytes >> 20) + " MB");
+                if (System.nanoTime() > deadline) throw new IOException("the download took longer than 5 minutes");
+                if (generation != watchdogGeneration) throw new IOException("the plugin is reloading");
+            }
+        }
+    }
+
     // A server that accepts nothing or sends nothing must not hold up the merge for minutes.
     private static CloseableHttpClient downloadClient() {
         return HttpClients.custom()
@@ -910,6 +928,7 @@ public class ThirdPartyResourcePack {
         // are only sent while that copy is intact, so a 304 always reuses the exact bytes the
         // server last sent; a changed pack still comes back as a full 200 download.
         RemoteValidators validators = readRemoteValidators();
+        long generation = watchdogGeneration;
         try (CloseableHttpClient httpClient = downloadClient()) {
             HttpGet httpGet = new HttpGet(url);
             if (validators != null) {
@@ -931,7 +950,15 @@ public class ThirdPartyResourcePack {
                     if (responseEntity != null) {
                         try (InputStream inStream = responseEntity.getContent()) {
                             // The sidecar names the SHA-1 of the copy it describes, so an old one is ignored.
-                            publishToMixer(candidate -> Files.copy(inStream, candidate, StandardCopyOption.REPLACE_EXISTING));
+                            publishToMixer(candidate -> {
+                                try {
+                                    download(inStream, candidate, generation);
+                                } catch (IOException given) {
+                                    // Closing an answer reads the rest of it first, which may have no end.
+                                    httpGet.abort();
+                                    throw given;
+                                }
+                            });
                             RSPLogger.detail("Successfully downloaded the resource pack to " + getTarget());
                             writeRemoteValidators(getTarget().toFile(),
                                     response.getFirstHeader("ETag") == null ? null : response.getFirstHeader("ETag").getValue(),
