@@ -220,10 +220,34 @@ class PlayerHostRoutesTest {
         assertEquals(2, outsideUrls.size());
 
         // The confirmation still ends in time, however long the checker stays away.
-        age(routes, PlayerHostRoutes.TRUST_MILLIS);
+        age(routes, PlayerHostRoutes.TRUST_MILLIS - PlayerHostRoutes.WINDOW_MILLIS - 5 * 60_000L);
+        routes.prepare(claim);
+        assertEquals(3, outsideUrls.size());
+        assertEquals("http://play.example.com:25565", routes.trustedBase(claim));
+        age(routes, 6 * 60_000L);
         assertNull(routes.trustedBase(claim));
         routes.prepare(claim);
+        assertEquals(4, outsideUrls.size(), "and the address is checked again at once");
         assertNull(routes.trustedBase(claim));
+    }
+
+    @Test
+    void ourOwnListenerIsNotKeptWhenItNoLongerAnswers() throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean answers = new java.util.concurrent.atomic.AtomicBoolean(true);
+        // A public address of this machine: asked from here first, and only then from outside.
+        PlayerHostRoutes routes = new PlayerHostRoutes(verifier, Runnable::run, url -> {
+            throw new IOException("magmaguy.com is down");
+        }, listeners("203.0.114.7", Set.of()), List::of, (destination, path, timeout) -> {
+            if (!answers.get()) throw new IOException("closed");
+            assertTrue(verifier.observe(path.substring(path.lastIndexOf('-') + 1)));
+        }, name -> { throw new UnknownHostException(name); });
+        HostPort claim = HostPort.parse("203.0.114.7", port);
+        routes.prepare(claim);
+        assertEquals(claim.httpBase(), routes.trustedBase(claim));
+        answers.set(false);
+        age(routes, PlayerHostRoutes.WINDOW_MILLIS + 1);
+        routes.prepare(claim);
+        assertNull(routes.trustedBase(claim), "a check that ran and failed counts");
     }
 
     @Test
@@ -250,6 +274,9 @@ class PlayerHostRoutesTest {
         ((java.util.Map<String, PlayerHostRoutes.Entry>) field.get(routes)).replaceAll((key, entry) ->
                 new PlayerHostRoutes.Entry(entry.address(), entry.trust(), entry.detail(), entry.atMillis() - millis,
                         entry.checked()));
+        var postponed = PlayerHostRoutes.class.getDeclaredField("postponed");
+        postponed.setAccessible(true);
+        ((java.util.Map<String, Long>) postponed.get(routes)).replaceAll((key, until) -> until - millis);
     }
 
     @Test

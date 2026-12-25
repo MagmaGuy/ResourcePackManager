@@ -428,21 +428,27 @@ public final class PlayerHostRoutes {
                             "a request to this server's own listener was not answered as a pack request",
                             System.currentTimeMillis(), true);
                 }
-                return outside(address);
+                // This server's own request did not arrive, so an earlier confirmation is not kept.
+                return outside(address, false);
             case OUTSIDE:
-                return outside(address);
+                return outside(address, true);
             default:
                 return entry(address, Trust.UNTRUSTED, "not a usable address");
         }
     }
 
-    /** Has the outside checker request a public address. This server sends nothing to it itself. */
-    private Entry outside(HostPort address) {
+    /**
+     * Has the outside checker request a public address. This server sends nothing to it itself.
+     *
+     * @param keepConfirmed whether an earlier confirmation stands when this check cannot run
+     */
+    private Entry outside(HostPort address, boolean keepConfirmed) {
         if (outsideProbe == null) {
             return entry(address, Trust.UNTRUSTED, "a public address, and no outside check is available");
         }
         if (!outsideBudget()) {
-            return notRun(entry(address, Trust.UNTRUSTED, "a public address; outside checks are used up for now"));
+            Entry unchecked = entry(address, Trust.UNTRUSTED, "a public address; outside checks are used up for now");
+            return keepConfirmed ? notRun(unchecked) : unchecked;
         }
         String base = address.httpBase();
         RouteVerifier.Result result = verifier.verifyFromOutside(
@@ -452,7 +458,7 @@ public final class PlayerHostRoutes {
         // address that is not public, or an outside checker that could not run says nothing about it.
         Entry found = new Entry(address, verified ? Trust.TRUSTED : Trust.UNTRUSTED, result.detail(),
                 System.currentTimeMillis(), !verified && result.reachedAddress());
-        return result.outcome() == RouteVerifier.Outcome.UNKNOWN ? notRun(found) : found;
+        return keepConfirmed && result.outcome() == RouteVerifier.Outcome.UNKNOWN ? notRun(found) : found;
     }
 
     /**
@@ -466,7 +472,7 @@ public final class PlayerHostRoutes {
         Entry known = entries.get(authority);
         long now = System.currentTimeMillis();
         if (known == null || known.trust() != Trust.TRUSTED || now - known.atMillis() >= TRUST_MILLIS) return otherwise;
-        postponed.put(authority, now + WINDOW_MILLIS);
+        postponed.put(authority, Math.min(now + WINDOW_MILLIS, known.atMillis() + TRUST_MILLIS));
         return known;
     }
 
