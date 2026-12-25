@@ -54,6 +54,16 @@ class UnusualContentTest {
         assertEquals(2, icons.size());
     }
 
+    @Test
+    void aTextureInTheObjectFormIsUsed() throws Exception {
+        newPack();
+        item("glass");
+        write("assets/test/models/item/glass.json", "{\"parent\":\"minecraft:item/generated\",\"textures\":"
+                + "{\"layer0\":{\"sprite\":\"test:item/glass\",\"force_translucent\":true}}}");
+        assertTrue(convert());
+        assertEquals(List.of("test:glass"), mapped());
+    }
+
     private Map<String, Integer> atlasHeights(String... names) throws Exception {
         Map<String, Integer> heights = new TreeMap<>();
         try (ZipFile zip = new ZipFile(new File(out, BedrockConversion.BEDROCK_PACK_NAME + ".zip"))) {
