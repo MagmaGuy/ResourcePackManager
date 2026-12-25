@@ -263,7 +263,9 @@ public final class BukkitBedrockConverterContext implements BedrockConverterCont
 
     @Override
     public boolean commitPublishedArtifactSet(File outputDir) {
-        return BedrockOutputPublication.publishCurrent(outputDir, this::isCancellationRequested);
+        if (!BedrockOutputPublication.publishCurrent(outputDir, this::isCancellationRequested)) return false;
+        GeyserPackProvider.packPublished();
+        return true;
     }
 
     @Override

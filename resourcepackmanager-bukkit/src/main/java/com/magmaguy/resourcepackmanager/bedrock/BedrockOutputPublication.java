@@ -201,6 +201,11 @@ public final class BedrockOutputPublication {
         }
     }
 
+    /** Removes what earlier runs of the server left in the output folder and nothing uses any more. */
+    public static void deleteLeftovers(File outputDir) {
+        GeyserPackCopies.deleteFromEarlierRuns(outputDir);
+    }
+
     /** Clears metadata cache immediately before stable publication paths mutate. */
     public static synchronized void invalidateCache() {
         cache = null;
@@ -214,6 +219,7 @@ public final class BedrockOutputPublication {
     public static synchronized boolean revokeAuthority(File outputDir) {
         revokedInThisJvm = true;
         cache = null;
+        GeyserPackProvider.packWithdrawn();
         boolean removed = true;
         if (outputDir != null) {
             Path marker = new File(outputDir, MARKER_NAME).toPath();

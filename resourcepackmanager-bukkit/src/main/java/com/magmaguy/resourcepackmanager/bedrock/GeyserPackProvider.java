@@ -4,6 +4,7 @@ import com.magmaguy.magmacore.util.Logger;
 import com.magmaguy.resourcepackmanager.ResourcePackManager;
 import com.magmaguy.resourcepackmanager.config.DefaultConfig;
 import com.magmaguy.resourcepackmanager.network.NetworkMode;
+import com.magmaguy.resourcepackmanager.utils.RSPLogger;
 import org.bukkit.Bukkit;
 import org.geysermc.geyser.api.GeyserApi;
 import org.geysermc.geyser.api.event.EventRegistrar;
@@ -23,12 +24,12 @@ import java.io.File;
  * memory for the rest of the session even after RSPM regenerated the pack on
  * disk, so the only way to recover was to delete the output folder and restart.
  * <p>
- * With this provider, every Bedrock joiner reads the pack live from
- * {@code <plugin>/output/ResourcePackManager_Bedrock.zip}. {@link PackCodec#path}
- * delegates to Geyser's {@code GeyserPathPackCodec} which re-opens the file per
- * {@code serialize()} call and invalidates its sha256/size cache when the file's
- * mtime changes. So if RSPM finishes mixing while the server is running, the
- * NEXT Bedrock player to join gets the fresh pack with no server restart.
+ * Every Bedrock joiner gets the version that is published at that moment, from a
+ * copy of its own that never changes ({@link GeyserPackCopies}). A new version
+ * counts for the NEXT player to join, with no server restart, and a download that
+ * is under way ends with the version it began with. The pack of the last run is
+ * offered from {@code onEnable} on: Geyser opens its port as soon as the server
+ * is up, which is long before a new mix is ready.
  * <p>
  * Currently-connected Bedrock players keep the pack they received at their own
  * join time — that's a Bedrock protocol constraint (pack handshake happens at
@@ -40,15 +41,29 @@ import java.io.File;
  */
 public final class GeyserPackProvider {
 
-    private static boolean registered = false;
+    /** One version of the pack, and the Geyser pack every player who joins shares, so it is read and hashed once. */
+    private record Offer(String sha1, File copy, ResourcePack pack) {
+    }
+
+    private static volatile boolean registered = false;
+    /** What players who join now get, or null. A new version replaces it, and only a withdrawal takes it away. */
+    private static volatile Offer offer;
+    /** Whether the published pack was looked at since {@link #register()}. */
+    private static volatile boolean prepared;
+    /** Held while a version is prepared, never by {@link #packWithdrawn()}. */
+    private static final Object PREPARING = new Object();
+    /** Held for a moment only, so that a pack withdrawn while it is prepared is not offered after all. */
+    private static final Object OFFER_LOCK = new Object();
+    private static long withdrawals;
 
     private GeyserPackProvider() {
     }
 
     /**
      * Registers a {@link SessionLoadResourcePacksEvent} subscriber so every
-     * Bedrock joiner picks up the latest mixed pack from disk. Safe to call
-     * even when Geyser isn't installed — checks the plugin presence first.
+     * Bedrock joiner gets the published pack. Called in {@code onEnable}, before
+     * Geyser lets anyone in. Safe to call even when Geyser isn't installed —
+     * checks the plugin presence first.
      */
     public static void register() {
         if (registered) return;
@@ -82,7 +97,10 @@ public final class GeyserPackProvider {
                     EventRegistrar.of(ResourcePackManager.plugin),
                     SessionLoadResourcePacksEvent.class,
                     GeyserPackProvider::onSessionLoadResourcePacks);
+            prepared = false;
             registered = true;
+            // Ready before the first player, without holding up the start. Whoever is faster waits for it.
+            Bukkit.getScheduler().runTaskAsynchronously(ResourcePackManager.plugin, GeyserPackProvider::prepareOnce);
         } catch (Throwable t) {
             // Defensive: any incompatibility with the running Geyser version (the API
             // surface we compile against is 2.9.6, runtime may differ) shouldn't kill
@@ -124,23 +142,90 @@ public final class GeyserPackProvider {
     }
 
     private static void onSessionLoadResourcePacks(SessionLoadResourcePacksEvent event) {
-        File outputDir = new File(ResourcePackManager.plugin.getDataFolder(), "output");
-        BedrockOutputPublication.Snapshot publication = BedrockOutputPublication.servable(outputDir);
-        if (publication == null) {
-            // First boot before any mix has completed, or a failed mix wiped the
-            // output. The user explicitly accepted this small window — the joiner
-            // just doesn't get a pack this one time.
-            return;
+        prepareOnce();
+        Offer current = offer;
+        if (current != null && !current.copy().isFile()) {
+            // Someone emptied the output folder.
+            prepare();
+            current = offer;
         }
+        if (current == null) return; // Nothing was ever converted, or conversion is off.
         try {
-            ResourcePack pack = ResourcePack.create(PackCodec.path(publication.pack().toPath()));
-            event.unregister(pack.uuid());
-            if (!event.register(pack)) {
+            event.unregister(current.pack().uuid());
+            if (!event.register(current.pack())) {
                 Logger.warn("Geyser refused the current RSPM Bedrock pack after same-UUID replacement (UUID "
-                        + pack.uuid() + ").");
+                        + current.pack().uuid() + ").");
             }
         } catch (Throwable t) {
             Logger.warn("Failed to register Bedrock pack for session: " + t.getMessage());
+        }
+    }
+
+    /** A new version was published. Called after its marker is written, so it is complete and checked. */
+    static void packPublished() {
+        if (registered) prepare();
+    }
+
+    /** The published pack may not be handed out any more. */
+    static void packWithdrawn() {
+        Offer withdrawn;
+        synchronized (OFFER_LOCK) {
+            withdrawals++;
+            withdrawn = offer;
+            offer = null;
+        }
+        if (withdrawn != null) GeyserPackCopies.replaced(withdrawn.copy());
+    }
+
+    private static void prepareOnce() {
+        if (prepared) return;
+        synchronized (PREPARING) {
+            if (!prepared) prepare();
+        }
+    }
+
+    /**
+     * Makes the published version the one that is offered. While it is being replaced there is none for a
+     * moment; the version offered so far then stays until the new one is complete.
+     */
+    private static void prepare() {
+        File outputDir = new File(ResourcePackManager.plugin.getDataFolder(), "output");
+        synchronized (PREPARING) {
+            try {
+                for (int attempt = 1; ; attempt++) {
+                    long seen;
+                    synchronized (OFFER_LOCK) {
+                        seen = withdrawals;
+                    }
+                    BedrockOutputPublication.Snapshot published = BedrockOutputPublication.servable(outputDir);
+                    if (published == null) return;
+                    Offer before = offer;
+                    if (before != null && before.sha1().equals(published.packSha1()) && before.copy().isFile()) return;
+                    File copy;
+                    try {
+                        copy = GeyserPackCopies.keep(published.pack(), published.packSha1());
+                    } catch (java.io.IOException failure) {
+                        if (attempt < 3) continue;
+                        throw failure;
+                    }
+                    Offer next = new Offer(published.packSha1(), copy, ResourcePack.create(PackCodec.path(copy.toPath())));
+                    boolean stillPublished;
+                    synchronized (OFFER_LOCK) {
+                        stillPublished = seen == withdrawals;
+                        if (stillPublished) offer = next;
+                    }
+                    if (!stillPublished) GeyserPackCopies.replaced(copy);
+                    else if (before != null) GeyserPackCopies.replaced(before.copy());
+                    if (stillPublished) RSPLogger.detail("Bedrock players who join from now on get the pack with SHA-1 "
+                            + next.sha1().substring(0, 8) + ".");
+                    return;
+                }
+            } catch (Throwable failure) {
+                Logger.warn("Could not prepare the Bedrock pack for Geyser, so Bedrock players who join now get "
+                        + (offer == null ? "none" : "the previous one") + ": " + failure.getMessage());
+            } finally {
+                prepared = true;
+            }
         }
     }
 }
