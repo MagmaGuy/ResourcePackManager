@@ -35,8 +35,9 @@ class BedrockPackMergerConflictsTest {
         File survival = server("survival", 50, "survival", Map.of("textures/a.png", "2", "textures/b.png", "2", "textures/c.png", "2", "textures/d.png", "2"));
         merge(lobby, survival);
         assertEquals(4, warnings.size(), warnings.toString());
-        assertTrue(warnings.get(0).contains("textures/a.png") && warnings.get(0).contains("lobby") && warnings.get(0).contains("survival"),
-                warnings.toString());
+        // Which file comes first is up to the file system.
+        for (String line : warnings.subList(0, 3))
+            assertTrue(line.matches(".*'lobby'.*'survival'.* textures/[abcd]\\.png\\..*"), line);
         assertTrue(warnings.get(3).contains("4"), warnings.toString());
     }
 
