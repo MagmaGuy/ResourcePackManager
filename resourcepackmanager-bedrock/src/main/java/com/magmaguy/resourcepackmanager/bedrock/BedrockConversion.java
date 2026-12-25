@@ -593,6 +593,15 @@ public class BedrockConversion {
     }
 
     /**
+     * Whether nothing but the vanilla item's own state leads to this look. The vanilla fishing rod's
+     * definition asks whether it is cast.
+     */
+    private static boolean isVanillaLook(ResolvedLeaf leaf) {
+        return leaf.predicates().stream().allMatch(predicate -> predicate instanceof PredicateRecord.Condition condition
+                && condition.property().equals("fishing_rod_cast"));
+    }
+
+    /**
      * Generic pipeline entry point: scans non-FMM items definitions, walks each model tree,
      * and for every leaf either (a) copies the layer0 PNG and registers a flat-icon entry,
      * or (b) emits Bedrock geometry/attachable/animation files via the Fmm* converters and
@@ -665,9 +674,9 @@ public class BedrockConversion {
                 // Bedrock player ("overrides the vanilla item model without additional
                 // predicates"), untinted, while placed blocks stay vanilla. Bedrock keeps
                 // its own item instead, as for legacy overrides and plain retextures.
-                if (def.isRootVanillaItem() && leaves.stream().anyMatch(leaf -> leaf.predicates().isEmpty())) {
+                if (def.isRootVanillaItem() && leaves.stream().anyMatch(BedrockConversion::isVanillaLook)) {
                     vanillaRetextures.add(def.itemIdentifier());
-                    leaves = leaves.stream().filter(leaf -> !leaf.predicates().isEmpty()).toList();
+                    leaves = leaves.stream().filter(leaf -> !isVanillaLook(leaf)).toList();
                 }
                 if (leaves.isEmpty()) continue;
                 List<String> carriers = def.hasExplicitBaseItems() || def.isRootVanillaItem()

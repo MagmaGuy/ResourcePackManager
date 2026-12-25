@@ -94,6 +94,24 @@ class UnusualContentTest {
     }
 
     @Test
+    void thePlainFishingRodStaysBedrocksOwn() throws Exception {
+        newPack();
+        for (String name : List.of("rod", "rod_cast", "plain", "plain_cast")) flat(name);
+        for (String name : List.of("fishing_rod", "fishing_rod_cast")) write("assets/minecraft/models/item/" + name + ".json",
+                "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"test:item/" + name.replace("fishing_rod", "plain") + "\"}}");
+        String cast = "{\"type\":\"condition\",\"property\":\"fishing_rod/cast\",\"on_true\":{\"type\":\"model\",\"model\":\"%1$s_cast\"},"
+                + "\"on_false\":{\"type\":\"model\",\"model\":\"%1$s\"}}";
+        write("assets/minecraft/items/fishing_rod.json", "{\"model\":{\"type\":\"range_dispatch\",\"property\":\"custom_model_data\","
+                + "\"entries\":[{\"threshold\":7,\"model\":" + cast.formatted("test:item/rod") + "}],"
+                + "\"fallback\":" + cast.formatted("minecraft:item/fishing_rod") + "}}");
+        assertTrue(convert());
+        List<Integer> predicates = new java.util.ArrayList<>();
+        for (JsonElement entry : mappings().getAsJsonObject("items").getAsJsonArray("minecraft:fishing_rod"))
+            predicates.add(entry.getAsJsonObject().getAsJsonArray("predicate").size());
+        assertEquals(List.of(2, 2), predicates, "the custom rod at rest and cast, and nothing for the plain one");
+    }
+
+    @Test
     void aTallTextureIsCutOnlyWhenItIsAnimated() throws Exception {
         newPack();
         cube("tall", 16, 32);
