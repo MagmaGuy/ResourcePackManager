@@ -702,8 +702,17 @@ public class AutoHost {
      */
     public static void acceptProxyAddress(Player player, String payload) {
         // Arrives right behind the key; one that comes first is kept as received until the key is there.
+        String key = NetworkMode.getNetworkKey();
+        if (NetworkMode.isKeyUnconfirmed()) {
+            BackendAddressMessage message = BackendAddressMessage.decode(payload, key, player.getUniqueId(),
+                    System.currentTimeMillis());
+            // Whoever names this server's own public address learns nothing from what the key opens. Any other
+            // address may be a trap: checking it would show its owner where this server is.
+            if (message != null && isOwnPublicAddress(message.host())) NetworkMode.confirmKey();
+            else key = null;
+        }
         ProxyAddressBook.Outcome outcome = PROXY_ADDRESSES.offer(player.getUniqueId(), payload,
-                NetworkMode.getNetworkKey(), System.currentTimeMillis());
+                key, System.currentTimeMillis());
         String host = PROXY_ADDRESSES.latestHost();
         switch (outcome) {
             case REJECTED -> RSPLogger.detail("Ignored an address message on the proxy channel for " + player.getName()
@@ -722,6 +731,15 @@ public class AutoHost {
             default -> {
             }
         }
+    }
+
+    /** Compares text only. Looking a name up would already tell its owner that this server exists. */
+    private static boolean isOwnPublicAddress(String host) {
+        String named = BackendAddressMessage.selfHostCandidate(host);
+        if (named == null) return false;
+        Optional<String> detected = cachedPublicIp;
+        return detected != null && detected.isPresent() && named.equals(detected.get().trim())
+                || named.equalsIgnoreCase(DefaultConfig.getSelfHostExternalHost().trim());
     }
 
     /** Offers that arrived before this backend had a key to check them with, as received. */
@@ -750,6 +768,11 @@ public class AutoHost {
         if (run == null || !run.active()) return;
         run.relayRetry().reset();
         requestRelayReconcile(run, BEDROCK_PUBLICATION_GENERATION.get());
+    }
+
+    /** The proxy has used the key: what waited for that goes on. Called on any thread. */
+    public static void networkKeyConfirmed() {
+        runOnServerThread(AutoHost::networkKeyArrived);
     }
 
     /** Drop a player's delivery bookkeeping when they leave. */
@@ -1880,7 +1903,7 @@ public class AutoHost {
                 && !MagmaguyRspClient.isRemoteRelayDisabled()) {
             try {
                 String networkKey = NetworkMode.getNetworkKey();
-                if (networkKey != null && !networkKey.isBlank()) {
+                if (networkKey != null && !networkKey.isBlank() && !NetworkMode.isKeyUnconfirmed()) {
                     // This client is deliberately independent of the already
                     // aborted lifecycle client above. Keep the shutdown delete
                     // bounded and serialized with any upload that is finishing.
@@ -2062,6 +2085,10 @@ public class AutoHost {
             String id = backendId;
             String networkKey = NetworkMode.getNetworkKey();
             if (relayClient == null || id == null || networkKey == null || networkKey.isBlank()) return false;
+            if (NetworkMode.isKeyUnconfirmed()) {
+                explainMissingRegistration();
+                return true; // nothing to repeat: confirming the key starts this again
+            }
 
             if (!bedrockPublicationAuthorized) {
                 run.relayReceipts().clear();
@@ -2119,6 +2146,25 @@ public class AutoHost {
             RELAY_IO_LOCK.unlock();
         }
         return !retry;
+    }
+
+    /** When a registration was first left out, or null. */
+    private static Long unregisteredSinceNanos;
+    private static boolean missingRegistrationExplained;
+
+    /** Said once, and only later: a proxy that can open the pack port has used the key within 15 minutes. */
+    private static void explainMissingRegistration() {
+        if (!registersPort() || missingRegistrationExplained) return;
+        long now = System.nanoTime();
+        if (unregisteredSinceNanos == null) unregisteredSinceNanos = now;
+        if (now - unregisteredSinceNanos < 16L * 60L * 1_000_000_000L) return;
+        missingRegistrationExplained = true;
+        PackHttpServer server = selfHostServer;
+        Logger.warn("No proxy has used this server's network key yet, so its pack port "
+                + (server == null ? "" : server.port() + " ") + "and Bedrock pack are not registered with magmaguy.com.");
+        Logger.warn("Bedrock players behind a proxy that can't open that port get no custom items from this server.");
+        Logger.warn("If '/rspm status' shows the same key fingerprint here and on the proxy, delete the line");
+        Logger.warn("networkKeyUnconfirmed from plugins/ResourcePackManager/data.yml and run /rspm reload.");
     }
 
     /**
@@ -2535,7 +2581,11 @@ public class AutoHost {
                 "application/json");
         server.registerProtectedExecutableRoute(
                 PackHttpServer.EXECUTABLE_UPDATE_PATH,
-                () -> BackendPluginUpdateArtifactProvider.current(ResourcePackManager.plugin),
+                () -> {
+                    // Only reached by a request that carried the token made from the key.
+                    NetworkMode.confirmKey();
+                    return BackendPluginUpdateArtifactProvider.current(ResourcePackManager.plugin);
+                },
                 NetworkMode::getNetworkKey);
     }
 

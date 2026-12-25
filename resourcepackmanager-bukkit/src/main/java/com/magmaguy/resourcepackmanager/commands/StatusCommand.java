@@ -86,6 +86,12 @@ public class StatusCommand extends AdvancedCommand {
                     ? "&c(none yet — not linked to the proxy)"
                     : "&a" + networkKeyFingerprint(key)));
             Logger.sendMessage(sender, "&7Network key source: &f" + describeKeySource(NetworkMode.getKeySource()));
+            if (NetworkMode.isKeyUnconfirmed()) {
+                Logger.sendMessage(sender, "&e  Not confirmed: it came without a signature and no proxy has used it yet, so this server");
+                Logger.sendMessage(sender, "&e  is not registered with magmaguy.com. A proxy that can open the pack port settles that itself.");
+                Logger.sendMessage(sender, "&e  Otherwise compare the fingerprint with the proxy's. If they match, delete the line");
+                Logger.sendMessage(sender, "&e  networkKeyUnconfirmed from data.yml and run /rspm reload.");
+            }
         }
         Logger.sendMessage(sender, "");
 

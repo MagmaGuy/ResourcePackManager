@@ -1,7 +1,9 @@
 package com.magmaguy.resourcepackmanager;
 
+import com.magmaguy.resourcepackmanager.config.DataConfig;
 import org.bukkit.Bukkit;
 import org.bukkit.Server;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -70,6 +72,21 @@ public final class StandInServer implements AutoCloseable {
                     if (method.getReturnType() == int.class) return 0;
                     return null;
                 });
+    }
+
+    /** Makes {@code file} the plugin's {@code data.yml}, read as at a start. */
+    public static YamlConfiguration dataFile(File file) throws ReflectiveOperationException {
+        YamlConfiguration data = YamlConfiguration.loadConfiguration(file);
+        Field unsafe = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        unsafe.setAccessible(true);
+        Object instance = ((sun.misc.Unsafe) unsafe.get(null)).allocateInstance(DataConfig.class);
+        for (var entry : Map.of("file", file, "fileConfiguration", data).entrySet()) {
+            Field field = com.magmaguy.magmacore.config.ConfigurationFile.class.getDeclaredField(entry.getKey());
+            field.setAccessible(true);
+            field.set(instance, entry.getValue());
+        }
+        set(DataConfig.class, "instance", instance);
+        return data;
     }
 
     public static void set(Class<?> owner, String name, Object value) throws ReflectiveOperationException {

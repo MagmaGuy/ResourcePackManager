@@ -97,6 +97,19 @@ public class DataConfig extends ConfigurationFile {
     }
 
     /**
+     * Whether the network key came without a signature and no proxy has used it yet. Then a player may have sent
+     * it, see {@link com.magmaguy.resourcepackmanager.network.NetworkMode#isKeyUnconfirmed()}. An admin who
+     * compared the key with the proxy's can delete the entry.
+     */
+    public static boolean isNetworkKeyUnconfirmed() {
+        return instance != null && instance.getFileConfiguration().getBoolean("networkKeyUnconfirmed", false);
+    }
+
+    public static void setNetworkKeyUnconfirmed(boolean unconfirmed) {
+        save("networkKeyUnconfirmed", unconfirmed ? true : null);
+    }
+
+    /**
      * True once a Bedrock player has been observed connecting while this
      * backend was proxied but unkeyed — the proxy-only-Floodgate case, where
      * nothing on the backend's filesystem reveals that Bedrock is in play.

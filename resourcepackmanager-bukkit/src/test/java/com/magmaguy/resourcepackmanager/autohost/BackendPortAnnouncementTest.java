@@ -1,12 +1,16 @@
 package com.magmaguy.resourcepackmanager.autohost;
 
 import com.magmaguy.resourcepackmanager.StandInServer;
+import com.magmaguy.resourcepackmanager.config.DataConfig;
 import com.magmaguy.resourcepackmanager.config.DefaultConfig;
 import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
+import com.magmaguy.resourcepackmanager.http.NetworkAccessToken;
 import com.magmaguy.resourcepackmanager.http.PackHttpServer;
+import com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage;
 import com.magmaguy.resourcepackmanager.mixer.Mix;
 import com.magmaguy.resourcepackmanager.network.NetworkMode;
 import com.sun.net.httpserver.HttpServer;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -30,6 +34,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
@@ -108,6 +113,10 @@ final class BackendPortAnnouncementTest {
                 "selfPortUrl", "rspUUID")) set(AutoHost.class, field, null);
         set(NetworkMode.class, "cached", null);
         set(NetworkMode.class, "cachedNetworkKey", null);
+        set(DataConfig.class, "instance", null);
+        set(AutoHost.class, "cachedPublicIp", null);
+        set(AutoHost.class, "unregisteredSinceNanos", null);
+        set(AutoHost.class, "missingRegistrationExplained", false);
         set(Mix.class, "finalResourcePack", null);
         set(Mix.class, "finalSHA1", null);
         set(DefaultConfig.class, "autoHost", false);
@@ -185,6 +194,68 @@ final class BackendPortAnnouncementTest {
         AutoHost.networkKeyArrived();
         runTasks();
         assertEquals(List.of(), requests);
+    }
+
+    /** A player can have sent such a key and could read this server's address with it on magmaguy.com. */
+    @Test
+    void nothingIsRegisteredUnderAnUnsignedKeyBeforeAProxyUsedIt() throws Exception {
+        PackHttpServer own = startPackServer();
+        set(DefaultConfig.class, "selfHostPort", own.port());
+        Method routes = AutoHost.class.getDeclaredMethod("registerBedrockOutputRoutes", PackHttpServer.class);
+        routes.setAccessible(true);
+        routes.invoke(null, own);
+        YamlConfiguration data = unsignedKey();
+        reconcile();
+        AutoHost.networkKeyArrived();
+        runTasks();
+        assertEquals(List.of(), requests);
+        assertTrue(server.warnings.stream().noneMatch(line -> line.contains("network key")), server.warnings::toString);
+        set(AutoHost.class, "unregisteredSinceNanos", System.nanoTime() - TimeUnit.MINUTES.toNanos(17));
+        reconcile();
+        reconcile();
+        assertEquals(1, server.warnings.stream().filter(line -> line.contains("networkKeyUnconfirmed")).count(), server.warnings::toString);
+
+        assertEquals(401, ask(own, "another-key"));
+        assertTrue(NetworkMode.isKeyUnconfirmed());
+        assertNotEquals(401, ask(own, "test-network-key"));
+        assertFalse(NetworkMode.isKeyUnconfirmed());
+        assertFalse(data.contains("networkKeyUnconfirmed"));
+        reconcile();
+        assertEquals(Map.of("endpoint", ":25565:" + own.port()), stored);
+    }
+
+    /** Checking an address means contacting it, and its owner would see this server's own. */
+    @Test
+    void anAddressNamedUnderAnUnsignedKeyIsOnlyBelievedWhenItIsThisServers() throws Exception {
+        unsignedKey();
+        java.util.UUID id = java.util.UUID.randomUUID();
+        Player player = StandInServer.stub(Player.class, Map.of("getUniqueId", id, "getName", "player"));
+        int known = AutoHost.getProxyListedHosts().size();
+        for (String host : List.of("trap.example.com", "203.0.113.9", "192.168.1.2", "127.0.0.1")) {
+            AutoHost.acceptProxyAddress(player, new BackendAddressMessage(id, System.currentTimeMillis(), host,
+                    BackendAddressMessage.ProxyPort.UNKNOWN).encode("test-network-key"));
+            assertTrue(NetworkMode.isKeyUnconfirmed(), host);
+            assertEquals(known, AutoHost.getProxyListedHosts().size(), host);
+        }
+        set(AutoHost.class, "cachedPublicIp", java.util.Optional.of("8.8.4.4"));
+        AutoHost.acceptProxyAddress(player, new BackendAddressMessage(id, System.currentTimeMillis(), "8.8.4.4",
+                BackendAddressMessage.ProxyPort.UNKNOWN).encode("test-network-key"));
+        assertFalse(NetworkMode.isKeyUnconfirmed());
+        assertTrue(AutoHost.getProxyListedHosts().contains("8.8.4.4"));
+    }
+
+    private YamlConfiguration unsignedKey() throws Exception {
+        return StandInServer.dataFile(Files.writeString(temp.resolve("data.yml"),
+                "networkKey: test-network-key\nnetworkKeyUnconfirmed: true\n").toFile());
+    }
+
+    /** What the proxy does at every poll. */
+    private static int ask(PackHttpServer server, String key) throws Exception {
+        HttpURLConnection connection = (HttpURLConnection) URI.create("http://127.0.0.1:" + server.port()
+                + PackHttpServer.EXECUTABLE_UPDATE_PATH).toURL().openConnection();
+        connection.setRequestProperty("Authorization",
+                NetworkAccessToken.authorizationValue(PackHttpServer.EXECUTABLE_UPDATE_TOKEN_DOMAIN, key));
+        return connection.getResponseCode();
     }
 
     @Test
