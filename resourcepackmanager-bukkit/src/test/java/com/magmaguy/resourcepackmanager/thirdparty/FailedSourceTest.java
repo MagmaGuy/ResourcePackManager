@@ -379,6 +379,19 @@ final class FailedSourceTest {
     }
 
     /** Out of memory, or a class that is gone after the jar was swapped, is no RuntimeException. */
+    @Test
+    void anErrorCountsAsAFailedMergeToo() throws Exception {
+        good();
+        zip(plugins.resolve("ResourcePackManager/mixer/Extra.zip"), "extra.txt", "extra");
+        ThirdPartyResourcePack.startResourcePackChangeWatchdog();
+        set(DefaultConfig.class, "priorityOrder", new java.util.AbstractList<String>() {
+            @Override public String get(int index) { throw new NoClassDefFoundError("test"); }
+            @Override public int size() { return 1; }
+        });
+        assertEquals(3, mergesWithin(60), server.warnings::toString);
+        assertNotices(1, "5 minutes");
+    }
+
     /** How many merges the watchdog starts in so many seconds. */
     private int mergesWithin(int seconds) {
         int merges = 0;

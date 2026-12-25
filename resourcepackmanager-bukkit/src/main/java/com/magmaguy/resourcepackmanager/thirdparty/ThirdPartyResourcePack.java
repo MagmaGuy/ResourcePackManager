@@ -311,9 +311,8 @@ public class ThirdPartyResourcePack {
                             boolean mixSucceeded = false;
                             try {
                                 mixSucceeded = Mix.mixResourcePacks(cancellation);
-                            } catch (RuntimeException mixFailure) {
-                                Logger.warn("Resource pack mixing failed unexpectedly: "
-                                        + mixFailure.getMessage());
+                            } catch (RuntimeException | Error mixFailure) {
+                                Logger.warn("Resource pack mixing failed unexpectedly: " + mixFailure);
                                 countFailedMerge();
                             } finally {
                                 synchronized (MIX_COMPLETION_MONITOR) {
