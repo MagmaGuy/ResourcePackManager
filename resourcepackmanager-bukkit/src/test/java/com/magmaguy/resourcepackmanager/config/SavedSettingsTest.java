@@ -67,6 +67,20 @@ class SavedSettingsTest {
         assertEquals("replaced", saved.getString("networkKey"));
     }
 
+    @Test
+    void aReloadWithATypoInTheSettingsChangesNothingAndSaysWhere() throws Exception {
+        Files.writeString(folder.resolve("config.yml"), "autoHost: true\n  remoteHosting: [false\n");
+        List<String> answers = new ArrayList<>();
+        CommandSender sender = (CommandSender) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{CommandSender.class},
+                (proxy, method, arguments) -> {
+                    if (method.getName().equals("sendMessage") && arguments[0] instanceof String line) answers.add(line);
+                    return method.getReturnType() == boolean.class ? false : null;
+                });
+        ReloadCommand.reloadPlugin(sender);
+        assertEquals(0, StandInServer.disabled, "hosting, listeners and commands stay as they are");
+        assertTrue(answers.stream().anyMatch(line -> line.contains("config.yml") && line.contains("line 2")), answers::toString);
+    }
+
     /** MagmaCore keeps edits made on disk since its commit 9459407; before, it wrote the whole file as it was loaded. */
     private static void assumeMagmaCoreKeepsEdits() {
         org.junit.jupiter.api.Assumptions.assumeTrue(java.util.Arrays.stream(
