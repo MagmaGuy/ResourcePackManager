@@ -2717,6 +2717,18 @@ public class AutoHost {
         return hostRoutes == null ? List.of() : hostRoutes.snapshot();
     }
 
+    /**
+     * The addresses players joined with that are confirmed to lead to this server. Whoever joins with one gets the
+     * pack there, also when no address works for everyone, as on a home network.
+     */
+    public static List<String> getPlayerAddressesInUse() {
+        PlayerHostRoutes hostRoutes = playerHostRoutes;
+        if (hostRoutes == null || DefaultConfig.isSelfHostForce() || !GamePortHosting.active()
+                || Mix.getFinalResourcePack() == null || Mix.getFinalSHA1() == null) return List.of();
+        return hostRoutes.snapshot().stream().map(PlayerHostRoutes.Entry::address)
+                .filter(address -> hostRoutes.trustedBase(address) != null).map(HostPort::authority).toList();
+    }
+
     /** @return whether the port is registered, or does not have to be */
     private static boolean registerPort(MagmaguyRspClient relayClient, String networkKey) {
         PackHttpServer server = selfHostServer;

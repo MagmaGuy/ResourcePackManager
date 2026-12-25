@@ -191,10 +191,14 @@ public class StatusCommand extends AdvancedCommand {
         String selfUrl = AutoHost.getSelfHostedUrl();
         String rspUuid = AutoHost.getRspUUID();
         boolean done = AutoHost.isDone();
+        List<String> joinedAddresses = AutoHost.getPlayerAddressesInUse();
         String activePath;
         String activeUrl;
         if (!DefaultConfig.isAutoHost() && !DefaultConfig.isSelfHostForce()) {
             activePath = "&7off (autoHost: false)";
+            activeUrl = null;
+        } else if (!done && !joinedAddresses.isEmpty()) {
+            activePath = "&aSAME PORT &7(each player gets it on the address they joined with)";
             activeUrl = null;
         } else if (!done && !DefaultConfig.isRemoteHosting()) {
             activePath = NetworkMode.isActive() && !DefaultConfig.isSelfHostForce()
@@ -276,7 +280,7 @@ public class StatusCommand extends AdvancedCommand {
         }
         Logger.sendMessage(sender, "");
 
-        sendDeliveryStatus(sender, done, selfUrl, javaPack);
+        sendDeliveryStatus(sender, done, selfUrl, javaPack, joinedAddresses);
 
         // ---------- Proxy deployment ----------
         Logger.sendMessage(sender, "&8&m----- &6Proxy deployment &8&m-----");
@@ -312,7 +316,8 @@ public class StatusCommand extends AdvancedCommand {
      * what clients reported per route, and anything only the admin or their host can fix.
      * Prints addresses and counts only; no keys, tokens or player addresses.
      */
-    private static void sendDeliveryStatus(CommandSender sender, boolean done, String selfUrl, File javaPack) {
+    private static void sendDeliveryStatus(CommandSender sender, boolean done, String selfUrl, File javaPack,
+                                           List<String> joinedAddresses) {
         Logger.sendMessage(sender, "&8&m----- &dJava delivery &8&m-----");
         boolean network = NetworkMode.isActive();
         String samePort;
@@ -395,11 +400,21 @@ public class StatusCommand extends AdvancedCommand {
                     + " &7(not confirmed as leading to this server)");
         }
 
+        if (!joinedAddresses.isEmpty()) {
+            Logger.sendMessage(sender, "&7Route &fsame port, player's address&7: &aconfirmed &7for &f"
+                    + String.join("&7, &f", joinedAddresses.subList(0, Math.min(JOINED_ADDRESSES_SHOWN, joinedAddresses.size())))
+                    + (joinedAddresses.size() > JOINED_ADDRESSES_SHOWN
+                    ? " &7and " + (joinedAddresses.size() - JOINED_ADDRESSES_SHOWN) + " more" : ""));
+        }
+
         // What only the admin or their host can fix.
+        boolean servedWhereTheyJoin = !network && AutoHost.isSamePortHostingActive();
         if (!DefaultConfig.isRemoteHosting() || DefaultConfig.isSelfHostForce()) {
-            if (!done && DefaultConfig.isAutoHost() && !DefaultConfig.isSelfHostForce()) {
+            if (!done && DefaultConfig.isAutoHost() && !DefaultConfig.isSelfHostForce() && joinedAddresses.isEmpty()) {
                 Logger.sendMessage(sender, network
                         ? "&7Check java-pack-delivery and /rspm status on your proxy if offers are missing."
+                        : servedWhereTheyJoin
+                        ? "&7Players get the pack on the address they join with, once it is confirmed to lead here."
                         : "&7Check the listener or set selfHostExternalUrl to an address players can reach.");
             }
             Logger.sendMessage(sender, "");
@@ -422,7 +437,9 @@ public class StatusCommand extends AdvancedCommand {
             Logger.sendMessage(sender, "&7  ask your host to let web (HTTP) traffic through to the Minecraft port, or to");
             Logger.sendMessage(sender, "&7  give this server a second port and set it as selfHostPort.");
         }
-        if (!done && (tooLarge || AutoHost.isRemoteUploadRejected())) {
+        if (!done && !joinedAddresses.isEmpty()) {
+            Logger.sendMessage(sender, "&7No address works for every player. None is needed while they join with the ones above.");
+        } else if (!done && (tooLarge || AutoHost.isRemoteUploadRejected())) {
             Logger.sendMessage(sender, "&c⚠ Needs action: the pack (" + (javaPack == null ? "?" : megabytes(javaPack.length()))
                     + " MB) is over the " + megabytes(MagmaguyRspClient.MAX_JAVA_UPLOAD_BYTES)
                     + " MB limit of magmaguy.com hosting and no self-hosted address passed its checks.");
@@ -433,6 +450,10 @@ public class StatusCommand extends AdvancedCommand {
                 Logger.sendMessage(sender, "&c  Ask your host to open the Minecraft port to web (HTTP) traffic or to allocate a");
                 Logger.sendMessage(sender, "&c  second port for selfHostPort, or shrink the pack. Then run /rspm reload.");
             }
+        } else if (!done && servedWhereTheyJoin && javaPack != null && javaPack.isFile()) {
+            Logger.sendMessage(sender, "&e⚠ No address works for every player yet. Whoever joins, for example on a home network,");
+            Logger.sendMessage(sender, "&e  gets the pack on the address they join with, once it is confirmed to lead here.");
+            Logger.sendMessage(sender, "&e  For players elsewhere, check that this server can reach https://magmaguy.com.");
         } else if (!done && DefaultConfig.isAutoHost() && javaPack != null && javaPack.isFile()) {
             Logger.sendMessage(sender, "&e⚠ No route is delivering the pack yet. RPM keeps retrying; if this stays, check that");
             Logger.sendMessage(sender, "&e  this server can reach https://magmaguy.com and see the route results above.");
@@ -487,6 +508,7 @@ public class StatusCommand extends AdvancedCommand {
     }
 
     private static final int SOUND_SOURCES_SHOWN = 8;
+    private static final int JOINED_ADDRESSES_SHOWN = 5;
 
     // ---------- Formatting helpers ----------
 
