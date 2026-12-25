@@ -1,6 +1,5 @@
 package com.magmaguy.resourcepackmanager.bedrock;
 
-import com.google.gson.JsonObject;
 import com.magmaguy.magmacore.util.Logger;
 import com.magmaguy.resourcepackmanager.ResourcePackManager;
 import com.magmaguy.resourcepackmanager.bedrock.converter.SoundDefinitionConverter;
@@ -197,8 +196,8 @@ public final class BukkitBedrockConverterContext implements BedrockConverterCont
     /**
      * Short digest of {@link #declaredBaseItems()} and {@link #declaredItemComponents()} for
      * the mix identity, so changing an Oraxen or CraftEngine item's material, a data pack's
-     * item stacks, or any custom item's components, reconverts even when the pack bytes stay
-     * the same. Empty when nothing is declared, which keeps the identity of servers without them.
+     * item stacks, or anything the conversion uses of a custom item, reconverts even when the
+     * pack bytes stay the same. Empty when nothing is declared, which keeps the identity of servers without them.
      */
     public String declaredBaseItemsDigest() {
         Map<String, List<String>> declared = declaredBaseItems();
@@ -207,13 +206,7 @@ public final class BukkitBedrockConverterContext implements BedrockConverterCont
         StringBuilder identity = new StringBuilder(new TreeMap<>(declared).toString());
         if (!components.isEmpty()) {
             List<String> items = new ArrayList<>(components.size());
-            // Items on one base item share a single prototype object; write it once.
-            Map<JsonObject, String> prototypeText = new java.util.IdentityHashMap<>();
-            for (ItemComponentSnapshot snapshot : components) {
-                items.add(snapshot.source() + "|" + snapshot.itemId() + "|" + snapshot.baseItem() + "|"
-                        + CanonicalJson.write(snapshot.patch()) + "|"
-                        + prototypeText.computeIfAbsent(snapshot.prototype(), CanonicalJson::write));
-            }
+            for (ItemComponentSnapshot snapshot : components) items.add(CanonicalJson.write(snapshot.usedByConversion()));
             items.sort(null);
             identity.append("|components=").append(String.join(";", items));
         }

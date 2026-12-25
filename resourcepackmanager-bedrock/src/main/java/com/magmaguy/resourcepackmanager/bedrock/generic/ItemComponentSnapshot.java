@@ -63,6 +63,35 @@ public record ItemComponentSnapshot(String source, String itemId, String baseIte
         return prototype.get(component);
     }
 
+    /**
+     * Everything {@link ItemComponentIndex} and {@link ComponentPlanner} take from this item, and nothing else:
+     * two items for which this is equal give the same mapping. An item plugin can give an item another id, time,
+     * lore or damage each time it is built, which must not count as a change. A component that one of the two
+     * starts to use belongs here as well.
+     */
+    public JsonObject usedByConversion() {
+        JsonObject used = new JsonObject();
+        used.addProperty("base", baseItem);
+        used.addProperty("model", itemModel());
+        used.addProperty("customModelData", customModelData());
+        for (String component : GeyserComponents.SUPPORTED) {
+            JsonElement value = effective(component);
+            if (value == null && !changes(component)) continue;
+            JsonObject state = new JsonObject();
+            state.addProperty("changed", changes(component));
+            if (value == null) state.addProperty("removed", prototype.has(component));
+            else state.add("value", GeyserComponents.sanitize(component, value).orElse(null));
+            used.add(component, state);
+        }
+        JsonObject armor = new JsonObject();
+        armor.addProperty("changed", changes("minecraft:attribute_modifiers") || changes("minecraft:equippable"));
+        armor.addProperty("worn", GeyserComponents.isArmorSlot(effective("minecraft:equippable")));
+        armor.addProperty("points", GeyserComponents.protectionValue(effective("minecraft:attribute_modifiers")));
+        used.add("armor", armor);
+        used.addProperty("dye", ComponentPlanner.dyedColour(effective("minecraft:dyed_color")));
+        return used;
+    }
+
     /** True when the stack's value differs from what the base item would give it. */
     public boolean changes(String component) {
         return patch.has(component) || patch.has("!" + component);

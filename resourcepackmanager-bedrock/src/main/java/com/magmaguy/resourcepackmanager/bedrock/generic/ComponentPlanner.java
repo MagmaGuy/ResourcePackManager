@@ -193,7 +193,7 @@ public final class ComponentPlanner {
     }
 
     /** 1.21.4 writes {@code {"rgb": n}}, 1.21.5 and newer a bare number. */
-    private static Integer dyedColour(JsonElement dyed) {
+    static Integer dyedColour(JsonElement dyed) {
         if (dyed == null) return null;
         try {
             if (dyed.isJsonPrimitive()) return dyed.getAsInt() & 0xFFFFFF;
