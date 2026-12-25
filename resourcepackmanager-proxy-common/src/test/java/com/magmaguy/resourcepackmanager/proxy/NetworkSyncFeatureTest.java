@@ -225,6 +225,137 @@ class NetworkSyncFeatureTest {
         }
     }
 
+    /** Containers often all use port 25565, and the registry then cannot say which server is which. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aServerThatStopsDoesNotCostTheNetworkItsPackWhenServersShareAMinecraftPort(@TempDir Path tempDir)
+            throws Exception {
+        Fixture fixture = writeFixture(tempDir.resolve("backend"), "shared_port");
+        List<String> diagnostics = new CopyOnWriteArrayList<>();
+        List<MergedPack> published = new CopyOnWriteArrayList<>();
+        AtomicInteger withdrawn = new AtomicInteger();
+        // Answers for both 127.0.0.1 and 127.0.0.2, as two containers with the same ports would.
+        try (PackHttpServer backend = backend(fixture, null); Registry registry = new Registry()) {
+            int mcPort = backend.port() - OFFSET;
+            registry.announce("backend-a", mcPort, backend.port());
+            registry.announce("backend-b", mcPort, backend.port());
+            NetworkSync sync = new NetworkSync(logger(diagnostics), noScheduler(),
+                    () -> List.of(new BackendListProvider.Backend("lobby", "127.0.0.1", mcPort),
+                            new BackendListProvider.Backend("survival", "127.0.0.2", mcPort)),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, false, true, false, null),
+                    mixerLogger(diagnostics), null, NETWORK_KEY,
+                    pack -> { if (pack == null) withdrawn.incrementAndGet(); else published.add(pack); }, null);
+            try {
+                awaitFirstFetches(sync, 2);
+                for (int poll = 0; poll < 6 && published.isEmpty(); poll++) sync.pollOnce();
+                assertEquals(1, published.size(), diagnostics.toString());
+
+                registry.forget("backend-a");
+                for (int poll = 0; poll < 3; poll++) sync.pollOnce();
+
+                assertEquals(0, withdrawn.get(), "the pack was withdrawn from Bedrock players: " + diagnostics);
+                assertNotNull(sync.snapshot().currentMergedPack());
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
+    /** A backend announces itself a moment after its files were already copied by port offset. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aServersFirstAnnouncementKeepsThePackAlreadyCopiedFromIt(@TempDir Path tempDir) throws Exception {
+        Fixture fixture = writeFixture(tempDir.resolve("backend"), "late_announcement");
+        List<String> diagnostics = new CopyOnWriteArrayList<>();
+        List<MergedPack> published = new CopyOnWriteArrayList<>();
+        AtomicInteger withdrawn = new AtomicInteger();
+        try (PackHttpServer backend = backend(fixture, null); Registry registry = new Registry()) {
+            NetworkSync sync = new NetworkSync(logger(diagnostics), (task, delay, interval) -> () -> { },
+                    () -> List.of(descriptor("lobby", backend)), tempDir.resolve("work").toFile(),
+                    new RspmProxyConfig(OFFSET, true, true, false, true, false, null),
+                    mixerLogger(diagnostics), null, NETWORK_KEY,
+                    pack -> { if (pack == null) withdrawn.incrementAndGet(); else published.add(pack); }, null);
+            try {
+                awaitFirstFetches(sync, 1);
+                for (int poll = 0; poll < 6 && published.isEmpty(); poll++) sync.pollOnce();
+                assertEquals(1, published.size(), diagnostics.toString());
+
+                registry.announce("backend-a", backend.port() - OFFSET, backend.port());
+                for (int poll = 0; poll < 3; poll++) sync.pollOnce();
+                assertEquals(0, withdrawn.get(), "the pack was withdrawn from Bedrock players: " + diagnostics);
+
+                // Another server answering under the same name still starts over.
+                registry.forget("backend-a");
+                registry.announce("backend-b", backend.port() - OFFSET, backend.port());
+                sync.pollOnce();
+                assertEquals(1, withdrawn.get(), diagnostics.toString());
+
+                // What it copied from the first one is set aside until the next start.
+                Path setAside = tempDir.resolve("work/direct-inbox-quarantine");
+                assertTrue(Files.isDirectory(setAside));
+                sync.start(0L, 5_000L);
+                assertFalse(Files.exists(setAside));
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
+    /** The hoster's list of announced backends, on loopback. */
+    private static final class Registry implements AutoCloseable {
+        private final java.util.Map<String, String> announced = new java.util.concurrent.ConcurrentSkipListMap<>();
+        private final HttpServer server;
+        private final AutoCloseable override;
+        private final String previous;
+        volatile long failAfterMillis;
+
+        Registry() throws Exception {
+            server = HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", exchange -> {
+                try (exchange) {
+                    exchange.getRequestBody().readAllBytes();
+                    if (failAfterMillis > 0) {
+                        Thread.sleep(failAfterMillis);
+                        exchange.sendResponseHeaders(503, -1);
+                        return;
+                    }
+                    byte[] body = ("{\"success\":true,\"endpoints\":[" + String.join(",", announced.values()) + "]}")
+                            .getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, body.length);
+                    exchange.getResponseBody().write(body);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            server.start();
+            var method = MagmaguyRspClient.class.getDeclaredMethod("useLoopbackBaseUrlForTests", URI.class);
+            method.setAccessible(true);
+            previous = System.clearProperty(MagmaguyRspClient.DISABLE_REMOTE_RELAY_PROPERTY);
+            override = (AutoCloseable) method.invoke(null,
+                    URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/rsp/"));
+        }
+
+        void announce(String backendId, int mcPort, int httpPort) {
+            JsonObject endpoint = new JsonObject();
+            endpoint.addProperty("backendId", backendId);
+            endpoint.addProperty("publicHost", "203.0.113.20");
+            endpoint.addProperty("mcPort", mcPort);
+            endpoint.addProperty("httpPort", httpPort);
+            announced.put(backendId, endpoint.toString());
+        }
+
+        void forget(String backendId) {
+            announced.remove(backendId);
+        }
+
+        @Override
+        public void close() throws Exception {
+            override.close();
+            server.stop(0);
+            if (previous != null) System.setProperty(MagmaguyRspClient.DISABLE_REMOTE_RELAY_PROPERTY, previous);
+        }
+    }
+
     private static PackHttpServer backend(Fixture fixture, Path executableUpdate) throws IOException {
         PackHttpServer server = PackHttpServer.start(fixture.pack().toFile(), 0, PackHttpServer.BEDROCK_PACK_PATH);
         try {

@@ -152,6 +152,7 @@ public final class NetworkSync {
      * another 30s HTTP timeout. Direct backend polling still runs every cycle; only
      * the fallback relay list call is backed off.
      */
+    private static final String DIRECT_INBOX_QUARANTINE_NAME = "direct-inbox-quarantine";
     private static final Duration RELAY_LIST_FAILURE_BACKOFF = Duration.ofMinutes(2);
 
     /** Lightweight endpoint-registry lookup backoff. Keeps hoster blips from stalling every poll. */
@@ -421,6 +422,7 @@ public final class NetworkSync {
      */
     public void start(long initialDelayMillis, long intervalMillis) {
         if (pollTask != null) return;
+        deleteSetAsideCaches();
         stopped = false;
         participation.start();
         lifecycleGeneration.incrementAndGet();
@@ -429,6 +431,18 @@ public final class NetworkSync {
                 ? " - endpoint announcements preferred, fallback HTTP port = mcPort + offset)"
                 : " - registry off, HTTP port = mcPort + offset)"));
         pollTask = scheduler.scheduleRepeating(this::pollOnce, initialDelayMillis, intervalMillis);
+    }
+
+    /** Copies set aside when a server's identity changed. Nothing reads them, and each is a whole pack. */
+    private void deleteSetAsideCaches() {
+        Path root = workingDir.toPath().toAbsolutePath().normalize();
+        Path setAside = root.resolve(DIRECT_INBOX_QUARANTINE_NAME);
+        if (!Files.isDirectory(setAside, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        try {
+            deleteDirectoryTreeUnder(root, setAside);
+        } catch (IOException ignored) {
+            // Tried again at the next start.
+        }
     }
 
     /** Cancel the polling loop. Called on proxy shutdown. */
@@ -563,6 +577,7 @@ public final class NetworkSync {
             // answer for setups where direct fetching can't work.
             boolean anyDirectFetchFailedHard = false;
             Map<String, String> correlatedHardFailures = new HashMap<>();
+            Set<String> ambiguousBackendIds = ambiguousBackendIds(backends);
             for (BackendListProvider.Backend b : backends) {
                 if (!isActive(pollGeneration)) return;
                 if (!participation.isParticipant(b.name())) continue;
@@ -572,7 +587,8 @@ public final class NetworkSync {
                 File backendInbox = new File(inboxRoot, sanitized);
                 //noinspection ResultOfMethodCallIgnored
                 backendInbox.mkdirs();
-                if (endpoint.backendId() != null && !endpoint.backendId().isBlank()) {
+                if (endpoint.backendId() != null && !endpoint.backendId().isBlank()
+                        && !ambiguousBackendIds.contains(endpoint.backendId())) {
                     try {
                         if (ensureDirectBackendProvenance(
                                 backendInbox, endpoint.backendId())) {
@@ -640,7 +656,8 @@ public final class NetworkSync {
                     boolean packAuthoritativelyAbsent = z != null
                             && z.kind() == FetchOutcome.Kind.NOT_FOUND_404;
                     if (!packAuthoritativelyAbsent
-                            && endpoint.backendId() != null && !endpoint.backendId().isBlank()) {
+                            && endpoint.backendId() != null && !endpoint.backendId().isBlank()
+                            && !ambiguousBackendIds.contains(endpoint.backendId())) {
                         correlatedHardFailures.put(sanitized, endpoint.backendId());
                     }
                 }
@@ -761,6 +778,21 @@ public final class NetworkSync {
 
     private boolean isActive(long generation) {
         return !stopped && lifecycleGeneration.get() == generation;
+    }
+
+    /**
+     * Announced identities that fit more than one listed server. Containers often all use the same
+     * Minecraft port, and while only one of them is announced its port fits every one of them. Such
+     * an identity says nothing about whose files a server's directory holds.
+     */
+    private Set<String> ambiguousBackendIds(List<BackendListProvider.Backend> backends) {
+        Set<String> seen = new HashSet<>();
+        Set<String> ambiguous = new HashSet<>();
+        for (BackendListProvider.Backend backend : backends) {
+            String backendId = resolveBackendHttpEndpoint(backend, networkHttpOffset, announcedEndpoints).backendId();
+            if (backendId != null && !seen.add(backendId)) ambiguous.add(backendId);
+        }
+        return ambiguous;
     }
 
     private void refreshParticipation(List<BackendListProvider.Backend> backends) {
@@ -2389,6 +2421,9 @@ public final class NetworkSync {
      * Persists authoritative endpoint identity beside a direct cache. A changed
      * identity atomically moves the entire predecessor directory out of the
      * active inbox before any conditional request can fall back to its bytes.
+     * The first identity learned for a directory is only written down: a server is
+     * regularly copied from before its announcement arrives, and what was copied is
+     * compared with the server's current files by the next request anyway.
      */
     private boolean ensureDirectBackendProvenance(
             File backendInbox,
@@ -2405,14 +2440,10 @@ public final class NetworkSync {
         if (Files.isRegularFile(provenance)) {
             prior = normalizeBackendId(Files.readString(provenance, StandardCharsets.UTF_8));
         }
-        boolean hasCachedArtifacts = Files.isRegularFile(directory.resolve(INBOX_BEDROCK_ZIP_NAME))
-                || Files.isRegularFile(directory.resolve(INBOX_MAPPINGS_NAME));
-        boolean changed = prior != null
-                ? !prior.equals(normalizedId)
-                : hasCachedArtifacts;
+        boolean changed = prior != null && !prior.equals(normalizedId);
         if (changed) {
             Path quarantineRoot = workingDir.toPath().toAbsolutePath().normalize()
-                    .resolve("direct-inbox-quarantine");
+                    .resolve(DIRECT_INBOX_QUARANTINE_NAME);
             Files.createDirectories(quarantineRoot);
             Path quarantine = quarantineRoot.resolve(
                     directory.getFileName() + "-" + UUID.randomUUID());
