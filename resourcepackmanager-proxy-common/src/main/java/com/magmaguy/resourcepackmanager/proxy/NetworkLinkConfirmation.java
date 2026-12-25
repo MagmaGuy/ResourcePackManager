@@ -60,13 +60,16 @@ final class NetworkLinkConfirmation {
      *
      * @param ready   whether it is known by now if the server's pack port answers
      * @param settled whether the server has seen the key on its pack port already
+     * @param linked  whether magmaguy.com lists the server under this key. That stays for a while after a server lost
+     *                its key, so it still gets one try
      */
-    void poll(List<BackendListProvider.Backend> backends, Predicate<String> ready, Predicate<String> settled, Instant now) {
+    void poll(List<BackendListProvider.Backend> backends, Predicate<String> ready, Predicate<String> settled,
+              Predicate<BackendListProvider.Backend> linked, Instant now) {
         if (networkKey == null || networkKey.isBlank()) return;
         for (BackendListProvider.Backend backend : backends) {
             Try due = tries.get(backend.name());
             if (due == null || due.number() >= WAITS.length || now.isBefore(due.next()) || !ready.test(backend.name())) continue;
-            if (settled.test(backend.name())) {
+            if (settled.test(backend.name()) || due.number() > 0 && linked.test(backend)) {
                 tries.put(backend.name(), new Try(due.from(), WAITS.length, now.plus(PAUSE)));
                 continue;
             }

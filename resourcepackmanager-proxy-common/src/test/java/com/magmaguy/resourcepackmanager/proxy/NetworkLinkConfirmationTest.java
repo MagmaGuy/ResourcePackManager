@@ -16,6 +16,7 @@ class NetworkLinkConfirmationTest {
     private final List<String> asked = new CopyOnWriteArrayList<>();
     private final List<String> lines = new CopyOnWriteArrayList<>();
     private volatile Result answer = Result.NO_ANSWER;
+    private boolean linked;
     private final NetworkLinkConfirmation confirmation = new NetworkLinkConfirmation(new ProxyLogger() {
         @Override public void info(String message) { lines.add(message); }
         @Override public void warn(String message) { lines.add("WARN " + message); }
@@ -68,6 +69,17 @@ class NetworkLinkConfirmationTest {
         assertEquals(List.of(), asked);
     }
 
+    /** What tells the proxy that a server is linked can be up to half an hour old. */
+    @Test
+    void aServerListedAsLinkedIsAskedOnlyOnce() throws Exception {
+        linked = true;
+        for (int second = 0; second < 590; second += 5) {
+            confirmation.keySent("lobby", null);
+            poll(second, true, false);
+        }
+        assertEquals(1, asked.size(), asked::toString);
+    }
+
     @Test
     void anotherKeyIsReportedOnce() throws Exception {
         answer = Result.OTHER_KEY;
@@ -79,7 +91,7 @@ class NetworkLinkConfirmationTest {
 
     private void poll(int secondsFromNow, boolean ready, boolean settled) throws Exception {
         int before = asked.size();
-        confirmation.poll(servers, name -> ready, name -> settled, Instant.now().plus(Duration.ofSeconds(secondsFromNow)));
+        confirmation.poll(servers, name -> ready, name -> settled, server -> linked, Instant.now().plus(Duration.ofSeconds(secondsFromNow)));
         for (int i = 0; i < 20 && Thread.getAllStackTraces().keySet().stream().anyMatch(thread -> thread.getName().equals("RSPM-LinkCheck")); i++) Thread.sleep(5);
         assertTrue(asked.size() - before <= 1);
     }

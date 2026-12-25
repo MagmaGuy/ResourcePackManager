@@ -87,10 +87,10 @@ public class StatusCommand extends AdvancedCommand {
                     : "&a" + networkKeyFingerprint(key)));
             Logger.sendMessage(sender, "&7Network key source: &f" + describeKeySource(NetworkMode.getKeySource()));
             if (NetworkMode.isKeyUnconfirmed()) {
-                Logger.sendMessage(sender, "&e  Not confirmed yet, so this server is not registered with magmaguy.com. The proxy confirms it by");
-                Logger.sendMessage(sender, "&e  itself within a minute or two after a player came through it. If this stays, something between the");
-                Logger.sendMessage(sender, "&e  two adds PROXY lines. Then compare the fingerprint with the proxy's. If they match, delete the line");
-                Logger.sendMessage(sender, "&e  networkKeyUnconfirmed from data.yml and run /rspm reload.");
+                Logger.sendMessage(sender, "&e  Not confirmed yet, so this server is not registered with magmaguy.com. Update the plugin on the");
+                Logger.sendMessage(sender, "&e  proxy too. It then confirms the key by itself, within a minute or two after a player came through");
+                Logger.sendMessage(sender, "&e  it. If this stays, something between the two adds PROXY lines. Then compare the fingerprint with");
+                Logger.sendMessage(sender, "&e  the proxy's. If they match, delete the line networkKeyUnconfirmed from data.yml and run /rspm reload.");
             }
         }
         Logger.sendMessage(sender, "");

@@ -580,7 +580,12 @@ public final class NetworkSync {
             if (!isActive(pollGeneration)) return;
             reportServersThatCannotBeToldApart(backends);
             refreshParticipation(backends);
-            linkConfirmation.poll(backends, participation::isLookedAt, this::sawTheKeyOnItsPackPort, Instant.now());
+            Set<String> ambiguousBackendIds = ambiguousBackendIds(backends);
+            linkConfirmation.poll(backends, participation::isLookedAt, this::sawTheKeyOnItsPackPort,
+                    backend -> {
+                        String listed = resolveBackendHttpEndpoint(backend, networkHttpOffset, announcedEndpoints).backendId();
+                        return listed != null && !ambiguousBackendIds.contains(listed);
+                    }, Instant.now());
 
             // Step 1: fetch per backend. Prefer the backend's own endpoint
             // announcement (it knows the HTTP port it actually bound), then
@@ -592,7 +597,6 @@ public final class NetworkSync {
             // answer for setups where direct fetching can't work.
             boolean anyDirectFetchFailedHard = false;
             Map<String, String> correlatedHardFailures = new HashMap<>();
-            Set<String> ambiguousBackendIds = ambiguousBackendIds(backends);
             for (BackendListProvider.Backend b : backends) {
                 if (!isActive(pollGeneration)) return;
                 if (!participation.isParticipant(b.name())) continue;

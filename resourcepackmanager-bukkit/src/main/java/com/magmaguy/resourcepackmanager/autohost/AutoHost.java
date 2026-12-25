@@ -2139,7 +2139,7 @@ public class AutoHost {
     private static Long unregisteredSinceNanos;
     private static boolean missingRegistrationExplained;
 
-    /** Said once, and only later: a proxy that reaches this server directly has confirmed the key within minutes. */
+    /** Said once, and only later: a proxy with this version that reaches this server directly has confirmed the key within minutes. */
     private static void explainMissingRegistration() {
         if (!registersPort() || missingRegistrationExplained) return;
         long now = System.nanoTime();
@@ -2149,7 +2149,8 @@ public class AutoHost {
         PackHttpServer server = selfHostServer;
         Logger.warn("The proxy has not confirmed this server's network key yet, so its pack port "
                 + (server == null ? "" : server.port() + " ") + "and Bedrock pack are not registered with magmaguy.com.");
-        Logger.warn("It does that by itself, unless something between the proxy and this server adds PROXY lines.");
+        Logger.warn("Update ResourcePackManager on the proxy too. It then confirms the key by itself, unless something");
+        Logger.warn("between the proxy and this server adds PROXY lines.");
         Logger.warn("If '/rspm status' shows the same key fingerprint here and on the proxy, delete the line");
         Logger.warn("networkKeyUnconfirmed from plugins/ResourcePackManager/data.yml and run /rspm reload.");
     }
