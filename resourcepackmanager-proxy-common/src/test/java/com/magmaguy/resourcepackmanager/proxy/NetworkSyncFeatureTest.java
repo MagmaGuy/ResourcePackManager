@@ -399,6 +399,64 @@ class NetworkSyncFeatureTest {
         }
     }
 
+    /** Bedrock conversion off, or packs that only change vanilla textures: a normal setup that needs no notice. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void theProxyKnowsWhenNoServerHasABedrockPack(@TempDir Path tempDir) throws Exception {
+        java.util.concurrent.atomic.AtomicReference<java.io.File> pack = new AtomicReference<>();
+        try (PackHttpServer lobby = without(null); PackHttpServer survival = without(pack);
+             java.net.ServerSocket silent = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            List<BackendListProvider.Backend> listed = new CopyOnWriteArrayList<>(List.of(descriptor("lobby", lobby),
+                    descriptor("survival", survival)));
+            NetworkSync sync = new NetworkSync(logger(new ArrayList<>()), noScheduler(), () -> List.copyOf(listed),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, false, false, false, null),
+                    mixerLogger(new ArrayList<>()), null, NETWORK_KEY, ready -> { }, null);
+            try {
+                sync.pollOnce();
+                assertFalse(sync.knowsThatNoServerHasABedrockPack(), "nobody has answered yet");
+                pollUntilAnswered(sync, 2);
+                assertFalse(sync.knowsThatNoServerHasABedrockPack(), "a server that is starting has no pack yet either");
+                aMinuteLater(sync);
+                assertTrue(sync.knowsThatNoServerHasABedrockPack());
+
+                // It said so before it went down.
+                survival.close();
+                sync.pollOnce();
+                assertTrue(sync.knowsThatNoServerHasABedrockPack());
+
+                // A listed server that has not been looked at yet may have one.
+                listed.add(new BackendListProvider.Backend("event", "127.0.0.1", silent.getLocalPort() - OFFSET));
+                sync.pollOnce();
+                assertFalse(sync.knowsThatNoServerHasABedrockPack());
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
+    private static PackHttpServer without(AtomicReference<java.io.File> pack) throws IOException {
+        PackHttpServer server = PackHttpServer.start(() -> pack == null ? null : pack.get(), 0, PackHttpServer.BEDROCK_PACK_PATH);
+        server.registerProtectedExecutableRoute(PackHttpServer.EXECUTABLE_UPDATE_PATH, () -> null, () -> NETWORK_KEY);
+        return server;
+    }
+
+    private static void pollUntilAnswered(NetworkSync sync, int servers) throws InterruptedException {
+        for (int poll = 0; poll < 200; poll++) {
+            sync.pollOnce();
+            if (sync.snapshot().fetchOutcomes().entrySet().stream().filter(entry -> entry.getKey().endsWith(PackHttpServer.BEDROCK_PACK_PATH)
+                    && entry.getValue().kind() == NetworkSync.FetchOutcome.Kind.NOT_FOUND_404).count() == servers) return;
+            Thread.sleep(20);
+        }
+        fail(sync.snapshot().toString());
+    }
+
+    private static void aMinuteLater(NetworkSync sync) throws Exception {
+        var since = NetworkSync.class.getDeclaredField("noBedrockPackSinceNanos");
+        since.setAccessible(true);
+        since.setLong(sync, since.getLong(sync) - TimeUnit.MINUTES.toNanos(1));
+        sync.pollOnce();
+    }
+
     /** An outage of the list's host must not hold up every poll for as long as a request can take. */
     @Test
     @Timeout(value = 30, unit = TimeUnit.SECONDS)

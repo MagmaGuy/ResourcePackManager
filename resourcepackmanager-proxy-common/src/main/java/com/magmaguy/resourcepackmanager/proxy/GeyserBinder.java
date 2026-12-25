@@ -47,12 +47,21 @@ public final class GeyserBinder {
     private final BiConsumer<String, String> onPackUnavailableJavaBroadcast;
     private volatile MergedPack current;
     private volatile boolean registered;
+    private volatile java.util.function.BooleanSupplier noPackExpected = () -> false;
 
     public GeyserBinder(ProxyLogger logger, EventRegistrar registrar,
                         BiConsumer<String, String> onPackUnavailableJavaBroadcast) {
         this.logger = logger;
         this.registrar = registrar;
         this.onPackUnavailableJavaBroadcast = onPackUnavailableJavaBroadcast;
+    }
+
+    /**
+     * Tells the binder how to find out that no server of the network has a Bedrock pack. Then a player without
+     * one misses nothing, and is not asked to reconnect for it.
+     */
+    public void setNoPackExpected(java.util.function.BooleanSupplier known) {
+        this.noPackExpected = known == null ? () -> false : known;
     }
 
     /**
@@ -120,6 +129,7 @@ public final class GeyserBinder {
     private void onSession(SessionLoadResourcePacksEvent event) {
         MergedPack pack = current;
         String playerName = safePlayerName(event);
+        if (pack == null && noPackExpected.getAsBoolean()) return;
         if (pack == null) {
             // NetworkSync hasn't completed its first merge yet (no backend has
             // produced a /bedrock.zip we could pull). Loudly notify the operator

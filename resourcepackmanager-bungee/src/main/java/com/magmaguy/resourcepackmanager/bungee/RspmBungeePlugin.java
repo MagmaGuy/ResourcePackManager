@@ -174,6 +174,7 @@ public final class RspmBungeePlugin extends Plugin {
         boolean geyserPresent = getProxy().getPluginManager().getPlugin("Geyser-BungeeCord") != null;
         if (geyserPresent) {
             this.bedrock = new GeyserBinder(logger, EventRegistrar.of(this), this::broadcastBedrockPackUnavailable);
+            this.bedrock.setNoPackExpected(this.sync::knowsThatNoServerHasABedrockPack);
             MergedPack preloadedPack = this.sync.current();
             if (preloadedPack != null) {
                 this.bedrock.onMergedPackReady(preloadedPack);

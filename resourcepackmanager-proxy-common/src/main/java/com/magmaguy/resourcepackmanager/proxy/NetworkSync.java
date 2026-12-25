@@ -231,6 +231,12 @@ public final class NetworkSync {
     private final Object pollCompletionMonitor = new Object();
     private volatile boolean stopped = false;
     private volatile boolean overlapWarningFired = false;
+    /** Servers whose last answer was that they have no Bedrock pack. One that is down has not changed its mind. */
+    private final Set<String> withoutBedrockPack = new HashSet<>();
+    /** Since when every server that could have a Bedrock pack has said that it has none; 0 while one has not. */
+    private volatile long noBedrockPackSinceNanos;
+    /** A server that is starting has no pack yet either. */
+    private static final long NO_PACK_IS_FINAL_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
     /** What was already said about servers whose pack ports cannot be told apart. */
     private final Set<String> reportedServersOnOnePort = new HashSet<>();
 
@@ -611,6 +617,7 @@ public final class NetworkSync {
                     }
                 }
                 fetchDirectArtifactSet(b, endpoint, backendInbox, pollGeneration);
+                rememberBedrockAnswer(sanitized);
                 if (onPluginUpdateCandidate != null
                         && networkKey != null && !networkKey.isBlank()
                         && shouldAttemptExecutableUpdate(sanitized, Instant.now())) {
@@ -672,6 +679,7 @@ public final class NetworkSync {
             }
 
             reportParticipantFailures(backends);
+            noteWhetherAnyServerHasABedrockPack(backends);
 
             // Step 1.5: relay fallback. If direct fetch failed hard for at
             // least one backend AND we have a network key, ask the magmaguy.com
@@ -795,6 +803,38 @@ public final class NetworkSync {
                     && isCommittedArtifactSet(new File(inboxRoot, sanitizeBackendName(backend.name())))) return true;
         }
         return false;
+    }
+
+    private void rememberBedrockAnswer(String sanitizedBackend) {
+        FetchOutcome answer = lastFetchOutcomes.get(sanitizedBackend + ":" + PackHttpServer.BEDROCK_PACK_PATH);
+        if (answer == null) return;
+        if (answer.kind() == FetchOutcome.Kind.NOT_FOUND_404) withoutBedrockPack.add(sanitizedBackend);
+        else if (answer.kind() == FetchOutcome.Kind.OK_200 || answer.kind() == FetchOutcome.Kind.NOT_MODIFIED_304)
+            withoutBedrockPack.remove(sanitizedBackend);
+    }
+
+    private void noteWhetherAnyServerHasABedrockPack(List<BackendListProvider.Backend> backends) {
+        boolean anyAnswered = false;
+        boolean none = true;
+        for (BackendListProvider.Backend backend : backends) {
+            if (participation.isParticipant(backend.name())) {
+                anyAnswered = true;
+                none &= withoutBedrockPack.contains(sanitizeBackendName(backend.name()));
+            } else {
+                none &= participation.isLookedAt(backend.name());
+            }
+        }
+        if (!none || !anyAnswered) noBedrockPackSinceNanos = 0L;
+        else if (noBedrockPackSinceNanos == 0L) noBedrockPackSinceNanos = Math.max(1L, System.nanoTime());
+    }
+
+    /**
+     * Whether Bedrock players rightly get no pack: every server that runs the plugin has said for a minute that
+     * it has none, and every other listed server was looked at.
+     */
+    public boolean knowsThatNoServerHasABedrockPack() {
+        long since = noBedrockPackSinceNanos;
+        return since != 0L && current == null && System.nanoTime() - since >= NO_PACK_IS_FINAL_NANOS;
     }
 
     /**

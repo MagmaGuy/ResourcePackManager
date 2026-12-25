@@ -51,6 +51,23 @@ class GeyserBinderTest {
         assertEquals(0, packsGiven(binder));
     }
 
+    @Test
+    void nobodyIsToldToReconnectForAPackThatNoServerHas() throws Exception {
+        List<String> told = new ArrayList<>();
+        List<String> console = new ArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean known = new java.util.concurrent.atomic.AtomicBoolean();
+        GeyserBinder binder = new GeyserBinder(NetworkSyncFeatureTest.logger(console), null, (player, reason) -> told.add(reason));
+        binder.setNoPackExpected(known::get);
+        // Not known yet, or a server cannot be reached: the player is told, as before.
+        packsGiven(binder);
+        assertEquals(1, told.size());
+        known.set(true);
+        console.clear();
+        packsGiven(binder);
+        assertEquals(1, told.size());
+        assertEquals(List.of(), console);
+    }
+
     private static int packsGiven(GeyserBinder binder) throws Exception {
         List<ResourcePack> given = new ArrayList<>();
         var onSession = GeyserBinder.class.getDeclaredMethod("onSession", SessionLoadResourcePacksEvent.class);
