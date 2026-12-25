@@ -93,7 +93,7 @@ final class BackendPortAnnouncementTest {
                 .filter(nested -> nested.getSimpleName().equals("LifecycleRun")).findFirst().orElseThrow();
         Constructor<?> constructor = type.getDeclaredConstructors()[0];
         constructor.setAccessible(true);
-        run = constructor.newInstance(((AtomicLong) get("LIFECYCLE_GENERATION")).get(), null,
+        run = constructor.newInstance(((AtomicLong) get("LIFECYCLE_GENERATION")).get(),
                 new AutoHost.RetryWindow(), new AutoHost.RetryWindow(), new ConcurrentHashMap<>(),
                 uploadRejected, new AutoHost.RemoteAlternate());
         set(AutoHost.class, "lifecycleRun", run);

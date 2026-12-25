@@ -353,6 +353,8 @@ public class StatusCommand extends AdvancedCommand {
                 ? "&7off (remoteHosting: false, including Bedrock relay uploads)"
                 : DefaultConfig.isSelfHostForce() ? "&7off for Java (selfHostForce: true)"
                 : AutoHost.isRemoteHoldingPack() ? "&aholds this pack" + (selfUrl != null ? " &7(second route)" : "")
+                : AutoHost.isRemoteReportOverdue() ? "&cmay have deleted this pack &7(no report from this server for over"
+                + " 6 hours; run /rspm reload)"
                 : AutoHost.isRemoteUploadRejected() ? "&cpack is over the " + megabytes(MagmaguyRspClient.MAX_JAVA_UPLOAD_BYTES) + " MB limit"
                 : !DefaultConfig.isAutoHost() ? "&7off (autoHost: false)"
                 : selfUrl != null ? "&7not uploaded; it is uploaded if a client fails on self-hosting"

@@ -15,10 +15,23 @@ final class RemotePublication {
     }
 
     private volatile Held held;
+    /** When the host last answered a check, an upload or a report about the pack. */
+    private volatile long reportedNanos;
 
     /** A check or an upload confirmed that this session holds this pack. */
     void confirmed(String session, String sha1) {
+        reported();
         held = session == null || sha1 == null ? null : new Held(session, sha1);
+    }
+
+    /** The host answered the regular report that this server still uses the pack. */
+    void reported() {
+        reportedNanos = System.nanoTime();
+    }
+
+    /** Whether the last answered contact about the pack is longer ago than this. */
+    boolean lastReportOlderThan(long nanos) {
+        return System.nanoTime() - reportedNanos > nanos;
     }
 
     /**

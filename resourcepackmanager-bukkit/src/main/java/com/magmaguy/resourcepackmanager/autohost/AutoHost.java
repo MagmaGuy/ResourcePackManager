@@ -176,6 +176,8 @@ public class AutoHost {
     private static volatile LifecycleRun lifecycleRun = null;
     private static final long HOST_RETRY_PERIOD_TICKS = 20L;
     private static final long STILL_ALIVE_PERIOD_NANOS = 6L * 60L * 60L * 1_000_000_000L;
+    /** What a report that is due may take before it counts as missing. */
+    private static final long REPORT_GRACE_NANOS = 10L * 60L * 1_000_000_000L;
 
     /** One in-flight attempt and at most five retries per burst. */
     static final class RetryWindow {
@@ -227,7 +229,12 @@ public class AutoHost {
         }
     }
 
-    private record LifecycleRun(long generation, BooleanSupplier cancellationRequested,
+    /**
+     * One lifetime of hosting: until {@link #initialize} starts another one or the plugin stops. It does not end
+     * with the check or merge that started it. The check at the start is cancelled by the first merge, and the
+     * timers that keep the pack on magmaguy.com and the files on the relay once ended with it.
+     */
+    private record LifecycleRun(long generation,
                                 RetryWindow hostingRetry, RetryWindow relayRetry,
                                 Map<String, RelayReceipt> relayReceipts,
                                 AtomicBoolean remoteUploadRejected,
@@ -235,7 +242,6 @@ public class AutoHost {
         private boolean active() {
             return lifecycleRun == this
                     && generation == LIFECYCLE_GENERATION.get()
-                    && (cancellationRequested == null || !cancellationRequested.getAsBoolean())
                     && !com.magmaguy.magmacore.MagmaCore.isShutdownRequested(ResourcePackManager.plugin);
         }
     }
@@ -805,6 +811,7 @@ public class AutoHost {
         initialize(() -> false);
     }
 
+    /** @param runCancellation whether the check or merge that calls this was cancelled; nothing is started then */
     public static synchronized void initialize(BooleanSupplier runCancellation) {
         BooleanSupplier cancellation = runCancellation == null ? () -> false : runCancellation;
         if (cancellation.getAsBoolean()) return;
@@ -850,7 +857,7 @@ public class AutoHost {
         }
 
         long generation = LIFECYCLE_GENERATION.incrementAndGet();
-        LifecycleRun run = new LifecycleRun(generation, cancellation,
+        LifecycleRun run = new LifecycleRun(generation,
                 new RetryWindow(), new RetryWindow(), new ConcurrentHashMap<>(), new AtomicBoolean(),
                 new RemoteAlternate());
         lifecycleRun = run;
@@ -1763,7 +1770,9 @@ public class AutoHost {
                 rspUUID = null;
                 REMOTE_PUBLICATION.forget();
                 if (selfHostedUrl == null) done = false;
+                return;
             }
+            REMOTE_PUBLICATION.reported();
         } catch (IOException e) {
             if (!run.active()) return;
             Logger.warn("Failed to communicate with remote server during still alive ping!");
@@ -2615,8 +2624,19 @@ public class AutoHost {
 
     /** Whether magmaguy.com holds the current pack, as the main route or as the second one. */
     public static boolean isRemoteHoldingPack() {
-        String sha1 = Mix.getFinalSHA1();
-        return remoteJavaAllowed() && REMOTE_PUBLICATION.holds(rspUUID, sha1);
+        return isRemotePackConfirmed() && !isRemoteReportOverdue();
+    }
+
+    /**
+     * Whether the pack was put on magmaguy.com, and no report about it was answered for longer than reports are
+     * apart. The host deletes a pack a day after the last one, so it cannot be said to hold it any more.
+     */
+    public static boolean isRemoteReportOverdue() {
+        return isRemotePackConfirmed() && REMOTE_PUBLICATION.lastReportOlderThan(STILL_ALIVE_PERIOD_NANOS + REPORT_GRACE_NANOS);
+    }
+
+    private static boolean isRemotePackConfirmed() {
+        return remoteJavaAllowed() && REMOTE_PUBLICATION.holds(rspUUID, Mix.getFinalSHA1());
     }
 
     public static String getRemoteAlternateNote() {
