@@ -155,7 +155,9 @@ class OverlayLayersTest {
                 "{\"directory\":\"odd\",\"min_format\":-3,\"max_format\":200,\"formats\":[-3,64]}",
                 "{\"directory\":\"odd\",\"min_format\":90,\"max_format\":20,\"formats\":[15,64]}",
                 "{\"directory\":\"odd\",\"min_format\":15,\"max_format\":200,\"formats\":[64,15]}",
-                "{\"directory\":\"odd\",\"min_format\":15,\"max_format\":200,\"formats\":[]}")) {
+                "{\"directory\":\"odd\",\"min_format\":15,\"max_format\":200,\"formats\":[]}",
+                "{\"directory\":\"odd\",\"formats\":{\"min_inclusive\":65}}",
+                "{\"directory\":\"odd\",\"min_format\":65}")) {
             Path merged = mix(
                     pack("15,200", List.of("fine"), Map.of("fine/" + STONE, "over")),
                     new Pack("{\"pack\":{\"description\":\"\",\"min_format\":15,\"max_format\":200,\"pack_format\":15,\"supported_formats\":[15,64]},"
@@ -163,6 +165,39 @@ class OverlayLayersTest {
                             Map.of("assets/odd/textures/own.png", "own")));
             assertEquals(List.of("fine"), overlays(merged), entry);
             assertTrue(Files.exists(merged.resolve("assets/odd/textures/own.png")), entry);
+        }
+    }
+
+    /**
+     * Checked in Minecraft 26.4: it judges the format numbers of all entries together, and refuses the pack when
+     * they do not add up. Packs from before 1.21.9 often have an open range such as 46 to 99.
+     */
+    @Test
+    void rangesTheClientDoesNotAcceptAreWrittenTheWayItReadsThem() throws Exception {
+        Map<String, String> cases = new java.util.LinkedHashMap<>();
+        cases.put("\"formats\":{\"min_inclusive\":46,\"max_inclusive\":99}", "46 99 46-64");
+        cases.put("\"formats\":84", "84 84 84-84");
+        cases.put("\"min_format\":46,\"formats\":[46,64]", "46 64 46-64");
+        cases.put("\"min_format\":42,\"max_format\":87,\"formats\":[43,64]", "42 87 42-64");
+        cases.put("\"min_format\":42,\"max_format\":87,\"formats\":[42,70]", "42 87 42-64");
+        cases.put("\"min_format\":70,\"max_format\":80", "70 80 70-80");
+        cases.put("\"min_format\":101.1,\"max_format\":110,\"formats\":[101,110]", "101 110 101-110");
+        // These are fine as they are.
+        cases.put("\"min_format\":46,\"max_format\":99,\"formats\":[46,64]", "46 99 46-64");
+        cases.put("\"formats\":[46,64]", "- - 46-64");
+        for (var shape : cases.entrySet()) {
+            Path merged = mix(
+                    pack("15,200", List.of("fine"), Map.of("fine/" + STONE, "over")),
+                    new Pack("{\"pack\":{\"description\":\"\",\"min_format\":15,\"max_format\":200,\"pack_format\":15,\"supported_formats\":[15,64]},"
+                            + "\"overlays\":{\"entries\":[{\"directory\":\"odd\"," + shape.getKey() + "}]}}",
+                            Map.of("odd/assets/odd/textures/own.png", "own")));
+            JsonObject entry = entries(merged).get(0);
+            assertEquals("odd", entry.get("directory").getAsString());
+            JsonElement formats = entry.get("formats");
+            String range = formats.isJsonArray() ? formats.getAsJsonArray().get(0) + "-" + formats.getAsJsonArray().get(1)
+                    : formats.getAsJsonObject().get("min_inclusive") + "-" + formats.getAsJsonObject().get("max_inclusive");
+            assertEquals(shape.getValue(), (entry.has("min_format") ? entry.get("min_format") : "-") + " "
+                    + (entry.has("max_format") ? entry.get("max_format") : "-") + " " + range, shape.getKey());
         }
     }
 

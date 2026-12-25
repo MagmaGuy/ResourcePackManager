@@ -113,7 +113,7 @@ public final class MixEngine {
                     File staged = stagePack(pack, outputDir, inputIndex);
                     if (staged != null) {
                         stagingDirs.add(staged);
-                        checkUsable(staged, pack.getName(), merge);
+                        checkUsable(staged, pack.getName(), uniqueInputs.size() > 1, merge);
                         unzippedPackDirs.add(staged);
                         if (!excluded.contains(pack) || keptForBedrock.contains(pack)) bedrockPackDirs.add(staged);
                         if ((!excluded.contains(pack) && !soundExcluded.contains(pack))
@@ -264,6 +264,7 @@ public final class MixEngine {
         merge.normalizeAndValidateOverlayMetadata(mergedDir);
         checkCancelled();
         new OverlayLayers(merge, wrapped, cancellationRequested).arrange(packDirs, mergedDir);
+        if (packDirs.size() > 1) merge.settleOverlayFormats(mergedDir);
         checkCancelled();
 
         // Atlas-overlay reconciliation must happen AFTER all packs have merged into mergedDir,
@@ -460,10 +461,11 @@ public final class MixEngine {
     }
 
     /** Refuses a pack that would stop the merge of all packs later, where nothing says any more which one it was. */
-    private static void checkUsable(File staged, String packName, MergeOperations merge) throws java.util.zip.ZipException {
+    private static void checkUsable(File staged, String packName, boolean mergedWithOthers, MergeOperations merge) throws java.util.zip.ZipException {
         try {
             merge.normalizeAndValidateOverlayMetadata(staged);
-            merge.leaveOutWhatTheClientRefuses(staged, packName);
+            // On its own a pack only costs its own content, and its author's metadata stays untouched.
+            if (mergedWithOthers) merge.leaveOutWhatTheClientRefuses(staged, packName);
         } catch (IOException unsafe) {
             throw new java.util.zip.ZipException(unsafe.getMessage());
         }

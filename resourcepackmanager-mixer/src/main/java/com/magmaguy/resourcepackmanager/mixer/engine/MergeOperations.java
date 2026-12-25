@@ -730,9 +730,10 @@ public final class MergeOperations {
         JsonElement minor = null;
         if (element.isJsonArray()) {
             JsonArray parts = element.getAsJsonArray();
-            if (parts.size() < 1 || parts.size() > 2) return null;
+            // The client reads up to 256 numbers here and uses the first two.
+            if (parts.isEmpty() || parts.size() > 256) return null;
             major = parts.get(0);
-            if (parts.size() == 2) minor = parts.get(1);
+            if (parts.size() > 1) minor = parts.get(1);
         }
         Integer majorNumber = readNonNegativeInteger(major);
         Integer minorNumber = minor == null ? (upper ? Integer.MAX_VALUE : 0) : readNonNegativeInteger(minor);
@@ -742,9 +743,11 @@ public final class MergeOperations {
     private Integer readNonNegativeInteger(JsonElement element) {
         if (!element.isJsonPrimitive() || !element.getAsJsonPrimitive().isNumber()) return null;
         try {
-            int number = element.getAsBigDecimal().intValueExact();
-            return number >= 0 ? number : null;
-        } catch (ArithmeticException | NumberFormatException malformed) {
+            // The client cuts off what follows the decimal point.
+            java.math.BigDecimal number = element.getAsBigDecimal();
+            return number.signum() < 0 || number.compareTo(java.math.BigDecimal.valueOf(Integer.MAX_VALUE)) > 0
+                    ? null : number.intValue();
+        } catch (NumberFormatException malformed) {
             return null;
         }
     }
@@ -845,44 +848,116 @@ public final class MergeOperations {
         JsonObject content = packMcmeta.isFile() ? readJsonFile(packMcmeta) : null;
         if (content == null) return;
         boolean changed = content.remove("features") != null;
-        if (content.get("overlays") instanceof JsonObject overlays && overlays.get("entries") instanceof JsonArray entries) {
-            for (JsonElement entry : entries) {
-                if (isReadableOverlay(entry)) continue;
-                logger.warn("Resource pack " + packName + " is merged without its overlays. Minecraft refuses a pack that has"
-                        + " this entry in the overlays of its pack.mcmeta: " + entry);
-                content.remove("overlays");
-                changed = true;
-                break;
-            }
+        JsonElement unreadable = content.has("overlays") ? unreadableOverlay(content.get("overlays")) : null;
+        if (unreadable != null) {
+            logger.warn("Resource pack " + packName + " is merged without its overlays. Minecraft refuses a pack that has"
+                    + " this in the overlays of its pack.mcmeta: " + unreadable);
+            content.remove("overlays");
+            changed = true;
         }
         if (changed) writeJsonAtomically(packMcmeta, content);
+        settleOverlayFormats(packRoot);
+    }
+
+    private JsonElement unreadableOverlay(JsonElement section) {
+        if (!(section instanceof JsonObject overlays) || !(overlays.get("entries") instanceof JsonArray entries)) return section;
+        for (JsonElement entry : entries) if (!isReadableOverlay(entry)) return entry;
+        return null;
     }
 
     private boolean isReadableOverlay(JsonElement element) {
         if (!(element instanceof JsonObject entry) || !(entry.get("directory") instanceof JsonPrimitive directory)
                 || !directory.isString() || !directory.getAsString().matches("[-_a-zA-Z0-9.]+")) return false;
-        PackFormat min = readFormatBound(entry.get("min_format"), false);
-        PackFormat max = readFormatBound(entry.get("max_format"), true);
-        if (entry.has("min_format") && min == null || entry.has("max_format") && max == null
-                || min != null && max != null && min.compareTo(max) > 0) return false;
-        return !entry.has("formats") || isReadableRange(entry.get("formats"));
+        // Without any format the client passes the entry over.
+        if (!declares(entry, "min_format") && !declares(entry, "max_format") && !declares(entry, "formats")) return true;
+        if (declares(entry, "min_format") && readFormatBound(entry.get("min_format"), false) == null
+                || declares(entry, "max_format") && readFormatBound(entry.get("max_format"), true) == null
+                || declares(entry, "formats") && readFormats(entry) == null) return false;
+        PackFormatRange range = declaredRange(entry);
+        return range != null && range.min().compareTo(range.max()) <= 0;
     }
 
-    private boolean isReadableRange(JsonElement formats) {
-        JsonElement first = formats;
-        JsonElement last = formats;
-        if (formats instanceof JsonArray list) {
-            if (list.size() != 2) return false;
+    private static boolean declares(JsonObject entry, String field) {
+        return entry.has(field) && !entry.get(field).isJsonNull();
+    }
+
+    /** The first and last format of {@code formats} in any of its three forms, or null when it is absent or unreadable. */
+    private int[] readFormats(JsonObject entry) {
+        if (!declares(entry, "formats")) return null;
+        JsonElement first = entry.get("formats");
+        JsonElement last = first;
+        if (first instanceof JsonArray list) {
+            if (list.size() != 2) return null;
             first = list.get(0);
             last = list.get(1);
-        } else if (formats instanceof JsonObject range) {
-            first = range.get("min_inclusive");
+        } else if (first instanceof JsonObject range) {
             last = range.get("max_inclusive");
+            first = range.get("min_inclusive");
         }
-        if (first == null || last == null) return false;
+        if (first == null || last == null) return null;
         Integer from = readNonNegativeInteger(first);
         Integer to = readNonNegativeInteger(last);
-        return from != null && to != null && from <= to;
+        return from == null || to == null || from > to ? null : new int[]{from, to};
+    }
+
+    /** What the author meant: the new fields where they are given, the old one for the rest. */
+    private PackFormatRange declaredRange(JsonObject entry) {
+        PackFormat min = declares(entry, "min_format") ? readFormatBound(entry.get("min_format"), false) : null;
+        PackFormat max = declares(entry, "max_format") ? readFormatBound(entry.get("max_format"), true) : null;
+        int[] formats = readFormats(entry);
+        if (min == null && formats != null) min = new PackFormat(formats[0], 0);
+        if (max == null && formats != null) max = new PackFormat(formats[1], Integer.MAX_VALUE);
+        return min == null || max == null ? null : new PackFormatRange(min, max);
+    }
+
+    /**
+     * Minecraft judges the formats of all overlay entries together, and refuses the pack when they do not add
+     * up: an old field that ends after 64 without the new ones, two fields that disagree, or the old field
+     * where no overlay is for a client that reads it. Entries it objects to get the same range in the form it
+     * accepts. All others stay as their author wrote them.
+     */
+    void settleOverlayFormats(File packRoot) {
+        File packMcmeta = new File(packRoot, "pack.mcmeta");
+        JsonObject content = packMcmeta.isFile() ? readJsonFile(packMcmeta) : null;
+        if (content == null || !(content.get("overlays") instanceof JsonObject overlays)
+                || !(overlays.get("entries") instanceof JsonArray entries)) return;
+        boolean oldClients = false;
+        for (JsonElement element : entries) {
+            Integer first = element instanceof JsonObject entry ? effectiveOverlayMinMajor(entry) : null;
+            oldClients |= first != null && first <= LAST_PRE_MINOR_CLIENT_PACK_FORMAT;
+        }
+        boolean changed = false;
+        for (JsonElement element : entries) {
+            if (!(element instanceof JsonObject entry) || isAcceptedRange(entry, oldClients)) continue;
+            PackFormatRange range = declaredRange(entry);
+            if (range == null) continue;
+            declareClients(entry, range.min().toJson(false), range.max());
+            int first = range.min().major();
+            int last = range.max().major();
+            if (oldClients) {
+                JsonObject formats = new JsonObject();
+                formats.addProperty("min_inclusive", first);
+                formats.addProperty("max_inclusive", first <= LAST_PRE_MINOR_CLIENT_PACK_FORMAT
+                        ? Math.min(last, LAST_PRE_MINOR_CLIENT_PACK_FORMAT) : last);
+                entry.add("formats", formats);
+            }
+            changed = true;
+        }
+        if (changed) writeJsonAtomically(packMcmeta, content);
+    }
+
+    /** Minecraft's own rule. {@code oldClients} is whether any entry of the list is for format 64 or lower. */
+    private boolean isAcceptedRange(JsonObject entry, boolean oldClients) {
+        boolean min = declares(entry, "min_format");
+        int[] formats = readFormats(entry);
+        if (!min && !declares(entry, "max_format") && formats == null) return true;
+        if (min != declares(entry, "max_format") || oldClients && formats == null) return false;
+        if (!min) return formats[1] <= LAST_PRE_MINOR_CLIENT_PACK_FORMAT;
+        PackFormatRange range = declaredRange(entry);
+        if (range == null) return false;
+        if (range.min().major() > LAST_PRE_MINOR_CLIENT_PACK_FORMAT && !oldClients) return formats == null;
+        return formats != null && formats[0] == range.min().major()
+                && (formats[1] == range.max().major() || formats[1] == LAST_PRE_MINOR_CLIENT_PACK_FORMAT);
     }
 
     String readOverlayDirectory(JsonObject entry) {
