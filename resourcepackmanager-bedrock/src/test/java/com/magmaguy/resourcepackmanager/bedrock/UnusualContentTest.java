@@ -1,0 +1,144 @@
+package com.magmaguy.resourcepackmanager.bedrock;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.magmaguy.resourcepackmanager.mixer.engine.MixerLogger;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.zip.ZipFile;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** Whatever a pack contains, Bedrock players must lose no more than the item that is wrong in it. */
+class UnusualContentTest {
+    private static final String CUBE = "{\"textures\":{\"0\":\"test:item/%s\"},\"elements\":[{\"from\":[0,0,0],\"to\":[8,8,8],"
+            + "\"faces\":{\"north\":{\"uv\":[0,0,16,16],\"texture\":\"#0\"}}}]}";
+
+    @TempDir
+    Path root;
+    private final List<String> warnings = new ArrayList<>();
+    private Path pack;
+    private File out;
+
+    @Test
+    void aLegacyItemIsShownAtRestAndNotInItsLastState() throws Exception {
+        newPack();
+        for (String name : List.of("bow", "bow_0", "bow_2", "worn_only")) flat(name);
+        write("assets/minecraft/models/item/bow.json", "{\"parent\":\"item/generated\",\"overrides\":["
+                + "{\"predicate\":{\"custom_model_data\":1},\"model\":\"test:item/bow\"},"
+                + "{\"predicate\":{\"custom_model_data\":1,\"pulling\":1},\"model\":\"test:item/bow_0\"},"
+                + "{\"predicate\":{\"custom_model_data\":1,\"pulling\":1,\"pull\":0.9},\"model\":\"test:item/bow_2\"},"
+                + "{\"predicate\":{\"custom_model_data\":2,\"damaged\":0},\"model\":\"test:item/worn_only\"}]}");
+        assertTrue(convert());
+        Map<Integer, String> icons = new TreeMap<>();
+        for (JsonElement entry : mappings().getAsJsonObject("items").getAsJsonArray("minecraft:bow")) {
+            JsonObject definition = entry.getAsJsonObject();
+            assertNull(icons.put(definition.get("custom_model_data").getAsInt(),
+                    definition.getAsJsonObject("bedrock_options").get("icon").getAsString()));
+        }
+        assertEquals(com.magmaguy.resourcepackmanager.bedrock.util.BedrockShortName.forModel("test:item/bow"), icons.get(1));
+        assertEquals(2, icons.size());
+    }
+
+    private Map<String, Integer> atlasHeights(String... names) throws Exception {
+        Map<String, Integer> heights = new TreeMap<>();
+        try (ZipFile zip = new ZipFile(new File(out, BedrockConversion.BEDROCK_PACK_NAME + ".zip"))) {
+            for (String name : names) {
+                String stem = com.magmaguy.resourcepackmanager.bedrock.util.BedrockShortName.forModel("test:item/" + name);
+                var entry = zip.getEntry("textures/entity/" + stem + "/" + stem + "/atlas.png");
+                assertNotNull(entry, () -> name + " in " + zip.stream().map(Object::toString).toList());
+                heights.put(name, ImageIO.read(new ByteArrayInputStream(zip.getInputStream(entry).readAllBytes())).getHeight());
+            }
+        }
+        return heights;
+    }
+
+    private void newPack() throws Exception {
+        pack = Files.createTempDirectory(root, "pack");
+        out = Files.createTempDirectory(root, "out").toFile();
+        write("pack.mcmeta", "{\"pack\":{\"pack_format\":84,\"description\":\"\"}}");
+    }
+
+    private void item(String name) throws Exception {
+        flat(name);
+        write("assets/test/items/" + name + ".json", "{\"model\":{\"type\":\"model\",\"model\":\"test:item/" + name + "\"}}");
+    }
+
+    private void flat(String name) throws Exception {
+        write("assets/test/models/item/" + name + ".json",
+                "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"test:item/" + name + "\"}}");
+        texture(name, 16, 16);
+    }
+
+    private void cube(String name, int width, int height) throws Exception {
+        write("assets/test/items/" + name + ".json", "{\"model\":{\"type\":\"model\",\"model\":\"test:item/" + name + "\"}}");
+        write("assets/test/models/item/" + name + ".json", CUBE.formatted(name));
+        texture(name, width, height);
+    }
+
+    private void texture(String name, int width, int height) throws Exception {
+        BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) image.setRGB(x, y, 0xff000000 | name.hashCode() & 0xffff | y << 16);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        ImageIO.write(image, "png", bytes);
+        Path file = pack.resolve("assets/test/textures/item/" + name + ".png");
+        Files.createDirectories(file.getParent());
+        Files.write(file, bytes.toByteArray());
+    }
+
+    private void write(String name, String content) throws Exception {
+        Path file = pack.resolve(name);
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, content, StandardCharsets.UTF_8);
+    }
+
+    private JsonObject mappings() throws Exception {
+        return JsonParser.parseString(Files.readString(out.toPath().resolve(BedrockConversion.GEYSER_MAPPINGS_NAME))).getAsJsonObject();
+    }
+
+    private List<String> mapped() throws Exception {
+        var models = new java.util.TreeSet<String>();
+        for (var base : mappings().getAsJsonObject("items").entrySet())
+            for (JsonElement definition : base.getValue().getAsJsonArray()) models.add(definition.getAsJsonObject().get("model").getAsString());
+        return List.copyOf(models);
+    }
+
+    private boolean convert() {
+        return convert(new java.util.concurrent.atomic.AtomicBoolean());
+    }
+
+    private boolean convert(java.util.concurrent.atomic.AtomicBoolean broken) {
+        return BedrockConversion.generate(pack.toFile(), out, new BedrockConverterContext() {
+            @Override public MixerLogger logger() {
+                return new MixerLogger() {
+                    @Override public void info(String message) { }
+                    @Override public void warn(String message) { warnings.add(message); }
+                    @Override public void collision(String message) { }
+                };
+            }
+            @Override public String pluginVersion() { return "2.4.20"; }
+            @Override public boolean isBedrockTargetPresent() { return true; }
+            @Override public boolean isBedrockConversionEnabled() { return true; }
+            @Override public void deployMappingsIfNeeded(File mappingsFile) { }
+            @Override public File previousMappingsFile() { return null; }
+            @Override public Map<String, List<String>> declaredBaseItems() {
+                if (broken.get()) throw new IllegalStateException("no space left on device");
+                return Map.of();
+            }
+        });
+    }
+}

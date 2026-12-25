@@ -208,6 +208,15 @@ public final class GenericJavaScanner {
     private static void scanLegacyOverridesFile(File file, String baseItem, JsonArray overrides,
                                                 List<ItemsDefinition> out,
                                                 BooleanSupplier cancellationRequested) {
+        // One number can have several states, such as a bow at rest and drawn. Geyser's legacy mapping knows only
+        // the number, so the item is shown at rest: the override without other predicates, else the first.
+        Set<Double> atRest = new HashSet<>();
+        for (JsonElement element : overrides) {
+            if (element.isJsonObject() && element.getAsJsonObject().get("predicate") instanceof JsonObject predicate
+                    && predicate.size() == 1 && isNumericPrimitive(predicate.get("custom_model_data")))
+                atRest.add(predicate.get("custom_model_data").getAsDouble());
+        }
+        Set<Double> withOtherStates = new HashSet<>();
         for (JsonElement overrideElement : overrides) {
             if (isCancelled(cancellationRequested)) return;
             if (!overrideElement.isJsonObject()) continue;
@@ -217,6 +226,8 @@ public final class GenericJavaScanner {
 
             JsonElement customModelData = override.getAsJsonObject("predicate").get("custom_model_data");
             if (!isNumericPrimitive(customModelData)) continue;
+            if (override.getAsJsonObject("predicate").size() > 1 && (atRest.contains(customModelData.getAsDouble())
+                    || !withOtherStates.add(customModelData.getAsDouble()))) continue;
 
             String modelRef = normalizeReference(override.get("model").getAsString());
             ItemsDefinition def = synthesizeLegacyDefinition(file, baseItem, modelRef, customModelData);
