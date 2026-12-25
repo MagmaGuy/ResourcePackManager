@@ -65,6 +65,18 @@ class MergePriorityTest {
         assertTrue(Files.exists(merged.resolve("assets/low/textures/own.png.mcmeta")));
     }
 
+    @Test
+    void aSoundThatReplacesTheVanillaOneStillDoesWhenAnotherPackAddsToIt() throws Exception {
+        String sounds = "assets/minecraft/sounds.json";
+        Path merged = mix(
+                Map.of(sounds, "{\"block.anvil.land\":{\"sounds\":[\"high:a\"]},\"entity.cow.hurt\":{\"sounds\":[\"high:b\"],\"replace\":true}}"),
+                Map.of(sounds, "{\"block.anvil.land\":{\"sounds\":[\"low:a\"],\"replace\":true},\"entity.cow.hurt\":{\"sounds\":[\"low:b\"]}}"));
+        JsonObject anvil = json(merged, sounds).getAsJsonObject("block.anvil.land");
+        assertEquals(2, anvil.getAsJsonArray("sounds").size());
+        assertTrue(anvil.has("replace") && anvil.get("replace").getAsBoolean(), "the vanilla sounds would come back");
+        assertEquals("[\"high:b\"]", json(merged, sounds).getAsJsonObject("entity.cow.hurt").getAsJsonArray("sounds").toString());
+    }
+
     private static List<String> leaves(JsonArray choices) {
         List<String> models = new ArrayList<>();
         for (JsonElement choice : choices)

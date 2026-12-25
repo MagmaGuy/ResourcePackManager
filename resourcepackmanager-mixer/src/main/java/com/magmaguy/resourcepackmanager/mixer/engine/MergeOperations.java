@@ -1072,6 +1072,10 @@ public final class MergeOperations {
                         }
                     }
 
+                    // The source replaces the vanilla event; an addition on top of it does not undo that.
+                    if (sourceObj.has("replace") && sourceObj.get("replace").getAsBoolean())
+                        mergedEvent.addProperty("replace", true);
+
                     merged.add(key, mergedEvent);
                 }
             } else {
