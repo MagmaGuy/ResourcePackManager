@@ -32,10 +32,21 @@ public final class ServerChannelInjector {
         if (pipeline.get(ACCEPTOR_NAME) != null) return false;
         try {
             pipeline.addFirst(ACCEPTOR_NAME, new Acceptor(service));
+            awaitAttached(listener);
             return true;
         } catch (RuntimeException raced) {
             return false;
         }
+    }
+
+    /**
+     * Netty passes a handler by until the listener's own thread has finished adding it. A connection
+     * accepted in that moment would miss it, and on a server that is still starting that can be this
+     * plugin's own check of the port.
+     */
+    private static void awaitAttached(Channel listener) {
+        if (listener.eventLoop().inEventLoop()) return;
+        listener.eventLoop().submit(() -> { }).awaitUninterruptibly(1_000L);
     }
 
     /** Stops handing new connections of this listener to the service. */

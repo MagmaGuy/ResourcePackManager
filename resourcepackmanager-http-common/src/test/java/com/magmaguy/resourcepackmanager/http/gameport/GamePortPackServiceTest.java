@@ -124,6 +124,34 @@ class GamePortPackServiceTest {
         }
     }
 
+    /** The plugin checks its own port right after attaching to it, while the server is still busy starting. */
+    @Test
+    void aConnectionMadeRightAfterAttachingIsServed() throws Exception {
+        NioEventLoopGroup busy = new NioEventLoopGroup(1);
+        Channel fresh = new ServerBootstrap().group(busy, group).channel(NioServerSocketChannel.class)
+                .childHandler(new ChannelInitializer<Channel>() {
+                    @Override
+                    protected void initChannel(Channel channel) {
+                        channel.pipeline().addLast("game", new Echo());
+                    }
+                }).bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
+        try {
+            // Netty looks for new connections again after every 64 tasks, with the rest still queued.
+            for (int task = 0; task < 64; task++) {
+                fresh.eventLoop().execute(() -> java.util.concurrent.locks.LockSupport.parkNanos(5_000_000L));
+            }
+            assertTrue(ServerChannelInjector.inject(fresh, service));
+            try (Socket socket = new Socket("127.0.0.1", ((InetSocketAddress) fresh.localAddress()).getPort())) {
+                socket.setSoTimeout(5000);
+                socket.getOutputStream().write("GET /nothing HTTP/1.1\r\nHost: x\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                assertEquals("HTTP/1.1 404", new String(socket.getInputStream().readNBytes(12), StandardCharsets.US_ASCII));
+            }
+        } finally {
+            fresh.close().sync();
+            busy.shutdownGracefully(0, 1, java.util.concurrent.TimeUnit.SECONDS).sync();
+        }
+    }
+
     @Test
     void servesThePublishedPackCompleteWithItsHash() throws Exception {
         HttpResponse<byte[]> response = get(GamePortPackService.packPath(sha1));
