@@ -5,6 +5,7 @@ import net.md_5.bungee.api.config.ListenerInfo;
 import net.md_5.bungee.api.config.ServerInfo;
 import net.md_5.bungee.api.connection.ProxiedPlayer;
 import net.md_5.bungee.api.connection.Server;
+import net.md_5.bungee.api.event.PluginMessageEvent;
 import net.md_5.bungee.api.event.ServerConnectedEvent;
 import net.md_5.bungee.api.plugin.Listener;
 import net.md_5.bungee.api.plugin.Plugin;
@@ -89,6 +90,19 @@ public final class BungeeNetworkKeyGrantListener implements Listener {
         // Announced once per backend so the log stays readable; the send itself is per connect.
         if (announced.add(name)) {
             logger.info("[RSPM] Offered the network key to backend '" + name + "' (unsigned).");
+        }
+    }
+
+    /**
+     * Keeps a player's client from writing to the proxy-to-backend channel. Everything on it is
+     * authored by this proxy; a message a client sends on it is dropped here, whether or not this
+     * proxy offers Java packs. A player could send a server a key of their own otherwise.
+     */
+    @EventHandler
+    public void onPluginMessage(PluginMessageEvent event) {
+        if (CHANNEL.equals(event.getTag())
+                && event.getSender() instanceof ProxiedPlayer) {
+            event.setCancelled(true);
         }
     }
 
