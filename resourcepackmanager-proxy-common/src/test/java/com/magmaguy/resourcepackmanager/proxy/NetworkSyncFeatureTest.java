@@ -399,6 +399,42 @@ class NetworkSyncFeatureTest {
         }
     }
 
+    /** Set aside in an earlier run, and a folder in it cannot be opened. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aSetAsideFolderThatCannotBeReadDoesNotStopTheStart(@TempDir Path tempDir) throws Exception {
+        Path locked = Files.createDirectories(tempDir.resolve("work/direct-inbox-quarantine/lobby/closed"));
+        Files.writeString(locked.resolve("bedrock.zip"), "old");
+        NetworkSync sync = new NetworkSync(logger(new ArrayList<>()), (task, delay, interval) -> () -> { }, List::of,
+                tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, false, false, false, null),
+                mixerLogger(new ArrayList<>()), null, NETWORK_KEY, ready -> { }, null);
+        readable(locked, false);
+        try {
+            sync.start(0L, 5_000L);
+        } finally {
+            readable(locked, true);
+            sync.stop();
+        }
+        sync.start(0L, 5_000L);
+        sync.stop();
+        assertFalse(Files.exists(tempDir.resolve("work/direct-inbox-quarantine")), "the next start");
+    }
+
+    private static void readable(Path folder, boolean allowed) throws IOException {
+        var permissions = Files.getFileAttributeView(folder, java.nio.file.attribute.PosixFileAttributeView.class);
+        if (permissions != null) {
+            permissions.setPermissions(java.nio.file.attribute.PosixFilePermissions.fromString(allowed ? "rwxr-xr-x" : "---------"));
+            return;
+        }
+        var list = Files.getFileAttributeView(folder, java.nio.file.attribute.AclFileAttributeView.class);
+        List<java.nio.file.attribute.AclEntry> entries = new ArrayList<>(list.getAcl());
+        entries.removeIf(entry -> entry.type() == java.nio.file.attribute.AclEntryType.DENY);
+        if (!allowed) entries.add(0, java.nio.file.attribute.AclEntry.newBuilder().setType(java.nio.file.attribute.AclEntryType.DENY)
+                .setPrincipal(folder.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName(System.getProperty("user.name")))
+                .setPermissions(java.nio.file.attribute.AclEntryPermission.LIST_DIRECTORY).build());
+        list.setAcl(entries);
+    }
+
     /** Bedrock conversion off, or packs that only change vanilla textures: a normal setup that needs no notice. */
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)

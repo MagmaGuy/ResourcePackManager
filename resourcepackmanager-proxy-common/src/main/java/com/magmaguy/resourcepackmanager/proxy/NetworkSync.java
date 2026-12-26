@@ -2608,6 +2608,9 @@ public final class NetworkSync {
             for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) {
                 Files.deleteIfExists(path);
             }
+        } catch (java.io.UncheckedIOException unreadable) {
+            // A folder in it that cannot be opened. Callers go on without the clean-up, also during the start.
+            throw unreadable.getCause();
         }
     }
 
