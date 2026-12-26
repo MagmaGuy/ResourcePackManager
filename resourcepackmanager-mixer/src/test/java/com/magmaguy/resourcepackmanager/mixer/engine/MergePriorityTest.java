@@ -34,6 +34,13 @@ class MergePriorityTest {
     private String extension = ".zip";
     private final List<String> collisions = new ArrayList<>();
 
+    /** The converter deletes its folders in the background, and JUnit then fails to delete the same ones. */
+    @org.junit.jupiter.api.AfterEach
+    void letTheStagingCleanerFinish() throws InterruptedException {
+        org.junit.jupiter.api.Assertions.assertTrue(
+                com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner.awaitIdle(10_000));
+    }
+
     @Test
     void theHigherPriorityPackDrawsACharacterBothPacksUse() throws Exception {
         // The client asks the providers of a font file from first to last and takes the first that has the glyph.

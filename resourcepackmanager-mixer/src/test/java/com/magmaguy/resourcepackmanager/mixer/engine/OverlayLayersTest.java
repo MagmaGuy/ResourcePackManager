@@ -30,6 +30,13 @@ class OverlayLayersTest {
     @TempDir
     Path root;
 
+    /** The converter deletes its folders in the background, and JUnit then fails to delete the same ones. */
+    @org.junit.jupiter.api.AfterEach
+    void letTheStagingCleanerFinish() throws InterruptedException {
+        org.junit.jupiter.api.Assertions.assertTrue(
+                com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner.awaitIdle(10_000));
+    }
+
     @Test
     void theHigherPriorityPacksOverlayLiesOnTop() throws Exception {
         Path merged = mix(

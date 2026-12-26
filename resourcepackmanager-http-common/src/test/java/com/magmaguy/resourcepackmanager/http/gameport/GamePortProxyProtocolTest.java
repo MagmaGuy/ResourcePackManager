@@ -298,7 +298,8 @@ class GamePortProxyProtocolTest {
                     socket.getOutputStream().flush();
                     held.add(socket);
                 }
-                waitFor(() -> service.stats().active() + service.stats().refused() >= wanted);
+                // A refused one counts as active for a moment, so only the last count tells that all are through.
+                waitFor(() -> service.stats().refused() >= 2);
                 assertEquals(2, service.stats().refused(), "decoderFirst=" + decoderFirst);
                 assertEquals(GamePortPackService.MAX_CONNECTIONS_PER_ADDRESS, service.stats().active(),
                         "decoderFirst=" + decoderFirst);
