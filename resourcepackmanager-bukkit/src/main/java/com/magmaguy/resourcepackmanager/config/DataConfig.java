@@ -3,13 +3,16 @@ package com.magmaguy.resourcepackmanager.config;
 import com.magmaguy.magmacore.config.ConfigurationEngine;
 import com.magmaguy.magmacore.config.ConfigurationFile;
 import com.magmaguy.magmacore.util.Logger;
+import com.magmaguy.resourcepackmanager.http.SecretFile;
 import com.magmaguy.resourcepackmanager.utils.RSPLogger;
 
 import java.security.SecureRandom;
 import java.util.HexFormat;
+import java.util.Set;
 import java.util.UUID;
 
 public class DataConfig extends ConfigurationFile {
+    private static final Set<String> SECRETS = Set.of("networkKey", "uploadSecret");
     private static DataConfig instance = null;
 
     public DataConfig() {
@@ -39,7 +42,10 @@ public class DataConfig extends ConfigurationFile {
      * @return false when the value is saved already or cannot be saved, which is then in the console
      */
     private static boolean save(String key, Object value) {
-        if (java.util.Objects.equals(instance.getFileConfiguration().get(key), value)) return false;
+        Object before = instance.getFileConfiguration().get(key);
+        if (java.util.Objects.equals(before, value)) return false;
+        // Before a secret comes into the file for the first time. After that its permissions are the admin's.
+        if (before == null && SECRETS.contains(key)) SecretFile.keepToOwner(instance.file.toPath());
         return ConfigurationEngine.writeValue(value, instance.file, instance.getFileConfiguration(), key);
     }
 

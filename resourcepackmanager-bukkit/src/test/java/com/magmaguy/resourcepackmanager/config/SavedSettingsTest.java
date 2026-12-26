@@ -49,6 +49,21 @@ class SavedSettingsTest {
         assertFalse(saved.getBoolean("remoteHosting"), "the admin turned this off");
     }
 
+    /** On Linux a new file is readable for every account of the machine. */
+    @Test
+    void theFileIsClosedToOthersBeforeItHoldsASecret() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(Files.getFileStore(folder).supportsFileAttributeView("posix"));
+        for (String secret : List.of("networkKey", "uploadSecret")) {
+            Path file = Files.createFile(folder.resolve(secret + ".yml"));
+            loaded(DataConfig.class, file, "");
+            if (secret.equals("networkKey")) DataConfig.setNetworkKey(java.util.UUID.randomUUID().toString());
+            else DataConfig.getUploadSecret();
+            assertTrue(YamlConfiguration.loadConfiguration(file.toFile()).contains(secret));
+            var permissions = Files.getPosixFilePermissions(file);
+            assertFalse(permissions.contains(java.nio.file.attribute.PosixFilePermission.OTHERS_READ), permissions::toString);
+        }
+    }
+
     @Test
     void anUnchangedSessionDoesNotRewriteTheFileThatHoldsTheNetworkKey() throws Exception {
         Path file = folder.resolve("data.yml");
