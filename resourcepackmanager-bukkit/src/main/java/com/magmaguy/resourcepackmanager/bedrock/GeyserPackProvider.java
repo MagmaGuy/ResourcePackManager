@@ -4,6 +4,7 @@ import com.magmaguy.magmacore.util.Logger;
 import com.magmaguy.resourcepackmanager.ResourcePackManager;
 import com.magmaguy.resourcepackmanager.config.DefaultConfig;
 import com.magmaguy.resourcepackmanager.network.NetworkMode;
+import com.magmaguy.resourcepackmanager.proxy.GeyserPackRegistration;
 import org.bukkit.Bukkit;
 import org.geysermc.geyser.api.GeyserApi;
 import org.geysermc.geyser.api.event.EventRegistrar;
@@ -135,7 +136,7 @@ public final class GeyserPackProvider {
         try {
             ResourcePack pack = ResourcePack.create(PackCodec.path(publication.pack().toPath()));
             event.unregister(pack.uuid());
-            if (!event.register(pack)) {
+            if (!GeyserPackRegistration.register(event, pack)) {
                 Logger.warn("Geyser refused the current RSPM Bedrock pack after same-UUID replacement (UUID "
                         + pack.uuid() + ").");
             }

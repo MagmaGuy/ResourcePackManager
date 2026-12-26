@@ -147,7 +147,7 @@ public final class GeyserBinder {
         try {
             ResourcePack resourcePack = resourcePackFor(pack, packFile);
             boolean replacedSameUuid = event.unregister(resourcePack.uuid());
-            if (!event.register(resourcePack)) {
+            if (!GeyserPackRegistration.register(event, resourcePack)) {
                 throw new IllegalStateException("Geyser refused pack UUID " + resourcePack.uuid()
                         + " after same-UUID replacement");
             }
