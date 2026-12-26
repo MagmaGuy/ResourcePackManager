@@ -144,12 +144,13 @@ public final class GeyserPackProvider {
     private static void onSessionLoadResourcePacks(SessionLoadResourcePacksEvent event) {
         prepareOnce();
         Offer current = offer;
-        if (current != null && !current.copy().isFile()) {
-            // Someone emptied the output folder.
+        if (current != null && !isStillThatVersion(current)) {
+            // Someone emptied the output folder, or the published file itself was offered and has changed.
             prepare();
             current = offer;
         }
-        if (current == null) return; // Nothing was ever converted, or conversion is off.
+        // Nothing was ever converted, conversion is off, or a new version is being written at this moment.
+        if (current == null || !isStillThatVersion(current)) return;
         try {
             event.unregister(current.pack().uuid());
             if (!event.register(current.pack())) {
@@ -159,6 +160,18 @@ public final class GeyserPackProvider {
         } catch (Throwable t) {
             Logger.warn("Failed to register Bedrock pack for session: " + t.getMessage());
         }
+    }
+
+    /** A copy never changes. The published file, offered where no copy can be made, is replaced under its name. */
+    private static boolean isStillThatVersion(Offer offered) {
+        if (!offered.copy().isFile()) return false;
+        if (GeyserPackCopies.isCopy(offered.copy())) return true;
+        BedrockOutputPublication.Snapshot published = BedrockOutputPublication.servable(outputDir());
+        return published != null && published.packSha1().equals(offered.sha1());
+    }
+
+    private static File outputDir() {
+        return new File(ResourcePackManager.plugin.getDataFolder(), "output");
     }
 
     /** A new version was published. Called after its marker is written, so it is complete and checked. */
@@ -189,7 +202,7 @@ public final class GeyserPackProvider {
      * moment; the version offered so far then stays until the new one is complete.
      */
     private static void prepare() {
-        File outputDir = new File(ResourcePackManager.plugin.getDataFolder(), "output");
+        File outputDir = outputDir();
         synchronized (PREPARING) {
             try {
                 for (int attempt = 1; ; attempt++) {

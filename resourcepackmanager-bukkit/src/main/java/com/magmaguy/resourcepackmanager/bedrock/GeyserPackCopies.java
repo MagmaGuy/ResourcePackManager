@@ -1,5 +1,6 @@
 package com.magmaguy.resourcepackmanager.bedrock;
 
+import com.magmaguy.magmacore.util.Logger;
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.Sha1;
 
 import java.io.File;
@@ -36,50 +37,74 @@ final class GeyserPackCopies {
     }
 
     private static final Deque<Replaced> REPLACED = new ArrayDeque<>();
+    private static volatile boolean saidThatThereIsNoCopy;
 
     private GeyserPackCopies() {
+    }
+
+    /** Whether this is a file made here, and not the published one that {@link #keep} falls back to. */
+    static boolean isCopy(File file) {
+        return NAME.matcher(file.getName()).matches();
     }
 
     /**
      * Keeps this version of the published pack under a name of its own.
      *
-     * @throws IOException also when the pack was replaced meanwhile, so that the copy is not the expected version
+     * @return the copy, or the published file itself where none can be made: no hard links and no room, for example
+     * @throws IOException when the pack was replaced meanwhile, so that neither is the expected version
      */
     static File keep(File pack, String expectedSha1) throws IOException {
-        Path copy = pack.toPath().resolveSibling(PREFIX + THIS_RUN + "-" + UUID.randomUUID() + ".zip");
+        File copy = pack.toPath().resolveSibling(PREFIX + THIS_RUN + "-" + UUID.randomUUID() + ".zip").toFile();
+        IOException noCopy = null;
         try {
-            try {
-                // The published name only ever gets a new file, so a second name for this one is a copy
-                // that costs neither time nor space.
-                Files.createLink(copy, pack.toPath());
-            } catch (IOException | UnsupportedOperationException noLinksHere) {
-                Files.copy(pack.toPath(), copy);
-            }
-            if (!expectedSha1.equalsIgnoreCase(Sha1.hex(copy.toFile())))
-                throw new IOException("the pack was replaced while a copy of it was made");
-            return copy.toFile();
+            linkOrCopy(pack.toPath(), copy.toPath());
         } catch (IOException failure) {
-            try {
-                Files.deleteIfExists(copy);
-            } catch (IOException leftover) {
-                failure.addSuppressed(leftover);
-            }
-            throw failure;
+            noCopy = failure;
+        }
+        File kept = noCopy == null ? copy : pack;
+        boolean expected = false;
+        try {
+            expected = expectedSha1.equalsIgnoreCase(Sha1.hex(kept));
+        } finally {
+            if (noCopy != null || !expected) deleteOrLeave(copy.toPath());
+        }
+        if (!expected) throw new IOException("the pack was replaced while a copy of it was made");
+        if (noCopy != null && !saidThatThereIsNoCopy) {
+            saidThatThereIsNoCopy = true;
+            Logger.warn("Could not make a copy of the Bedrock pack in " + pack.getParent() + " (" + noCopy
+                    + "), so Bedrock players get the published file itself. Who downloads it while a new version replaces"
+                    + " it has to join again. A copy needs " + (pack.length() >> 20) + " MB of free disk space there.");
+        }
+        return kept;
+    }
+
+    private static void linkOrCopy(Path pack, Path copy) throws IOException {
+        try {
+            // The published name only ever gets a new file, so a second name for this one is a copy
+            // that costs neither time nor space.
+            Files.createLink(copy, pack);
+        } catch (IOException | UnsupportedOperationException noLinksHere) {
+            Files.copy(pack, copy);
         }
     }
 
-    /** Players who join from now on get a newer version. The copy goes once every download of it has ended. */
-    static synchronized void replaced(File copy) {
-        long now = System.nanoTime();
-        REPLACED.add(new Replaced(copy.toPath(), now));
-        while (!REPLACED.isEmpty() && now - REPLACED.peek().nanos() > LAST_DOWNLOAD_NANOS) {
-            Path old = REPLACED.poll().copy();
-            try {
-                Files.deleteIfExists(old);
-            } catch (IOException inUse) {
-                // Goes at the next start.
-            }
+    /** What stays goes at the next start. */
+    private static void deleteOrLeave(Path copy) {
+        try {
+            Files.deleteIfExists(copy);
+        } catch (IOException inUse) {
+            // See above.
         }
+    }
+
+    /**
+     * Players who join from now on get a newer version. A copy goes once every download of it has ended. The
+     * published file is not ours to delete.
+     */
+    static synchronized void replaced(File offered) {
+        long now = System.nanoTime();
+        if (isCopy(offered)) REPLACED.add(new Replaced(offered.toPath(), now));
+        while (!REPLACED.isEmpty() && now - REPLACED.peek().nanos() > LAST_DOWNLOAD_NANOS) deleteOrLeave(REPLACED.poll().copy());
     }
 
     /**

@@ -85,6 +85,7 @@ class GeyserPackProviderTest {
 
     @AfterEach
     void stop() throws Exception {
+        takesNewFiles(true);
         GeyserPackProvider.unregister();
         BedrockOutputPublication.revokeAuthority(output); // leaves nothing behind for the next test
         set(BedrockOutputPublication.class, "revokedInThisJvm", false);
@@ -228,6 +229,72 @@ class GeyserPackProviderTest {
 
     private List<String> warnings(String about) {
         return server.warnings.stream().filter(line -> line.contains(about)).toList();
+    }
+
+    /** No hard links and no room for a copy, or a folder that takes no new file: then the published file is offered, as in earlier versions. */
+    @Test
+    void withoutRoomForACopyPlayersGetThePublishedFile() throws Exception {
+        File published = output.toPath().resolve(BedrockConversion.BEDROCK_PACK_NAME + ".zip").toFile();
+        byte[] first = publish(1);
+        takesNewFiles(false);
+        set(GeyserPackCopies.class, "saidThatThereIsNoCopy", false);
+        GeyserPackProvider.register();
+        ResourcePack offered = join();
+        assertArrayEquals(first, download(offered));
+        assertEquals(published.toPath(), ((PathPackCodec) offered.codec()).path());
+        assertSame(offered, join());
+        assertEquals(1, warnings("published file").size(), server.warnings::toString);
+
+        // It is no copy: neither the clean-up at a start nor the one after a new version may take it.
+        BedrockOutputPublication.deleteLeftovers(output);
+        GeyserPackCopies.replaced(published);
+        assertTrue(published.isFile());
+        java.lang.reflect.Field waiting = GeyserPackCopies.class.getDeclaredField("REPLACED");
+        waiting.setAccessible(true);
+        assertFalse(waiting.get(null).toString().contains(published.getName()), "it would be deleted an hour later");
+
+        takesNewFiles(true);
+        byte[] second = publish(2);
+        ResourcePack next = join();
+        assertArrayEquals(second, download(next));
+        assertFalse(published.toPath().equals(((PathPackCodec) next.codec()).path()), "there is room for a copy again");
+        assertTrue(published.isFile());
+    }
+
+    /** The published file is replaced under its name, so what was offered can be another version by now. */
+    @Test
+    void thePublishedFileIsOnlyOfferedAsTheVersionItIs() throws Exception {
+        publish(1);
+        takesNewFiles(false);
+        GeyserPackProvider.register();
+        assertFalse(join() == null);
+        takesNewFiles(true);
+        // The new file is in place, and its marker is not written yet.
+        BedrockOutputPublication.invalidateCache();
+        byte[] second = write(2);
+        assertEquals(null, join(), "the checksum of the first version with the bytes of the second");
+        assertTrue(new BukkitBedrockConverterContext().commitPublishedArtifactSet(output));
+        assertArrayEquals(second, download(join()));
+
+        takesNewFiles(false);
+        File published = output.toPath().resolve(BedrockConversion.BEDROCK_PACK_NAME + ".zip").toFile();
+        org.junit.jupiter.api.Assertions.assertThrows(IOException.class, () -> GeyserPackCopies.keep(published, "0".repeat(40)));
+    }
+
+    /** Neither links nor copies can be made in the output folder while this is false. */
+    private void takesNewFiles(boolean allowed) throws IOException {
+        var permissions = Files.getFileAttributeView(output.toPath(), java.nio.file.attribute.PosixFileAttributeView.class);
+        if (permissions != null) {
+            permissions.setPermissions(java.nio.file.attribute.PosixFilePermissions.fromString(allowed ? "rwxr-xr-x" : "r-xr-xr-x"));
+            return;
+        }
+        var list = Files.getFileAttributeView(output.toPath(), java.nio.file.attribute.AclFileAttributeView.class);
+        List<java.nio.file.attribute.AclEntry> entries = new ArrayList<>(list.getAcl());
+        entries.removeIf(entry -> entry.type() == java.nio.file.attribute.AclEntryType.DENY);
+        if (!allowed) entries.add(0, java.nio.file.attribute.AclEntry.newBuilder().setType(java.nio.file.attribute.AclEntryType.DENY)
+                .setPrincipal(output.toPath().getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName(System.getProperty("user.name")))
+                .setPermissions(java.nio.file.attribute.AclEntryPermission.ADD_FILE).build());
+        list.setAcl(entries);
     }
 
     /** Publishes a version the way a conversion does, and returns its bytes. */
