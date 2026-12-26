@@ -198,6 +198,38 @@ class GeyserPackProviderTest {
         assertTrue(Files.isDirectory(running), "of a conversion that is running");
     }
 
+    /** Windows neither renames nor deletes what a backup program holds open. Linux does, so there is nothing left there. */
+    @Test
+    void aLeftoverThatIsInUseStopsNeitherTheStartNorTheOthers() throws Exception {
+        List<Path> folders = new ArrayList<>(), copies = new ArrayList<>();
+        for (int number = 0; number < 3; number++) {
+            folders.add(Files.createDirectories(output.toPath().resolve(".rspm-bedrock-publication-" + number)));
+            Files.writeString(folders.get(number).resolve("half.zip"), "half");
+            Files.setLastModifiedTime(folders.get(number), java.nio.file.attribute.FileTime.fromMillis(0L));
+            copies.add(Files.writeString(output.toPath().resolve(".rspm-geyser-4242-" + number + "-" + UUID.randomUUID() + ".zip"), "old"));
+        }
+        try (var folderInUse = new java.io.FileInputStream(folders.get(0).resolve("half.zip").toFile());
+             var copyInUse = new java.io.FileInputStream(copies.get(0).toFile())) {
+            BedrockOutputPublication.deleteLeftovers(output);
+            assertTrue(com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner.awaitIdle(10_000L));
+            for (Path free : List.of(folders.get(1), folders.get(2), copies.get(1), copies.get(2))) assertFalse(Files.exists(free), free.toString());
+            boolean windows = File.separatorChar == '\\';
+            assertEquals(windows, Files.exists(folders.get(0)));
+            assertEquals(windows ? 1 : 0, warnings("Could not remove").size(), server.warnings::toString);
+            for (Path held : List.of(folders.get(0), copies.get(0)))
+                assertEquals(windows, warnings(held.getFileName().toString()).size() == 1, server.warnings::toString);
+        }
+        // The next start.
+        if (Files.exists(folders.get(0))) Files.setLastModifiedTime(folders.get(0), java.nio.file.attribute.FileTime.fromMillis(0L));
+        BedrockOutputPublication.deleteLeftovers(output);
+        assertTrue(com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner.awaitIdle(10_000L));
+        assertEquals(0, output.list().length);
+    }
+
+    private List<String> warnings(String about) {
+        return server.warnings.stream().filter(line -> line.contains(about)).toList();
+    }
+
     /** Publishes a version the way a conversion does, and returns its bytes. */
     private byte[] publish(int version) throws Exception {
         byte[] pack = write(version);

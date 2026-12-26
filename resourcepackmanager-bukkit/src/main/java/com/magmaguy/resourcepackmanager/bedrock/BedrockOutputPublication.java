@@ -201,16 +201,25 @@ public final class BedrockOutputPublication {
         }
     }
 
-    /** Removes what earlier runs of the server left in the output folder and nothing uses any more. */
+    /**
+     * Removes what earlier runs of the server left in the output folder and nothing uses any more. Part of the
+     * start, so what cannot be removed is named and stays until the next one.
+     */
     public static void deleteLeftovers(File outputDir) {
-        GeyserPackCopies.deleteFromEarlierRuns(outputDir);
+        List<String> stuck = GeyserPackCopies.deleteFromEarlierRuns(outputDir);
         // The folder a conversion collects its result in, when the server was killed before it could remove it. The
         // rollback folders next to it stay: the console sends admins there when a restore failed.
         long thisRunBegan = java.lang.management.ManagementFactory.getRuntimeMXBean().getStartTime();
         File[] unfinished = outputDir.listFiles(file -> file.getName().startsWith(BedrockConversion.PUBLICATION_STAGING_PREFIX)
                 && file.isDirectory() && file.lastModified() < thisRunBegan);
-        if (unfinished != null) for (File folder : unfinished)
+        if (unfinished != null) for (File folder : unfinished) try {
             com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner.delete(folder);
+        } catch (RuntimeException inUse) {
+            stuck.add(folder.getName());
+        }
+        if (!stuck.isEmpty()) Logger.warn("Could not remove " + String.join(", ", stuck) + " from " + outputDir
+                + ". An earlier run of the server left this there, and another program may hold it open. Nothing needs"
+                + " it, and the next start tries again.");
     }
 
     /** Clears metadata cache immediately before stable publication paths mutate. */

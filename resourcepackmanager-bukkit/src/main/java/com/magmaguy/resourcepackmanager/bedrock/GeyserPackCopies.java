@@ -1,16 +1,16 @@
 package com.magmaguy.resourcepackmanager.bedrock;
 
-import com.magmaguy.magmacore.util.Logger;
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.Sha1;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -82,18 +82,19 @@ final class GeyserPackCopies {
         }
     }
 
-    /** Removes the copies earlier runs of the server left in this folder. */
-    static void deleteFromEarlierRuns(File outputDir) {
-        if (!outputDir.isDirectory()) return;
-        try (DirectoryStream<Path> files = Files.newDirectoryStream(outputDir.toPath(), PREFIX + "*.zip")) {
-            for (Path file : files) {
-                String name = file.getFileName().toString();
-                if (!NAME.matcher(name).matches() || name.startsWith(PREFIX + THIS_RUN + "-")
-                        || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
-                Files.deleteIfExists(file);
-            }
-        } catch (IOException | java.nio.file.DirectoryIteratorException failure) {
-            Logger.warn("Could not remove old copies of the Bedrock pack from " + outputDir + ": " + failure.getMessage());
+    /**
+     * Removes the copies earlier runs of the server left in this folder.
+     *
+     * @return the names of those that could not be removed
+     */
+    static List<String> deleteFromEarlierRuns(File outputDir) {
+        List<String> stuck = new ArrayList<>();
+        File[] copies = outputDir.listFiles((folder, name) -> NAME.matcher(name).matches() && !name.startsWith(PREFIX + THIS_RUN + "-"));
+        if (copies != null) for (File copy : copies) try {
+            if (Files.isRegularFile(copy.toPath(), LinkOption.NOFOLLOW_LINKS)) Files.deleteIfExists(copy.toPath());
+        } catch (IOException | RuntimeException inUse) {
+            stuck.add(copy.getName());
         }
+        return stuck;
     }
 }
