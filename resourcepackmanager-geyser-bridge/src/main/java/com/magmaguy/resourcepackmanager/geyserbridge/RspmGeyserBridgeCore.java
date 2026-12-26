@@ -27,6 +27,7 @@ import org.geysermc.geyser.entity.CustomBedrockEntityDefinition;
 import org.geysermc.geyser.entity.properties.GeyserEntityProperties;
 import org.geysermc.geyser.entity.type.Entity;
 import org.geysermc.geyser.session.GeyserSession;
+import org.geysermc.mcprotocollib.network.Session;
 
 import java.lang.reflect.Method;
 import java.io.InputStreamReader;
@@ -537,7 +538,8 @@ public class RspmGeyserBridgeCore {
     private void registerPacketListener(GeyserSession session, int attempt) {
         schedule(() -> extension.guarded(() -> {
             if (!CUSTOM_ENTITIES.containsKey(session)) return;
-            if (session.getDownstream() == null || session.getDownstream().getSession() == null) {
+            Session clientSession = DownstreamClientSession.of(session.getDownstream());
+            if (clientSession == null) {
                 if (attempt < 80) {
                     registerPacketListener(session, attempt + 1);
                 } else {
@@ -546,8 +548,8 @@ public class RspmGeyserBridgeCore {
                 return;
             }
 
-            session.getDownstream().getSession().addListener(new BridgeSessionListener(
-                    tcpSession -> session.getDownstream() == null || session.getDownstream().getSession() != tcpSession
+            clientSession.addListener(new BridgeSessionListener(
+                    tcpSession -> DownstreamClientSession.of(session.getDownstream()) != tcpSession
                             ? null : CUSTOM_ENTITIES.get(session),
                     this::payloadChannel,
                     task -> extension.guarded(() -> session.ensureInEventLoop(task)),
