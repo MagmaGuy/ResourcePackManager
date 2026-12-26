@@ -13,6 +13,7 @@ import com.magmaguy.resourcepackmanager.mixer.Mix;
 import com.magmaguy.resourcepackmanager.network.NetworkMode;
 import com.magmaguy.resourcepackmanager.utils.RSPLogger;
 import com.magmaguy.resourcepackmanager.http.BackendIdentity;
+import com.magmaguy.resourcepackmanager.http.ConnectionTrouble;
 import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
 import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient.UploadResult;
 import com.magmaguy.resourcepackmanager.http.PackHttpServer;
@@ -817,6 +818,20 @@ public class AutoHost {
      */
     private static final RemotePublication REMOTE_PUBLICATION = new RemotePublication();
 
+    private static final ConnectionTrouble REMOTE_TROUBLE = new ConnectionTrouble("Players who join now may get no resource"
+            + " pack, unless this server hands it out itself.", Logger::warn, Logger::info);
+    private static final ConnectionTrouble PORT_TROUBLE = new ConnectionTrouble("The proxy may not find this server's packs.",
+            Logger::warn, Logger::info);
+    private static final ConnectionTrouble RELAY_TROUBLE = new ConnectionTrouble("Bedrock players keep the last pack of this"
+            + " server, if the proxy cannot open its pack port.", Logger::warn, Logger::info);
+
+    /** Unexpected failures keep their stack trace. */
+    private static void remoteFailed(String doing, Exception failure) {
+        if (REMOTE_TROUBLE.failed(failure)) return;
+        Logger.warn("Failed to communicate with magmaguy.com " + doing + "!");
+        failure.printStackTrace();
+    }
+
     public static void initialize() {
         initialize(() -> false);
     }
@@ -985,14 +1000,13 @@ public class AutoHost {
                                 // route; losing it must not restart hosting or resend the pack.
                                 if (selfHostedUrl == null) {
                                     done = false;
-                                    Logger.warn("Failed to autohost resource pack!");
-                                    e.printStackTrace();
+                                    remoteFailed("to keep the resource pack there", e);
                                 }
                             }
                         }
                     } else {
                         checkFileExistence(run);
-                        if (remoteJavaAllowed() && !done && rspUUID == null && counter % 10 == 0) {
+                        if (remoteJavaAllowed() && !done && rspUUID == null && counter % 10 == 0 && !REMOTE_TROUBLE.isGoingOn()) {
                             Logger.warn("Failed to connect to remote server to autohost the resource pack!");
                         }
                         counter++;
@@ -1236,13 +1250,14 @@ public class AutoHost {
                 initResult = c.initialize(DataConfig.getRspUUID());
             } catch (IOException e) {
                 if (!run.active()) return false;
-                Logger.warn("Failed to communicate with remote server!");
-                e.printStackTrace();
+                remoteFailed("to host the resource pack", e);
                 rspUUID = null;
                 return false;
             }
             if (!run.active()) return false;
             if (initResult.isEmpty()) {
+                // It answered, so whatever is wrong now is no matter of the connection.
+                REMOTE_TROUBLE.worked();
                 rspUUID = null;
                 RSPLogger.detail("No resource pack found on the server! Uploading resource pack to the server...");
                 return false;
@@ -1259,6 +1274,7 @@ public class AutoHost {
                 if (sha1Result.matched()) {
                     RSPLogger.detail("Remote server already has this resource pack!");
                     REMOTE_PUBLICATION.confirmed(rspUUID, sha1);
+                    REMOTE_TROUBLE.worked();
                     return true;
                 }
                 if (sha1Result.errorOrNull() != null) {
@@ -1270,8 +1286,7 @@ public class AutoHost {
                 return uploadFile(run);
             } catch (IOException e) {
                 if (!run.active()) return false;
-                Logger.warn("Failed to communicate with remote server during SHA1 check!");
-                e.printStackTrace();
+                remoteFailed("to compare the resource pack", e);
                 return false;
             }
         }
@@ -1753,8 +1768,7 @@ public class AutoHost {
             result = activeClient.upload(session, Mix.getFinalResourcePack(), sha1);
         } catch (IOException e) {
             if (!run.active()) return false;
-            Logger.warn("Failed to communicate with remote server during upload!");
-            e.printStackTrace();
+            remoteFailed("to upload the resource pack", e);
             return false;
         }
 
@@ -1763,6 +1777,7 @@ public class AutoHost {
         if (result.success()) {
             RSPLogger.detail("Uploaded resource pack for automatic hosting! url: " + result.urlOrNull());
             REMOTE_PUBLICATION.confirmed(session, sha1);
+            REMOTE_TROUBLE.worked();
             return true;
         }
         handleUploadError(run, result.errorOrNull());
@@ -1785,7 +1800,6 @@ public class AutoHost {
             REMOTE_PUBLICATION.reported();
         } catch (IOException e) {
             if (!run.active()) return;
-            Logger.warn("Failed to communicate with remote server during still alive ping!");
             throw e;
         }
     }
@@ -2120,11 +2134,13 @@ public class AutoHost {
                             boolean zipCommitted = uploadRelayIfNeeded(run, relayClient, networkKey, id, "zip",
                                     publication.pack(), publication.packSha1());
                             retry = !zipCommitted || !registered;
+                            if (zipCommitted) RELAY_TROUBLE.worked();
                             if (zipCommitted) RSPLogger.detail(
                                     "Pushed authoritative Bedrock artifact set to relay for proxy fallback.");
                         }
                     } catch (IOException e) {
-                        if (run.active()) Logger.warn("Bedrock relay artifact-set upload failed: " + e.getMessage());
+                        if (run.active() && !RELAY_TROUBLE.failed(e))
+                            Logger.warn("Bedrock relay artifact-set upload failed: " + e.getMessage());
                         retry = true;
                     }
                 }
@@ -2774,10 +2790,13 @@ public class AutoHost {
         String configuredHost = DefaultConfig.getSelfHostExternalHost();
         if (configuredHost != null && configuredHost.isBlank()) configuredHost = null;
         try {
-            return relayClient.announceBedrockEndpoint(networkKey, ensureBackendId(), configuredHost,
+            boolean registered = relayClient.announceBedrockEndpoint(networkKey, ensureBackendId(), configuredHost,
                     Bukkit.getServer().getPort(), server.port()).isPresent();
+            if (registered) PORT_TROUBLE.worked();
+            return registered;
         } catch (IOException e) {
-            Logger.warn("Could not register this server's pack port for the proxy: " + e.getMessage());
+            if (!PORT_TROUBLE.failed(e))
+                Logger.warn("Could not register this server's pack port for the proxy: " + e.getMessage());
             return false;
         }
     }

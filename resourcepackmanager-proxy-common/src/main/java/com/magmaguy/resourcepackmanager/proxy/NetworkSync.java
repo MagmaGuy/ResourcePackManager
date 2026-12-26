@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.magmaguy.resourcepackmanager.bridge.UniversalPluginJarInspector;
 import com.magmaguy.resourcepackmanager.http.ExecutableUpdateProof;
+import com.magmaguy.resourcepackmanager.http.ConnectionTrouble;
 import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
 import com.magmaguy.resourcepackmanager.http.NetworkAccessToken;
 import com.magmaguy.resourcepackmanager.http.NetworkKeyResolver;
@@ -229,6 +230,7 @@ public final class NetworkSync {
     private volatile MergedPack current;
     private final AtomicBoolean pollInProgress = new AtomicBoolean(false);
     private final NetworkLinkConfirmation linkConfirmation;
+    private final ConnectionTrouble relayTrouble;
     private final AtomicLong lifecycleGeneration = new AtomicLong();
     private final Object pollCompletionMonitor = new Object();
     private volatile boolean stopped = false;
@@ -372,6 +374,8 @@ public final class NetworkSync {
         this.inboxRoot = new File(workingDir, "inbox");
         this.relayInboxRoot = new File(workingDir, "relay-inbox");
         this.linkConfirmation = new NetworkLinkConfirmation(logger, networkKey, LinkCheck::ask);
+        this.relayTrouble = new ConnectionTrouble("Bedrock players keep the last packs of the servers whose pack port this"
+                + " proxy cannot open. /rspm status names those servers.", logger::warn, logger::info);
         this.mergedDir = new File(workingDir, "merged");
         this.mergedBedrockZip = new File(mergedDir, MERGED_BEDROCK_ZIP_NAME);
         this.mergedMappings = new File(mergedDir, MERGED_MAPPINGS_NAME);
@@ -1242,6 +1246,7 @@ public final class NetworkSync {
             entries = rc.listBedrockRelay(networkKey);
             if (!isActive(pollGeneration)) return RelayFetchResult.unavailable();
             nextRelayListAttemptAt = Instant.EPOCH;
+            relayTrouble.worked();
             lastFetchOutcomes.put("relay-magmaguy.com:list",
                     new FetchOutcome(FetchOutcome.Kind.OK_200, 200,
                             "relay list returned " + entries.size() + " entr"
@@ -1255,7 +1260,7 @@ public final class NetworkSync {
                             e.getClass().getSimpleName()
                                     + (e.getMessage() != null ? ": " + e.getMessage() : ""),
                             now));
-            logger.warn("Bedrock relay list failed after at least one direct backend fetch failed: "
+            if (!relayTrouble.failed(e)) logger.warn("Bedrock relay list failed after at least one direct backend fetch failed: "
                     + e.getMessage() + ". Direct/cached backend content may still be usable; run /rspm status on the proxy "
                     + "to see which backend HTTP URL triggered relay fallback. Retrying relay list after "
                     + RELAY_LIST_FAILURE_BACKOFF.toSeconds() + "s.");

@@ -132,6 +132,30 @@ final class BackendPortAnnouncementTest {
         server.close();
     }
 
+    /** A server without a network tries for as long as it runs. Each try used to print a whole stack trace. */
+    @Test
+    void anUnreachableHostIsSaidOnceAndWithoutAStackTrace() throws Exception {
+        set(DefaultConfig.class, "autoHost", true);
+        set(Mix.class, "finalResourcePack", Files.writeString(temp.resolve("pack.zip"), "pack").toFile());
+        set(Mix.class, "finalSHA1", "a".repeat(40));
+        StandInServer.dataFile(temp.resolve("data.yml").toFile());
+        hoster.stop(0);
+        Method register = AutoHost.class.getDeclaredMethod("registerRemote", run.getClass());
+        register.setAccessible(true);
+        java.io.ByteArrayOutputStream printed = new java.io.ByteArrayOutputStream();
+        java.io.PrintStream console = System.err;
+        System.setErr(new java.io.PrintStream(printed, true));
+        try {
+            for (int attempt = 0; attempt < 3; attempt++) assertEquals(false, register.invoke(null, run));
+        } finally {
+            System.setErr(console);
+        }
+        assertEquals("", printed.toString());
+        List<String> said = server.warnings.stream().filter(line -> line.contains("remote server") || line.contains("magmaguy.com")).toList();
+        assertEquals(1, said.size(), said::toString);
+        assertTrue(said.get(0).contains("Players who join now may get no resource pack"), said::toString);
+    }
+
     /** The proxy adds its offset to the Minecraft port, so magmaguy.com does not have to know this one. */
     @Test
     void aBackendOnTheDefaultPortWithoutBedrockOutputDoesNotRegisterIt() throws Exception {
