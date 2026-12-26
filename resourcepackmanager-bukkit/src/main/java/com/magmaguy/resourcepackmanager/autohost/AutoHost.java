@@ -897,6 +897,10 @@ public class AutoHost {
         done = false;
         rspUUID = null;
         REMOTE_PUBLICATION.forget();
+        // An admin who reloads wants to see whether it works now.
+        REMOTE_TROUBLE.forget();
+        PORT_TROUBLE.forget();
+        RELAY_TROUBLE.forget();
         remoteAlternateNote = null;
         SELF_HOST_RECHECK.reset();
         PROXY_ADDRESSES.newLifecycle();

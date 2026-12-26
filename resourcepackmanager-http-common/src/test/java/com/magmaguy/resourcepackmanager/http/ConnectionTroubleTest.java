@@ -42,6 +42,15 @@ class ConnectionTroubleTest {
     }
 
     @Test
+    void aReloadDuringAnOutageSaysItAgain() {
+        trouble.failed(new UnknownHostException("magmaguy.com"));
+        trouble.forget();
+        trouble.failed(new UnknownHostException("magmaguy.com"));
+        assertEquals(2, lines.size());
+        assertEquals(lines.get(0), lines.get(1));
+    }
+
+    @Test
     void onlyOrdinaryFailuresAreTakenAway() {
         for (IOException ordinary : List.of(new UnknownHostException("x"), new ConnectException("refused"), new SocketTimeoutException(),
                 new NoRouteToHostException(), new SocketException("Network is unreachable"), new IOException("wrapped", new ConnectException())))

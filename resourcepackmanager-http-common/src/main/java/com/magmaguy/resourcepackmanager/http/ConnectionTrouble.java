@@ -51,6 +51,11 @@ public final class ConnectionTrouble {
         info.accept("magmaguy.com can be reached again.");
     }
 
+    /** A new start of the task, after a reload for example, says it again. */
+    public synchronized void forget() {
+        saidNanos = null;
+    }
+
     /** Whether the last try failed for that reason. */
     public synchronized boolean isGoingOn() {
         return saidNanos != null;
