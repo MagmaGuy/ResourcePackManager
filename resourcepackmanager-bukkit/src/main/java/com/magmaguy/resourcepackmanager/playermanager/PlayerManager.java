@@ -1,13 +1,26 @@
 package com.magmaguy.resourcepackmanager.playermanager;
 
+import com.magmaguy.easyminecraftgoals.thirdparty.BedrockChecker;
 import com.magmaguy.resourcepackmanager.autohost.AutoHost;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerResourcePackStatusEvent;
 
 public class PlayerManager implements Listener {
+
+    /**
+     * Packs stay on the client when a proxy moves a player between servers, so another server's pack (Nexo's,
+     * for one) would stay active next to ours. Runs first on join, so packs that plugins on this server send
+     * from their own join listeners are kept.
+     */
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void removePreviousServerPacks(PlayerJoinEvent event) {
+        if (BedrockChecker.isBedrock(event.getPlayer())) return;
+        event.getPlayer().removeResourcePacks();
+    }
 
     @EventHandler
     public void onPlayerJoin(PlayerJoinEvent event) {
