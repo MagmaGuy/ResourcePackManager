@@ -221,7 +221,8 @@ public class DefaultConfig extends ConfigurationFile {
                 fileConfiguration, "forceResourcePack", false);
         removePreviousServerPacks = ConfigurationEngine.setBoolean(
                 List.of("Removes all resource packs a player still has loaded when they join, before this plugin sends its own.",
-                        "Useful behind a proxy, where the pack of the previous server (Nexo's, for example) otherwise stays active.",
+                        "Useful when players arrive through a proxy or a server transfer, where the previous server's pack",
+                        "(Nexo's, for example) otherwise stays active.",
                         "This also removes packs this server sends before the join, such as resource-pack in server.properties.",
                         "Only applies while this plugin sends packs to players (autoHost or selfHostForce)."),
                 fileConfiguration, "removePreviousServerPacks", false);

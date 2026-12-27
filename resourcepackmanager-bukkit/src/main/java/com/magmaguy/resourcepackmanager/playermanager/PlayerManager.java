@@ -13,8 +13,8 @@ import org.bukkit.event.player.PlayerResourcePackStatusEvent;
 public class PlayerManager implements Listener {
 
     /**
-     * Packs stay on the client when a proxy moves a player between servers, so another server's pack (Nexo's,
-     * for one) would stay active next to ours. Runs first on join, so packs that plugins on this server send
+     * Packs stay on the client when a proxy or a server transfer moves a player between servers, so another
+     * server's pack (Nexo's, for one) would stay active next to ours. Runs first on join, so packs that plugins on this server send
      * from their own join listeners are kept.
      */
     @EventHandler(priority = EventPriority.LOWEST)
