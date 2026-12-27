@@ -2,6 +2,7 @@ package com.magmaguy.resourcepackmanager.playermanager;
 
 import com.magmaguy.easyminecraftgoals.thirdparty.BedrockChecker;
 import com.magmaguy.resourcepackmanager.autohost.AutoHost;
+import com.magmaguy.resourcepackmanager.config.DefaultConfig;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -18,7 +19,7 @@ public class PlayerManager implements Listener {
      */
     @EventHandler(priority = EventPriority.LOWEST)
     public void removePreviousServerPacks(PlayerJoinEvent event) {
-        if (BedrockChecker.isBedrock(event.getPlayer())) return;
+        if (!DefaultConfig.isRemovePreviousServerPacks() || BedrockChecker.isBedrock(event.getPlayer())) return;
         event.getPlayer().removeResourcePacks();
     }
 

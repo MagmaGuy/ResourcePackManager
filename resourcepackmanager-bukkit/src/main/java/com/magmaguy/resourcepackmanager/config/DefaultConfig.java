@@ -51,6 +51,8 @@ public class DefaultConfig extends ConfigurationFile {
     @Getter
     private static boolean forceResourcePack;
     @Getter
+    private static boolean removePreviousServerPacks;
+    @Getter
     private static String resourcePackPrompt;
     @Getter
     private static String resourcePackRerouting;
@@ -217,6 +219,12 @@ public class DefaultConfig extends ConfigurationFile {
         forceResourcePack = ConfigurationEngine.setBoolean(
                 List.of("Sets whether the resource pack use will be forced to clients"),
                 fileConfiguration, "forceResourcePack", false);
+        removePreviousServerPacks = ConfigurationEngine.setBoolean(
+                List.of("Removes all resource packs a player still has loaded when they join, before this plugin sends its own.",
+                        "Useful behind a proxy, where the pack of the previous server (Nexo's, for example) otherwise stays active.",
+                        "This also removes packs this server sends before the join, such as resource-pack in server.properties.",
+                        "Only applies while this plugin sends packs to players (autoHost or selfHostForce)."),
+                fileConfiguration, "removePreviousServerPacks", false);
         resourcePackPrompt = ConfigurationEngine.setString(
                 List.of("Sets the message shown to players when they are prompted to accept the resource pack"),
                 fileConfiguration, "resourcePackPrompt", "Use recommended resource pack?");
