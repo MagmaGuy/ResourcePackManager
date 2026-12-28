@@ -62,8 +62,6 @@ Running multiple Geyser/Floodgate servers behind a proxy? Bedrock clients are li
 
 To set this up, just install ResourcePackManager both on your proxy server and the backend server (same ResourcePackManager.jar file). Once everything is set up, restart the proxy twice for the geyser mappings to get saved properly!
 
-The proxy also takes ResourcePackManager updates from your backends. It installs only releases that carry Nightbreak's signature and are newer than its own version, so a hacked backend cannot put its own code on the proxy.
-
 Java players get each backend's own pack on server switch. With ResourcePackManager on the proxy, the proxy copies every backend's pack over the internal network and serves it on the port players already connect to, so no backend port has to be public and Geyser is not needed for it (`java-pack-delivery` in the proxy's config, on by default). Full guide: [Proxy networks](https://wiki.nightbreak.io/ResourcePackManager/proxy-networks).
 
 # 🟠 Limitations & Compatibility

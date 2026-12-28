@@ -1,3 +1,0 @@
-# Made once to sign signed.jar with the release tool. The private keys were never stored.
-release MCowBQYDK2VwAyEAEHO6oaBiOrEhRXt/CR/lKytKCC/Be1QQ+iPfp6mC18E=
-spare MCowBQYDK2VwAyEAV2ki2IrceNW8R6Djwu56SqT/RU4gHBw+b+ChOtoc8q8=

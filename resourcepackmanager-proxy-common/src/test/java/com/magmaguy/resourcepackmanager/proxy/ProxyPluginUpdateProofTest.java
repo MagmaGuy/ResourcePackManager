@@ -45,7 +45,7 @@ class ProxyPluginUpdateProofTest {
         previousRelay = System.setProperty(RELAY_SWITCH, "true");
         running = NetworkSyncFeatureTest.makeUniversal(
                 temp.resolve("proxy/plugins/ResourcePackManager.jar"), "2.2.9", "old");
-        offered = release("backend/offered.jar", "2.3.0", "new");
+        offered = NetworkSyncFeatureTest.makeUniversal(temp.resolve("backend/offered.jar"), "2.3.0", "new");
         coordinator = coordinator(NETWORK_KEY);
     }
 
@@ -106,59 +106,20 @@ class ProxyPluginUpdateProofTest {
 
     @Test
     void aJarChangedAfterItWasSignedIsRejected() throws Exception {
-        Path swapped = release("rogue/swapped.jar", "2.3.0", "rogue");
+        Path swapped = NetworkSyncFeatureTest.makeUniversal(temp.resolve("rogue/swapped.jar"), "2.3.0", "rogue");
         assertRejected(swapped, nonce -> prove(NETWORK_KEY, nonce, offered));
     }
 
     @Test
     void aProvenJarOfAnOlderVersionIsNotInstalled() throws Exception {
-        assertIgnored(release("backend/older.jar", "2.2.8", "older"));
-    }
-
-    @Test
-    void anotherJarOfTheSameVersionIsNotInstalled() throws Exception {
-        assertIgnored(release("backend/same.jar", "2.2.9", "same"));
-    }
-
-    @Test
-    void anUnsignedJarFromAServerWithTheNetworkKeyIsRefused() throws Exception {
-        assertNotARelease(NetworkSyncFeatureTest.makeUniversal(
-                temp.resolve("rogue/unsigned.jar"), "2.3.0", "rogue"), "no release signature");
-    }
-
-    @Test
-    void aSignedJarThatWasAlteredIsRefused() throws Exception {
-        byte[] altered = Files.readAllBytes(offered);
-        // The descriptors stay readable: only the stored time of the first entry changes.
-        altered[10] ^= 1;
-        assertNotARelease(Files.write(temp.resolve("rogue.jar"), altered), "changed after it was signed");
-    }
-
-    @Test
-    void aJarSignedWithAnotherKeyIsRefused() throws Exception {
-        assertNotARelease(TestRelease.signed(NetworkSyncFeatureTest.makeUniversal(
-                temp.resolve("rogue/key.jar"), "2.3.0", "rogue"), "ResourcePackManager", "2.3.0",
-                TestRelease.newKey()), "does not know");
-    }
-
-    @Test
-    void aJarSignedAsAnotherPluginOrVersionIsRefused() throws Exception {
-        assertNotARelease(TestRelease.signed(NetworkSyncFeatureTest.makeUniversal(
-                temp.resolve("rogue/plugin.jar"), "2.3.0", "rogue"), "EliteMobs", "2.3.0",
-                TestRelease.KEY), "release of EliteMobs");
-        assertNotARelease(TestRelease.signed(NetworkSyncFeatureTest.makeUniversal(
-                temp.resolve("rogue/version.jar"), "2.3.0", "rogue"), "ResourcePackManager", "2.2.9",
-                TestRelease.KEY), "signed as version 2.2.9");
-    }
-
-    @Test
-    void aTestBuildInstallsNothing() throws Exception {
-        String nonce = ExecutableUpdateProof.newNonce();
-        assertTrue(new ProxyPluginUpdateCoordinator(temp.resolve("proxy/work"), running, null, NETWORK_KEY,
-                java.util.Map.of(), NetworkSyncFeatureTest.logger(log)).accept(new ProxyPluginUpdateCoordinator.Offer(
-                "backend", offered, nonce, prove(NETWORK_KEY, nonce, offered))), "nothing changes by asking again");
+        Path older = NetworkSyncFeatureTest.makeUniversal(temp.resolve("backend/older.jar"), "2.2.8", "older");
+        HttpServer backend = server(older, nonce -> prove(NETWORK_KEY, nonce, older));
+        try {
+            poll(backend.getAddress().getPort(), 3);
+        } finally {
+            backend.stop(0);
+        }
         assertNothingInstalled();
-        assertTrue(log().contains("knows no release key"), this::log);
     }
 
     @Test
@@ -236,38 +197,10 @@ class ProxyPluginUpdateProofTest {
         assertEquals(1, log.stream().filter(line -> line.contains("Discarded the staged")).count(), this::log);
     }
 
-    /** What 2.4.20 leaves behind: a jar with a valid proof that nobody signed. */
-    @Test
-    void anUnsignedJarStagedByAnOlderVersionIsDiscardedAtShutdown() throws Exception {
-        stage();
-        Path unsigned = NetworkSyncFeatureTest.makeUniversal(coordinator.pendingJar(), "2.3.0", "rogue");
-        String nonce = ExecutableUpdateProof.newNonce();
-        Properties manifest = manifest();
-        manifest.setProperty("newSha256", UniversalPluginJarInspector.sha256(unsigned));
-        manifest.setProperty("newSize", Long.toString(Files.size(unsigned)));
-        manifest.setProperty("proofNonce", nonce);
-        manifest.setProperty("proof", prove(NETWORK_KEY, nonce, unsigned));
-        store(manifest);
-
-        assertFalse(coordinator.applyPendingAtShutdown());
-        assertTrue(log().contains("Discarded the staged ResourcePackManager 2.3.0: it has no release signature"), this::log);
-        assertNothingInstalled();
-    }
-
-    @Test
-    void aStagedJarIsDiscardedWhenTheProxyWasUpdatedByHandMeanwhile() throws Exception {
-        stage();
-        NetworkSyncFeatureTest.makeUniversal(running, "2.4.0", "old");
-        assertFalse(coordinator.applyPendingAtShutdown());
-        assertNothingInstalled();
-        assertFalse(Files.exists(coordinator.pendingManifest()));
-        assertEquals("2.4.0", UniversalPluginJarInspector.inspect(running).version());
-    }
-
     @Test
     void aStagedJarReplacedAfterItsProofIsDiscardedAtShutdown() throws Exception {
         stage();
-        Path rogue = release(temp.relativize(coordinator.pendingJar()).toString(), "2.3.0", "rogue");
+        Path rogue = NetworkSyncFeatureTest.makeUniversal(coordinator.pendingJar(), "2.3.0", "rogue");
         Properties manifest = manifest();
         manifest.setProperty("newSha256", UniversalPluginJarInspector.sha256(rogue));
         manifest.setProperty("newSize", Long.toString(Files.size(rogue)));
@@ -285,30 +218,6 @@ class ProxyPluginUpdateProofTest {
         assertTrue(Files.exists(coordinator.pendingJar()));
         assertTrue(coordinator.applyPendingAtShutdown(), this::log);
         assertEquals("new", marker());
-    }
-
-    private Path release(String path, String version, String marker) throws Exception {
-        return TestRelease.signed(NetworkSyncFeatureTest.makeUniversal(temp.resolve(path), version, marker));
-    }
-
-    /** Not newer than the proxy: not installed, and nothing for the admin to do. */
-    private void assertIgnored(Path jar) throws Exception {
-        HttpServer backend = server(jar, nonce -> prove(NETWORK_KEY, nonce, jar));
-        try {
-            poll(backend.getAddress().getPort(), 3);
-        } finally {
-            backend.stop(0);
-        }
-        assertNothingInstalled();
-        assertEquals(0, handUpdateNotices(), this::log);
-    }
-
-    /** Offered by a server that holds the network key, which is not enough. */
-    private void assertNotARelease(Path jar, String reason) throws Exception {
-        log.clear();
-        coordinator = coordinator(NETWORK_KEY);
-        assertRejected(jar, nonce -> prove(NETWORK_KEY, nonce, jar));
-        assertTrue(log().contains("that jar is not a release: ") && log().contains(reason), this::log);
     }
 
     private void assertRejected(Path jar, UnaryOperator<String> proof) throws Exception {
@@ -337,7 +246,7 @@ class ProxyPluginUpdateProofTest {
 
     private ProxyPluginUpdateCoordinator coordinator(String key) {
         return new ProxyPluginUpdateCoordinator(
-                temp.resolve("proxy/work"), running, null, key, TestRelease.KEYS, NetworkSyncFeatureTest.logger(log));
+                temp.resolve("proxy/work"), running, null, key, NetworkSyncFeatureTest.logger(log));
     }
 
     private PackHttpServer genuineBackend() throws Exception {

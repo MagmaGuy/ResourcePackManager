@@ -1,4 +1,0 @@
-# Public keys that may sign a ResourcePackManager release: one per line, a name and the key.
-# A proxy installs an update offered by a backend only if one of these keys signed it.
-# The private keys are kept outside every server and repository. Only the release tool's
-# update-signing commands write this file; see release-pipeline/update-signing/README.md there.

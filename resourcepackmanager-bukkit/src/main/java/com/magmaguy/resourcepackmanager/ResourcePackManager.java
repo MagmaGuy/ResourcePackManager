@@ -54,11 +54,11 @@ public class ResourcePackManager extends JavaPlugin {
     private NightbreakPluginUpdater.ListenerRegistration pluginUpdateListener;
 
     /**
-     * The jar this plugin was installed from; JavaPlugin#getFile() is protected,
+     * The jar this plugin is running from; JavaPlugin#getFile() is protected,
      * and the proxy install assist needs it to stage a byte-identical copy.
      */
     public java.io.File pluginJarFile() {
-        return BackendPluginUpdateArtifactProvider.installedJar(getFile().toPath()).toFile();
+        return getFile();
     }
 
     @Override
