@@ -80,7 +80,7 @@ class GeyserBinderTest {
 
             @Override
             public boolean register(ResourcePack pack) {
-                return given.add(pack);
+                throw new NoSuchMethodError("Geyser 2.13 removed register(ResourcePack)");
             }
 
             @Override

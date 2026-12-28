@@ -7,6 +7,7 @@ import org.geysermc.geyser.api.event.EventRegistrar;
 import org.geysermc.geyser.api.event.bedrock.SessionLoadResourcePacksEvent;
 import org.geysermc.geyser.api.pack.PackCodec;
 import org.geysermc.geyser.api.pack.ResourcePack;
+import org.geysermc.geyser.api.pack.option.ResourcePackOption;
 
 import java.util.function.BiConsumer;
 
@@ -155,10 +156,8 @@ public final class GeyserBinder {
         try {
             ResourcePack resourcePack = resourcePackFor(pack, packFile);
             boolean replacedSameUuid = event.unregister(resourcePack.uuid());
-            if (!event.register(resourcePack)) {
-                throw new IllegalStateException("Geyser refused pack UUID " + resourcePack.uuid()
-                        + " after same-UUID replacement");
-            }
+            // Explicit options select the overload shared by Geyser 2.11 and 2.13.
+            event.register(resourcePack, new ResourcePackOption<?>[0]);
             if (BedrockDeliveryDebugLog.isEnabled()) {
                 // One line per Bedrock session load — gives the operator the
                 // exact (player, pack-sha1, pack-bytes, on-disk path) tuple

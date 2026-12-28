@@ -11,6 +11,7 @@ import org.geysermc.geyser.api.event.EventRegistrar;
 import org.geysermc.geyser.api.event.bedrock.SessionLoadResourcePacksEvent;
 import org.geysermc.geyser.api.pack.PackCodec;
 import org.geysermc.geyser.api.pack.ResourcePack;
+import org.geysermc.geyser.api.pack.option.ResourcePackOption;
 
 import java.io.File;
 
@@ -153,10 +154,8 @@ public final class GeyserPackProvider {
         if (current == null || !isStillThatVersion(current)) return;
         try {
             event.unregister(current.pack().uuid());
-            if (!event.register(current.pack())) {
-                Logger.warn("Geyser refused the current RSPM Bedrock pack after same-UUID replacement (UUID "
-                        + current.pack().uuid() + ").");
-            }
+            // Explicit options select the overload shared by Geyser 2.11 and 2.13.
+            event.register(current.pack(), new ResourcePackOption<?>[0]);
         } catch (Throwable t) {
             Logger.warn("Failed to register Bedrock pack for session: " + t.getMessage());
         }
