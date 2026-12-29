@@ -193,7 +193,7 @@ public final class AssetResolver {
         JsonObject original = merged.getAsJsonObject("textures");
         JsonObject resolved = new JsonObject();
         for (Map.Entry<String, JsonElement> entry : original.entrySet()) {
-            JsonElement value = entry.getValue();
+            JsonElement value = sprite(entry.getValue());
             Set<String> visited = new java.util.HashSet<>();
             while (value != null && value.isJsonPrimitive() && value.getAsString().startsWith("#")) {
                 String alias = value.getAsString();
@@ -201,12 +201,17 @@ public final class AssetResolver {
                     value = null;
                     break;
                 }
-                value = original.get(alias.substring(1));
-                if (value == null) value = original.get(alias);
+                value = sprite(original.get(alias.substring(1)));
+                if (value == null) value = sprite(original.get(alias));
             }
             if (value != null && value.isJsonPrimitive()) resolved.add(entry.getKey(), value);
         }
         merged.add("textures", resolved);
+    }
+
+    /** The texture an entry names. Clients since 26.1 also read {@code {"sprite": "...", "force_translucent": true}}. */
+    private static JsonElement sprite(JsonElement entry) {
+        return entry != null && entry.isJsonObject() ? entry.getAsJsonObject().get("sprite") : entry;
     }
 
     private void rewriteAtlasSpriteTextures(JsonObject merged) {

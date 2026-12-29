@@ -224,6 +224,420 @@ class NetworkSyncFeatureTest {
         }
     }
 
+    /** Containers often all use port 25565, and the registry then cannot say which server is which. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aServerThatStopsDoesNotCostTheNetworkItsPackWhenServersShareAMinecraftPort(@TempDir Path tempDir)
+            throws Exception {
+        Fixture fixture = writeFixture(tempDir.resolve("backend"), "shared_port");
+        List<String> diagnostics = new CopyOnWriteArrayList<>();
+        List<MergedPack> published = new CopyOnWriteArrayList<>();
+        AtomicInteger withdrawn = new AtomicInteger();
+        // Answers for both 127.0.0.1 and 127.0.0.2, as two containers with the same ports would.
+        try (PackHttpServer backend = backend(fixture, null); Registry registry = new Registry()) {
+            int mcPort = backend.port() - OFFSET;
+            registry.announce("backend-a", mcPort, backend.port());
+            registry.announce("backend-b", mcPort, backend.port());
+            NetworkSync sync = new NetworkSync(logger(diagnostics), noScheduler(),
+                    () -> List.of(new BackendListProvider.Backend("lobby", "127.0.0.1", mcPort),
+                            new BackendListProvider.Backend("survival", "127.0.0.2", mcPort)),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, false, true, false, null),
+                    mixerLogger(diagnostics), null, NETWORK_KEY,
+                    pack -> { if (pack == null) withdrawn.incrementAndGet(); else published.add(pack); }, null);
+            try {
+                awaitFirstFetches(sync, 2);
+                for (int poll = 0; poll < 6 && published.isEmpty(); poll++) sync.pollOnce();
+                assertEquals(1, published.size(), diagnostics.toString());
+
+                registry.forget("backend-a");
+                for (int poll = 0; poll < 3; poll++) sync.pollOnce();
+
+                assertEquals(0, withdrawn.get(), "the pack was withdrawn from Bedrock players: " + diagnostics);
+                assertNotNull(sync.snapshot().currentMergedPack());
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
+    /** A login server without the plugin has the same Minecraft port, and the relay still has an older upload. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void anOlderUploadDoesNotJoinThePackCopiedFromTheServerItself(@TempDir Path tempDir) throws Exception {
+        Fixture current = writeFixture(tempDir.resolve("current"), "current_pack");
+        Fixture older = writeFixture(tempDir.resolve("older"), "older_upload");
+        List<String> diagnostics = new CopyOnWriteArrayList<>();
+        List<MergedPack> published = new CopyOnWriteArrayList<>();
+        // Bound to 127.0.0.1 alone, so nothing answers for the login server on 127.0.0.2.
+        HttpServer server = HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                String path = exchange.getRequestURI().getPath();
+                Path file = path.equals(PackHttpServer.BEDROCK_PACK_PATH) ? current.pack()
+                        : path.equals(PackHttpServer.GEYSER_MAPPINGS_PATH) ? current.mappings() : null;
+                byte[] body = file == null ? new byte[0] : Files.readAllBytes(file);
+                exchange.sendResponseHeaders(file == null ? 404 : 200, file == null ? -1 : body.length);
+                if (file != null) exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        int httpPort = server.getAddress().getPort();
+        try (Registry registry = new Registry()) {
+            registry.announce("backend-a", httpPort - OFFSET, httpPort);
+            registry.relay("backend-a", older);
+            NetworkSync sync = new NetworkSync(logger(diagnostics), noScheduler(),
+                    () -> List.of(new BackendListProvider.Backend("lobby", "127.0.0.1", httpPort - OFFSET),
+                            new BackendListProvider.Backend("login", "127.0.0.2", httpPort - OFFSET)),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, true, true, false, null),
+                    mixerLogger(diagnostics), null, NETWORK_KEY, pack -> { if (pack != null) published.add(pack); }, null);
+            try {
+                for (int poll = 0; poll < 6; poll++) sync.pollOnce();
+                Path merged = published.get(published.size() - 1).packFile().toPath();
+                assertPackContains(merged, current);
+                try (ZipFile zip = new ZipFile(merged.toFile())) {
+                    assertNull(zip.getEntry(older.texture()), "from an upload the server itself has replaced since");
+                }
+            } finally {
+                sync.stop();
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void theConsoleSaysOnceWhichServersTheProxyCannotTellApart(@TempDir Path tempDir) throws Exception {
+        List<String> diagnostics = new CopyOnWriteArrayList<>();
+        try (Registry registry = new Registry()) {
+            registry.announce("backend-a", 1, 8163);
+            registry.announce("backend-b", 1, 8164);
+            NetworkSync sync = new NetworkSync(logger(diagnostics), noScheduler(),
+                    () -> List.of(new BackendListProvider.Backend("lobby", "127.0.0.1", 1),
+                            new BackendListProvider.Backend("survival", "127.0.0.2", 1)),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, false, true, false, null),
+                    mixerLogger(diagnostics), null, NETWORK_KEY, pack -> { }, null);
+            try {
+                for (int poll = 0; poll < 3; poll++) sync.pollOnce();
+                List<String> said = diagnostics.stream().filter(line -> line.contains("8163")).toList();
+                assertEquals(1, said.size(), diagnostics.toString());
+                for (String part : List.of("lobby", "survival", "8164", "networkHttpOffset-v2"))
+                    assertTrue(said.get(0).contains(part), said.get(0));
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
+    /** The proxy cannot reach the server's own port, and another listed server has the same Minecraft port. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aServerOnlyTheRelayReachesIsMergedWhenServersShareAMinecraftPort(@TempDir Path tempDir) throws Exception {
+        Fixture fixture = writeFixture(tempDir.resolve("backend"), "relayed");
+        List<String> diagnostics = new CopyOnWriteArrayList<>();
+        List<MergedPack> published = new CopyOnWriteArrayList<>();
+        int closed;
+        try (java.net.ServerSocket free = new java.net.ServerSocket(0)) {
+            closed = free.getLocalPort();
+        }
+        try (Registry registry = new Registry()) {
+            registry.announce("backend-a", closed - OFFSET, closed);
+            registry.relay("backend-a", fixture);
+            NetworkSync sync = new NetworkSync(logger(diagnostics), noScheduler(),
+                    () -> List.of(new BackendListProvider.Backend("lobby", "127.0.0.1", closed - OFFSET),
+                            new BackendListProvider.Backend("survival", "127.0.0.2", closed - OFFSET)),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, true, true, false, null),
+                    mixerLogger(diagnostics), null, NETWORK_KEY, pack -> { if (pack != null) published.add(pack); }, null);
+            try {
+                for (int poll = 0; poll < 8 && published.isEmpty(); poll++) sync.pollOnce();
+                assertEquals(1, published.size(), diagnostics.toString());
+                assertPackContains(published.get(0).packFile().toPath(), fixture);
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
+    /** A backend announces itself a moment after its files were already copied by port offset. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aServersFirstAnnouncementKeepsThePackAlreadyCopiedFromIt(@TempDir Path tempDir) throws Exception {
+        Fixture fixture = writeFixture(tempDir.resolve("backend"), "late_announcement");
+        List<String> diagnostics = new CopyOnWriteArrayList<>();
+        List<MergedPack> published = new CopyOnWriteArrayList<>();
+        AtomicInteger withdrawn = new AtomicInteger();
+        try (PackHttpServer backend = backend(fixture, null); Registry registry = new Registry()) {
+            NetworkSync sync = new NetworkSync(logger(diagnostics), (task, delay, interval) -> () -> { },
+                    () -> List.of(descriptor("lobby", backend)), tempDir.resolve("work").toFile(),
+                    new RspmProxyConfig(OFFSET, true, true, false, true, false, null),
+                    mixerLogger(diagnostics), null, NETWORK_KEY,
+                    pack -> { if (pack == null) withdrawn.incrementAndGet(); else published.add(pack); }, null);
+            try {
+                awaitFirstFetches(sync, 1);
+                for (int poll = 0; poll < 6 && published.isEmpty(); poll++) sync.pollOnce();
+                assertEquals(1, published.size(), diagnostics.toString());
+
+                registry.announce("backend-a", backend.port() - OFFSET, backend.port());
+                for (int poll = 0; poll < 3; poll++) sync.pollOnce();
+                assertEquals(0, withdrawn.get(), "the pack was withdrawn from Bedrock players: " + diagnostics);
+
+                // Another server answering under the same name still starts over.
+                registry.forget("backend-a");
+                registry.announce("backend-b", backend.port() - OFFSET, backend.port());
+                sync.pollOnce();
+                assertEquals(1, withdrawn.get(), diagnostics.toString());
+
+                // What it copied from the first one is set aside until the next start.
+                Path setAside = tempDir.resolve("work/direct-inbox-quarantine");
+                assertTrue(Files.isDirectory(setAside));
+                sync.start(0L, 5_000L);
+                assertFalse(Files.exists(setAside));
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
+    /** Set aside in an earlier run, and a folder in it cannot be opened. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aSetAsideFolderThatCannotBeReadDoesNotStopTheStart(@TempDir Path tempDir) throws Exception {
+        Path locked = Files.createDirectories(tempDir.resolve("work/direct-inbox-quarantine/lobby/closed"));
+        Files.writeString(locked.resolve("bedrock.zip"), "old");
+        NetworkSync sync = new NetworkSync(logger(new ArrayList<>()), (task, delay, interval) -> () -> { }, List::of,
+                tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, false, false, false, null),
+                mixerLogger(new ArrayList<>()), null, NETWORK_KEY, ready -> { }, null);
+        readable(locked, false);
+        try {
+            sync.start(0L, 5_000L);
+        } finally {
+            readable(locked, true);
+            sync.stop();
+        }
+        sync.start(0L, 5_000L);
+        sync.stop();
+        assertFalse(Files.exists(tempDir.resolve("work/direct-inbox-quarantine")), "the next start");
+    }
+
+    private static void readable(Path folder, boolean allowed) throws IOException {
+        var permissions = Files.getFileAttributeView(folder, java.nio.file.attribute.PosixFileAttributeView.class);
+        if (permissions != null) {
+            permissions.setPermissions(java.nio.file.attribute.PosixFilePermissions.fromString(allowed ? "rwxr-xr-x" : "---------"));
+            return;
+        }
+        var list = Files.getFileAttributeView(folder, java.nio.file.attribute.AclFileAttributeView.class);
+        List<java.nio.file.attribute.AclEntry> entries = new ArrayList<>(list.getAcl());
+        entries.removeIf(entry -> entry.type() == java.nio.file.attribute.AclEntryType.DENY);
+        if (!allowed) entries.add(0, java.nio.file.attribute.AclEntry.newBuilder().setType(java.nio.file.attribute.AclEntryType.DENY)
+                .setPrincipal(folder.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName(System.getProperty("user.name")))
+                .setPermissions(java.nio.file.attribute.AclEntryPermission.LIST_DIRECTORY).build());
+        list.setAcl(entries);
+    }
+
+    /** Bedrock conversion off, or packs that only change vanilla textures: a normal setup that needs no notice. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void theProxyKnowsWhenNoServerHasABedrockPack(@TempDir Path tempDir) throws Exception {
+        java.util.concurrent.atomic.AtomicReference<java.io.File> pack = new AtomicReference<>();
+        try (PackHttpServer lobby = without(null); PackHttpServer survival = without(pack);
+             java.net.ServerSocket silent = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            List<BackendListProvider.Backend> listed = new CopyOnWriteArrayList<>(List.of(descriptor("lobby", lobby),
+                    descriptor("survival", survival)));
+            NetworkSync sync = new NetworkSync(logger(new ArrayList<>()), noScheduler(), () -> List.copyOf(listed),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, false, false, false, null),
+                    mixerLogger(new ArrayList<>()), null, NETWORK_KEY, ready -> { }, null);
+            try {
+                sync.pollOnce();
+                assertFalse(sync.knowsThatNoServerHasABedrockPack(), "nobody has answered yet");
+                pollUntilAnswered(sync, 2);
+                assertFalse(sync.knowsThatNoServerHasABedrockPack(), "a server that is starting has no pack yet either");
+                aMinuteLater(sync);
+                assertTrue(sync.knowsThatNoServerHasABedrockPack());
+
+                // It said so before it went down.
+                survival.close();
+                sync.pollOnce();
+                assertTrue(sync.knowsThatNoServerHasABedrockPack());
+
+                // A listed server that has not been looked at yet may have one.
+                listed.add(new BackendListProvider.Backend("event", "127.0.0.1", silent.getLocalPort() - OFFSET));
+                sync.pollOnce();
+                assertFalse(sync.knowsThatNoServerHasABedrockPack());
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
+    private static PackHttpServer without(AtomicReference<java.io.File> pack) throws IOException {
+        PackHttpServer server = PackHttpServer.start(() -> pack == null ? null : pack.get(), 0, PackHttpServer.BEDROCK_PACK_PATH);
+        server.registerProtectedExecutableRoute(PackHttpServer.EXECUTABLE_UPDATE_PATH, () -> null, () -> NETWORK_KEY);
+        return server;
+    }
+
+    private static void pollUntilAnswered(NetworkSync sync, int servers) throws InterruptedException {
+        for (int poll = 0; poll < 200; poll++) {
+            sync.pollOnce();
+            if (sync.snapshot().fetchOutcomes().entrySet().stream().filter(entry -> entry.getKey().endsWith(PackHttpServer.BEDROCK_PACK_PATH)
+                    && entry.getValue().kind() == NetworkSync.FetchOutcome.Kind.NOT_FOUND_404).count() == servers) return;
+            Thread.sleep(20);
+        }
+        fail(sync.snapshot().toString());
+    }
+
+    private static void aMinuteLater(NetworkSync sync) throws Exception {
+        var since = NetworkSync.class.getDeclaredField("noBedrockPackSinceNanos");
+        since.setAccessible(true);
+        since.setLong(sync, since.getLong(sync) - TimeUnit.MINUTES.toNanos(1));
+        sync.pollOnce();
+    }
+
+    /** An outage of the list's host must not hold up every poll for as long as a request can take. */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void theWaitAfterAFailedEndpointListStartsWhenItFailed(@TempDir Path tempDir) throws Exception {
+        try (Registry registry = new Registry()) {
+            registry.failAfterMillis = 1_500L;
+            NetworkSync sync = new NetworkSync(logger(new ArrayList<>()), noScheduler(),
+                    () -> List.of(new BackendListProvider.Backend("lobby", "127.0.0.1", 1)),
+                    tempDir.resolve("work").toFile(), new RspmProxyConfig(OFFSET, true, true, false, true, false, null),
+                    mixerLogger(new ArrayList<>()), null, NETWORK_KEY, pack -> { }, null);
+            try {
+                java.time.Instant started = java.time.Instant.now();
+                sync.pollOnce();
+                var next = NetworkSync.class.getDeclaredField("nextEndpointListAttemptAt");
+                next.setAccessible(true);
+                java.time.Duration wait = java.time.Duration.between(started, (java.time.Instant) next.get(sync));
+                assertTrue(wait.toMillis() >= 31_500L, "the next attempt is due " + wait + " after the failed one began");
+            } finally {
+                sync.stop();
+            }
+        }
+    }
+
+    /** A server that crashes or loses its network halfway through leaves the connection open and silent. */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void aDownloadThatFallsSilentEnds(@TempDir Path tempDir) throws Exception {
+        try (java.net.ServerSocket silent = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            Thread server = new Thread(() -> {
+                try (java.net.Socket client = silent.accept()) {
+                    client.getInputStream().read(new byte[4096]);
+                    java.io.OutputStream out = client.getOutputStream();
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    // Slow but steady for longer than the allowed silence, then nothing more.
+                    for (int part = 0; part < 8; part++) {
+                        out.write(new byte[1000]);
+                        out.flush();
+                        Thread.sleep(150);
+                    }
+                    client.getInputStream().read();
+                } catch (IOException | InterruptedException ended) {
+                    // The client gave up, as it should.
+                }
+            });
+            server.setDaemon(true);
+            server.start();
+            Path file = tempDir.resolve("pack.part");
+            var request = java.net.http.HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + silent.getLocalPort() + "/"))
+                    .timeout(java.time.Duration.ofSeconds(5)).build();
+            long started = System.nanoTime();
+            IOException failure = assertThrows(IOException.class, () -> java.net.http.HttpClient.newHttpClient()
+                    .send(request, NetworkSync.toFile(file, 2_000_000L, java.time.Duration.ofMillis(700))));
+            long millis = (System.nanoTime() - started) / 1_000_000L;
+            assertTrue(failure.getMessage().contains("stopped sending"), failure.toString());
+            assertTrue(millis >= 1_500L && millis < 10_000L, millis + " ms");
+            assertEquals(8000L, Files.size(file));
+        }
+    }
+
+    /** The hoster's list of announced backends, on loopback. */
+    private static final class Registry implements AutoCloseable {
+        private final java.util.Map<String, String> announced = new java.util.concurrent.ConcurrentSkipListMap<>();
+        private final java.util.Map<String, Path> relayed = new java.util.concurrent.ConcurrentSkipListMap<>();
+        private final HttpServer server;
+        private final AutoCloseable override;
+        private final String previous;
+        volatile long failAfterMillis;
+
+        Registry() throws Exception {
+            server = HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", exchange -> {
+                try (exchange) {
+                    exchange.getRequestBody().readAllBytes();
+                    if (failAfterMillis > 0) {
+                        Thread.sleep(failAfterMillis);
+                        exchange.sendResponseHeaders(503, -1);
+                        return;
+                    }
+                    String path = exchange.getRequestURI().getPath();
+                    byte[] body = path.endsWith("/bedrock/list") ? relayList()
+                            : path.contains("/bedrock/file/") ? Files.readAllBytes(relayed.get(path.substring(path.indexOf("/backend-") + 1)))
+                            : ("{\"success\":true,\"endpoints\":[" + String.join(",", announced.values()) + "]}")
+                            .getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, body.length);
+                    exchange.getResponseBody().write(body);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            server.start();
+            var method = MagmaguyRspClient.class.getDeclaredMethod("useLoopbackBaseUrlForTests", URI.class);
+            method.setAccessible(true);
+            previous = System.clearProperty(MagmaguyRspClient.DISABLE_REMOTE_RELAY_PROPERTY);
+            override = (AutoCloseable) method.invoke(null,
+                    URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/rsp/"));
+        }
+
+        void announce(String backendId, int mcPort, int httpPort) {
+            JsonObject endpoint = new JsonObject();
+            endpoint.addProperty("backendId", backendId);
+            endpoint.addProperty("publicHost", "203.0.113.20");
+            endpoint.addProperty("mcPort", mcPort);
+            endpoint.addProperty("httpPort", httpPort);
+            announced.put(backendId, endpoint.toString());
+        }
+
+        void forget(String backendId) {
+            announced.remove(backendId);
+        }
+
+        /** What this backend has uploaded for proxies that cannot reach it. */
+        void relay(String backendId, Fixture fixture) {
+            relayed.put(backendId + "/zip", fixture.pack());
+            relayed.put(backendId + "/mappings", fixture.mappings());
+        }
+
+        private byte[] relayList() throws IOException {
+            JsonArray entries = new JsonArray();
+            for (var file : relayed.entrySet()) {
+                byte[] bytes = Files.readAllBytes(file.getValue());
+                JsonObject entry = new JsonObject();
+                entry.addProperty("backendId", file.getKey().substring(0, file.getKey().indexOf('/')));
+                entry.addProperty("kind", file.getKey().substring(file.getKey().indexOf('/') + 1));
+                entry.addProperty("sizeBytes", bytes.length);
+                entry.addProperty("sha1", sha1(bytes));
+                entries.add(entry);
+            }
+            return ("{\"success\":true,\"entries\":" + entries + "}").getBytes(StandardCharsets.UTF_8);
+        }
+
+        private static String sha1(byte[] bytes) {
+            try {
+                return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-1").digest(bytes));
+            } catch (java.security.NoSuchAlgorithmException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+        }
+
+        @Override
+        public void close() throws Exception {
+            override.close();
+            server.stop(0);
+            if (previous != null) System.setProperty(MagmaguyRspClient.DISABLE_REMOTE_RELAY_PROPERTY, previous);
+        }
+    }
+
     private static PackHttpServer backend(Fixture fixture, Path executableUpdate) throws IOException {
         PackHttpServer server = PackHttpServer.start(fixture.pack().toFile(), 0, PackHttpServer.BEDROCK_PACK_PATH);
         try {

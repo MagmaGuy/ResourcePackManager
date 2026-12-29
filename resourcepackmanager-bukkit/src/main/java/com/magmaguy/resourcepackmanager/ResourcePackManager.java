@@ -97,6 +97,8 @@ public class ResourcePackManager extends JavaPlugin {
         new CompatiblePluginConfig();
 
         registerDeliveryListeners();
+        // Bedrock players can join as soon as the server is up, while MagmaCore still waits for other plugins.
+        GeyserPackProvider.register();
 
         NightbreakPluginBootstrap.startInitialization(this,
                 new PluginInitializationConfig("ResourcePackManager", null, 10),
@@ -196,6 +198,8 @@ public class ResourcePackManager extends JavaPlugin {
         if (!mixerFolder.exists()) {
             mixerFolder.mkdirs();
         }
+        ThirdPartyResourcePack.removeUnfinishedCopies(mixerFolder);
+        com.magmaguy.resourcepackmanager.bedrock.BedrockOutputPublication.deleteLeftovers(new File(getDataFolder(), "output"));
 
         initializationContext.step("Blueprint Folder");
         BlueprintFolder.initialize();
@@ -237,8 +241,7 @@ public class ResourcePackManager extends JavaPlugin {
 
         // The proxy's plugin channel is registered in onEnable, with the pack delivery listeners.
 
-        initializationContext.step("Geyser Pack Provider");
-        GeyserPackProvider.register();
+        // The Bedrock pack is offered to Geyser from onEnable on.
 
         initializationContext.step("Commands");
         CommandManager commandManager = new CommandManager(this, "resourcepackmanager");

@@ -34,7 +34,7 @@ public final class RspmBungeePlugin extends Plugin {
         try {
             this.config = RspmProxyConfig.loadOrCreate(getDataFolder().toPath());
         } catch (Exception e) {
-            getLogger().severe("Failed to load config; plugin will not start.");
+            getLogger().log(java.util.logging.Level.SEVERE, "Failed to load config; plugin will not start.", e);
             return;
         }
 
@@ -71,7 +71,10 @@ public final class RspmBungeePlugin extends Plugin {
         new BungeeNetworkKeyGrantListener(this, getLogger(), effectiveKey,
                 () -> javaDelivery == null
                         ? com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage.ProxyPort.UNKNOWN
-                        : javaDelivery.ownPortState()).register();
+                        : javaDelivery.ownPortState(),
+                (backend, from) -> {
+                    if (sync != null) sync.unsignedKeySent(backend, from);
+                }).register();
 
         MixerLogger mixerLogger = new MixerLogger() {
             @Override
@@ -174,6 +177,7 @@ public final class RspmBungeePlugin extends Plugin {
         boolean geyserPresent = getProxy().getPluginManager().getPlugin("Geyser-BungeeCord") != null;
         if (geyserPresent) {
             this.bedrock = new GeyserBinder(logger, EventRegistrar.of(this), this::broadcastBedrockPackUnavailable);
+            this.bedrock.setNoPackExpected(this.sync::knowsThatNoServerHasABedrockPack);
             MergedPack preloadedPack = this.sync.current();
             if (preloadedPack != null) {
                 this.bedrock.onMergedPackReady(preloadedPack);

@@ -6,6 +6,8 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelPipeline;
 
+import java.util.function.Consumer;
+
 /**
  * Puts a {@link GamePortSniffer} at the head of every connection a listening
  * channel accepts.
@@ -18,6 +20,7 @@ import io.netty.channel.ChannelPipeline;
 public final class ServerChannelInjector {
 
     private static final String ACCEPTOR_NAME = "rspm-gameport-acceptor";
+    private static final String LINK_ACCEPTOR_NAME = "rspm-link-acceptor";
 
     private ServerChannelInjector() {
     }
@@ -27,23 +30,65 @@ public final class ServerChannelInjector {
      * false when it already did or the listener is closed
      */
     public static boolean inject(Channel listener, GamePortPackService service) {
-        if (listener == null || service == null || !listener.isOpen()) return false;
+        if (!injectWithoutWaiting(listener, service)) return false;
+        awaitAttached(listener);
+        return true;
+    }
+
+    /** As {@link #inject}, for a caller holding a lock that the listener's own thread may need. */
+    public static boolean injectWithoutWaiting(Channel listener, GamePortPackService service) {
+        return service != null && addAcceptor(listener, ACCEPTOR_NAME, connection -> {
+            if (!service.isClosed()) addSniffer(connection, service);
+        });
+    }
+
+    /** Lets {@code check} look at the connections this listener accepts from now on. */
+    public static boolean inject(Channel listener, LinkCheck check) {
+        if (!addAcceptor(listener, LINK_ACCEPTOR_NAME, check::accepted)) return false;
+        awaitAttached(listener);
+        return true;
+    }
+
+    private static boolean addAcceptor(Channel listener, String name, Consumer<Channel> accepted) {
+        if (listener == null || !listener.isOpen()) return false;
         ChannelPipeline pipeline = listener.pipeline();
-        if (pipeline.get(ACCEPTOR_NAME) != null) return false;
+        if (pipeline.get(name) != null) return false;
         try {
-            pipeline.addFirst(ACCEPTOR_NAME, new Acceptor(service));
+            pipeline.addFirst(name, new Acceptor(accepted));
             return true;
         } catch (RuntimeException raced) {
             return false;
         }
     }
 
+    /**
+     * Netty passes a handler by until the listener's own thread has finished adding it. A connection
+     * accepted in that moment would miss it, and on a server that is still starting that can be this
+     * plugin's own check of the port.
+     */
+    private static void awaitAttached(Channel listener) {
+        if (listener.eventLoop().inEventLoop()) return;
+        try {
+            listener.eventLoop().submit(() -> { }).awaitUninterruptibly(1_000L);
+        } catch (java.util.concurrent.RejectedExecutionException closing) {
+            // Nothing is accepted any more.
+        }
+    }
+
     /** Stops handing new connections of this listener to the service. */
     public static void eject(Channel listener) {
+        removeAcceptor(listener, ACCEPTOR_NAME);
+    }
+
+    public static void ejectLinkCheck(Channel listener) {
+        removeAcceptor(listener, LINK_ACCEPTOR_NAME);
+    }
+
+    private static void removeAcceptor(Channel listener, String name) {
         if (listener == null) return;
         try {
             ChannelPipeline pipeline = listener.pipeline();
-            if (pipeline.get(ACCEPTOR_NAME) != null) pipeline.remove(ACCEPTOR_NAME);
+            if (pipeline.get(name) != null) pipeline.remove(name);
         } catch (RuntimeException alreadyGone) {
             // The listener closed first.
         }
@@ -62,15 +107,19 @@ public final class ServerChannelInjector {
 
     @ChannelHandler.Sharable
     private static final class Acceptor extends ChannelInboundHandlerAdapter {
-        private final GamePortPackService service;
+        private final Consumer<Channel> accepted;
 
-        private Acceptor(GamePortPackService service) {
-            this.service = service;
+        private Acceptor(Consumer<Channel> accepted) {
+            this.accepted = accepted;
         }
 
         @Override
         public void channelRead(ChannelHandlerContext ctx, Object msg) {
-            if (msg instanceof Channel connection && !service.isClosed()) addSniffer(connection, service);
+            try {
+                if (msg instanceof Channel connection) accepted.accept(connection);
+            } catch (RuntimeException failure) {
+                // Never let this cost a player their connection.
+            }
             ctx.fireChannelRead(msg);
         }
     }

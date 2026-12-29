@@ -2,6 +2,7 @@ package com.magmaguy.resourcepackmanager.mixer.engine;
 
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner;
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.Cancellation;
+import com.magmaguy.resourcepackmanager.mixer.engine.internal.JsonDepth;
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.Sha1;
 import com.magmaguy.resourcepackmanager.mixer.engine.internal.ZipUtil;
 import com.magmaguy.resourcepackmanager.mixer.optimize.SoundCompression;
@@ -45,6 +46,8 @@ import java.util.function.BooleanSupplier;
  * performed before return.</p>
  */
 public final class MixEngine {
+    /** Begins the folder a pack is unpacked to. A number and the name of the pack follow. */
+    static final String STAGE_PREFIX = ".rspm_stage_";
     /** Suffix of the second merged folder the Bedrock converter reads when packs are left out of it. */
     public static final String BEDROCK_INPUT_SUFFIX = "_bedrock_input";
     /** Suffix of the sounds-only folder the Bedrock converter reads when packs' sounds are left out of it. */
@@ -112,8 +115,9 @@ public final class MixEngine {
                 try {
                     File staged = stagePack(pack, outputDir, inputIndex);
                     if (staged != null) {
-                        unzippedPackDirs.add(staged);
                         stagingDirs.add(staged);
+                        checkUsable(staged, pack.getName(), uniqueInputs.size() > 1, merge);
+                        unzippedPackDirs.add(staged);
                         if (!excluded.contains(pack) || keptForBedrock.contains(pack)) bedrockPackDirs.add(staged);
                         if ((!excluded.contains(pack) && !soundExcluded.contains(pack))
                                 || keptForBedrockSounds.contains(pack)) soundPackDirs.add(staged);
@@ -126,7 +130,7 @@ public final class MixEngine {
                     // identically on every attempt, so an untyped failure leaves the caller
                     // with nothing to act on but the message string.
                     throw new PackStagingException(pack, "Failed to stage enabled resource pack "
-                            + pack.getAbsolutePath()
+                            + pack.getAbsolutePath() + ": " + e.getMessage()
                             + ". Exclude or repair this pack instead of publishing an incomplete merge.", e);
                 }
             }
@@ -134,6 +138,7 @@ public final class MixEngine {
             // 3. Assembly: wipe the merged staging dir, then walk-copy every pack into it
             //    in priority order. Collisions are routed to resolveFileCollision below.
             File mergedDir = new File(outputDir, input.outputName());
+            new OverlayLayers(merge, wrapped, cancellationRequested).separateSharedNames(unzippedPackDirs);
             assemble(unzippedPackDirs, mergedDir, merge, wrapped, true);
 
             // 4. Zip.
@@ -261,6 +266,9 @@ public final class MixEngine {
         checkCancelled();
         merge.normalizeAndValidateOverlayMetadata(mergedDir);
         checkCancelled();
+        new OverlayLayers(merge, wrapped, cancellationRequested).arrange(packDirs, mergedDir);
+        if (packDirs.size() > 1) merge.settleOverlayFormats(mergedDir);
+        checkCancelled();
 
         // Atlas-overlay reconciliation must happen AFTER all packs have merged into mergedDir,
         // because it reads pack.mcmeta (which itself was JSON-merged from every input).
@@ -270,6 +278,7 @@ public final class MixEngine {
         checkCancelled();
         merge.sanitizeMergedModels(mergedDir);
         checkCancelled();
+        merge.reportTooLarge();
     }
 
     /**
@@ -412,14 +421,14 @@ public final class MixEngine {
         checkCancelled();
         File destination;
         boolean isDirectoryInput = pack.isDirectory();
-        String stagePrefix = String.format(java.util.Locale.ROOT, ".rspm_stage_%04d_", inputIndex);
+        String stagePrefix = String.format(java.util.Locale.ROOT, STAGE_PREFIX + "%04d_", inputIndex);
         if (isDirectoryInput) {
             destination = new File(outputDir, stagePrefix + "cluster_" + pack.getName());
         } else {
             // Strip the .zip suffix if present so the staged folder name matches the
             // pack name (callers may pass non-zip files; treat them as raw copies).
             String name = pack.getName();
-            String staged = name.endsWith(".zip") ? name.substring(0, name.length() - 4) : name;
+            String staged = isZipName(name) ? name.substring(0, name.length() - 4) : name;
             destination = new File(outputDir, stagePrefix + staged);
         }
 
@@ -436,8 +445,14 @@ public final class MixEngine {
             recursivelyCopyDirectoryRaw(pack, destination);
         } else {
             String name = pack.getName();
-            if (name.endsWith(".zip")) {
-                ZipUtil.unzip(pack, destination, cancellationRequested);
+            if (isZipName(name)) {
+                List<String> tooDeep = new ArrayList<>();
+                List<String> leftOut = ZipUtil.unzip(pack, destination, cancellationRequested, tooDeep);
+                if (!leftOut.isEmpty()) logger.warn("Resource pack " + name + " has " + leftOut.size() + " file(s) whose name"
+                        + " cannot be stored on this system, so they are left out: " + MergeOperations.firstOf(leftOut));
+                if (!tooDeep.isEmpty()) logger.warn("Resource pack " + name + " has " + tooDeep.size() + " file(s) nested more"
+                        + " than " + JsonDepth.LIMIT + " levels deep, which Minecraft cannot read, so they are left out: "
+                        + MergeOperations.firstOf(tooDeep));
             } else {
                 // Non-zip, non-directory input (rare): copy verbatim into the destination.
                 copyFile(pack, new File(destination, name), true);
@@ -445,6 +460,25 @@ public final class MixEngine {
         }
         checkCancelled();
         return destination;
+    }
+
+    /** Whether a file is named like a pack. Windows shows PACK.ZIP and pack.zip as the same kind of file. */
+    public static boolean isZipName(String name) {
+        return name.toLowerCase(java.util.Locale.ROOT).endsWith(".zip");
+    }
+
+    /** Refuses a pack that would stop the merge of all packs later, where nothing says any more which one it was. */
+    private static void checkUsable(File staged, String packName, boolean mergedWithOthers, MergeOperations merge) throws java.util.zip.ZipException {
+        try {
+            merge.normalizeAndValidateOverlayMetadata(staged);
+            // On its own a pack only costs its own content, and its author's metadata stays untouched.
+            if (mergedWithOthers) merge.leaveOutWhatTheClientRefuses(staged, packName);
+        } catch (IOException unsafe) {
+            throw new java.util.zip.ZipException(unsafe.getMessage());
+        }
+        String reserved = "assets/" + BlocksAtlasSanitizer.INTERNAL_NAMESPACE;
+        if (new File(staged, reserved).exists())
+            throw new java.util.zip.ZipException("it contains " + reserved + ", so it is a pack ResourcePackManager merged itself");
     }
 
     /**
@@ -459,8 +493,21 @@ public final class MixEngine {
             String sourceName = source.getName();
             File nestedTarget = new File(target.getAbsolutePath() + File.separatorChar + sourceName);
             nestedTarget.mkdir();
+            Set<String> copiedNames = new HashSet<>();
             for (File file : sortedChildren(source)) {
                 checkCancelled();
+                String name = file.getName();
+                File copy = new File(nestedTarget, name);
+                // A higher pack's texture without metadata is a still picture. The client never
+                // animates it with the metadata of a lower pack, so that must not be copied beside it.
+                if (name.endsWith(".mcmeta") && !copy.exists()) {
+                    String described = name.substring(0, name.length() - ".mcmeta".length());
+                    if (!copiedNames.contains(described) && new File(nestedTarget, described).isFile()) {
+                        wrapped.collision("Left out (its texture comes from a higher priority pack): " + copy.getPath());
+                        continue;
+                    }
+                }
+                if (!copy.exists()) copiedNames.add(name);
                 recursivelyCopyDirectory(file, nestedTarget, merge, wrapped);
             }
         } else {
@@ -578,7 +625,7 @@ public final class MixEngine {
         // straight to the background cleaner.
         AsyncDirectoryCleaner.sweepTrash(outputDir);
         for (File child : sortedChildren(outputDir)) {
-            if (child.getName().startsWith(".rspm_stage_")) {
+            if (child.getName().startsWith(STAGE_PREFIX)) {
                 deleteDirectoryOffCriticalPath(child);
             }
         }
@@ -600,6 +647,11 @@ public final class MixEngine {
                     wrapped.collision("Kept (higher priority): " + targetFile.getPath());
             case KEPT_NON_MERGEABLE_JSON ->
                     wrapped.collision("Kept (higher priority, non-mergeable JSON): " + targetFile.getPath());
+            case KEPT_NOTHING_TO_ADD ->
+                    wrapped.collision("Kept (higher priority, the other pack has no custom items to combine): "
+                            + targetFile.getPath());
+            case KEPT_TOO_LARGE ->
+                    wrapped.collision("Kept (higher priority, too large together): " + targetFile.getPath());
             case BOTH_UNREADABLE ->
                     wrapped.warn("Both JSON files unreadable during merge, skipping: " + targetFile.getPath());
             case REPLACED_UNREADABLE_TARGET ->

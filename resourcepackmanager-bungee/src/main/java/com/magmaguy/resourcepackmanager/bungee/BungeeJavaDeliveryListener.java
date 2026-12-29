@@ -8,7 +8,6 @@ import io.netty.channel.Channel;
 import net.md_5.bungee.api.config.ListenerInfo;
 import net.md_5.bungee.api.connection.ProxiedPlayer;
 import net.md_5.bungee.api.connection.Server;
-import net.md_5.bungee.api.event.PluginMessageEvent;
 import net.md_5.bungee.api.event.PostLoginEvent;
 import net.md_5.bungee.api.event.ServerConnectedEvent;
 import net.md_5.bungee.api.plugin.Listener;
@@ -158,7 +157,7 @@ public final class BungeeJavaDeliveryListener implements Listener {
             List<Channel> listeners = listenerChannels();
             lastReadFailure = null;
             for (Channel listener : listeners) {
-                if (ServerChannelInjector.inject(listener, service)) {
+                if (ServerChannelInjector.injectWithoutWaiting(listener, service)) {
                     synchronized (attached) {
                         attached.add(listener);
                     }
@@ -321,18 +320,6 @@ public final class BungeeJavaDeliveryListener implements Listener {
     @EventHandler(priority = EventPriority.HIGH)
     public void onServerConnected(ServerConnectedEvent event) {
         if (event.getServer() != null) offer(event.getPlayer(), event.getServer());
-    }
-
-    /**
-     * Keeps a player's client from writing to the proxy-to-backend channel. Everything on it is
-     * authored by this proxy; a message a client sends on it is dropped here.
-     */
-    @EventHandler
-    public void onPluginMessage(PluginMessageEvent event) {
-        if (BungeeNetworkKeyGrantListener.CHANNEL.equals(event.getTag())
-                && event.getSender() instanceof ProxiedPlayer) {
-            event.setCancelled(true);
-        }
     }
 
     private void offer(ProxiedPlayer player, Server server) {

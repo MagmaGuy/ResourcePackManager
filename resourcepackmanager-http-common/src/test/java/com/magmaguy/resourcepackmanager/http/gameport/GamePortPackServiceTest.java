@@ -46,6 +46,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Runs the same-port handler on a real loopback listener whose "game" side echoes whatever
  * reaches it, the way a Minecraft pipeline would consume its packets.
  */
+@org.junit.jupiter.api.Timeout(60)
 class GamePortPackServiceTest {
 
     @TempDir
@@ -124,6 +125,42 @@ class GamePortPackServiceTest {
         }
     }
 
+    /** The plugin checks its own port right after attaching to it, while the server is still busy starting. */
+    @Test
+    void aConnectionMadeRightAfterAttachingIsServed() throws Exception {
+        NioEventLoopGroup busy = new NioEventLoopGroup(1);
+        Channel fresh = new ServerBootstrap().group(busy, group).channel(NioServerSocketChannel.class)
+                .childHandler(new ChannelInitializer<Channel>() {
+                    @Override
+                    protected void initChannel(Channel channel) {
+                        channel.pipeline().addLast("game", new Echo());
+                    }
+                }).bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
+        try {
+            // Netty looks for new connections again after every 64 tasks, with the rest still queued.
+            for (int task = 0; task < 64; task++) {
+                fresh.eventLoop().execute(() -> java.util.concurrent.locks.LockSupport.parkNanos(5_000_000L));
+            }
+            assertTrue(ServerChannelInjector.inject(fresh, service));
+            try (Socket socket = new Socket("127.0.0.1", ((InetSocketAddress) fresh.localAddress()).getPort())) {
+                socket.setSoTimeout(5000);
+                socket.getOutputStream().write("GET /nothing HTTP/1.1\r\nHost: x\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                assertEquals("HTTP/1.1 404", new String(socket.getInputStream().readNBytes(12), StandardCharsets.US_ASCII));
+            }
+        } finally {
+            fresh.close().sync();
+            busy.shutdownGracefully(0, 1, java.util.concurrent.TimeUnit.SECONDS).sync();
+        }
+    }
+
+    @Test
+    void aHundredPlayersCanDownloadAtOnce() throws Exception {
+        for (int player = 1; player <= 100; player++) {
+            assertTrue(service.admit(java.net.InetAddress.getByAddress(new byte[]{10, 0, 0, (byte) player}), true),
+                    "player " + player + " is refused");
+        }
+    }
+
     @Test
     void servesThePublishedPackCompleteWithItsHash() throws Exception {
         HttpResponse<byte[]> response = get(GamePortPackService.packPath(sha1));
@@ -147,6 +184,7 @@ class GamePortPackServiceTest {
         service.deliveryFor(claimed); // a real player with a delivery of their own
         // Someone else names that player and breaks off: the real player's tracking must not move.
         try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(5000);
             socket.setReceiveBufferSize(4096);
             socket.getOutputStream().write(("GET " + GamePortPackService.packPath(sha1) + " HTTP/1.1\r\nHost: x\r\n"
                     + "X-Minecraft-UUID: " + claimed + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
@@ -189,6 +227,7 @@ class GamePortPackServiceTest {
         UUID player = UUID.randomUUID();
         String path = GamePortPackService.withDelivery(GamePortPackService.packPath(sha1), service.deliveryFor(player));
         try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(5000);
             socket.setReceiveBufferSize(4096);
             socket.getOutputStream().write(("GET " + path + " HTTP/1.1\r\nHost: x\r\n\r\n")
                     .getBytes(StandardCharsets.US_ASCII));
@@ -256,6 +295,7 @@ class GamePortPackServiceTest {
             });
         }
         try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(5000);
             socket.getOutputStream().write(("GET " + GamePortPackService.packPath(sha1)
                     + " HTTP/1.1\r\nHost: x\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
             socket.getOutputStream().flush();
@@ -274,6 +314,7 @@ class GamePortPackServiceTest {
         assertArrayEquals(pack, get(GamePortPackService.packPath(sha1)).body());
         waitFor(() -> service.stats().completed() == 1);
         try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(5000);
             socket.setReceiveBufferSize(4096);
             socket.getOutputStream().write(("GET " + GamePortPackService.packPath(sha1)
                     + " HTTP/1.1\r\nHost: x\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
@@ -373,6 +414,32 @@ class GamePortPackServiceTest {
         assertEquals("HTTP/1.1 431", answer);
     }
 
+    /** However a request is cut up on its way, the answer and the size limit are the same. */
+    @Test
+    void aRequestInPiecesIsAnsweredLikeAWholeOne() {
+        String huge = "GET /" + "a".repeat(GamePortPackService.MAX_REQUEST_BYTES + 512);
+        // Just over the limit, with its end in the last piece.
+        String overByOne = "GET /" + "a".repeat(GamePortPackService.MAX_REQUEST_BYTES - 4) + "\r\n\r\n";
+        for (int piece : new int[]{1, 2, 3, 5, 100, 8191, 8192, 8193, 20_000}) {
+            assertEquals("HTTP/1.1 431", answerInPieces(huge, piece), "pieces of " + piece);
+            assertEquals("HTTP/1.1 431", answerInPieces(overByOne, piece), "pieces of " + piece);
+            assertEquals("HTTP/1.1 404", answerInPieces("GET /nothing HTTP/1.1\r\nHost: x\r\n\r\n", piece), "pieces of " + piece);
+            assertEquals("GEX /nothing", answerInPieces("GEX /nothing HTTP/1.1\r\n\r\n", piece), "game traffic, pieces of " + piece);
+        }
+    }
+
+    private String answerInPieces(String request, int piece) {
+        var channel = new io.netty.channel.embedded.EmbeddedChannel(service.newSniffer(), new Echo());
+        byte[] bytes = request.getBytes(StandardCharsets.US_ASCII);
+        for (int from = 0; from < bytes.length && channel.isOpen(); from += piece)
+            channel.writeInbound(io.netty.buffer.Unpooled.copiedBuffer(bytes, from, Math.min(piece, bytes.length - from)));
+        StringBuilder answer = new StringBuilder();
+        for (io.netty.buffer.ByteBuf part; (part = channel.readOutbound()) != null; part.release())
+            answer.append(part.toString(StandardCharsets.US_ASCII));
+        channel.finishAndReleaseAll();
+        return answer.substring(0, 12);
+    }
+
     @Test
     void connectionsPerAddressAreLimited() throws Exception {
         List<Socket> held = new ArrayList<>();
@@ -397,6 +464,7 @@ class GamePortPackServiceTest {
     @Test
     void aClientThatLeavesMidDownloadIsRecordedAsBrokenOff() throws Exception {
         try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(5000);
             socket.setReceiveBufferSize(4096);
             socket.getOutputStream().write(("GET " + GamePortPackService.packPath(sha1)
                     + " HTTP/1.1\r\nHost: x\r\n\r\n").getBytes(StandardCharsets.US_ASCII));

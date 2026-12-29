@@ -76,9 +76,11 @@ public final class VelocityNetworkKeyGrantListener {
      * connection. That connection already exists in every topology, including the normal
      * case where proxy and backends are on different machines, so nothing new is exposed
      * on the wire.</p>
+     *
+     * @return whether the key went out without a signature, and the backend waits for another proof
      */
-    public void provision(ServerConnection backend) {
-        if (backend == null || networkKey == null || networkKey.isBlank()) return;
+    public boolean provision(ServerConnection backend) {
+        if (backend == null || networkKey == null || networkKey.isBlank()) return false;
         String name = backend.getServerInfo().getName();
         // Sent on every connect rather than once per backend. A backend that already has a
         // key discards this, so the cost is one tiny message; the benefit is that a grant
@@ -103,5 +105,6 @@ public final class VelocityNetworkKeyGrantListener {
             slf4j.info("[RSPM] Offered the network key to backend '{}'{}.", name,
                     signature == null ? " (unsigned)" : " (signed with the forwarding secret)");
         }
+        return signature == null;
     }
 }

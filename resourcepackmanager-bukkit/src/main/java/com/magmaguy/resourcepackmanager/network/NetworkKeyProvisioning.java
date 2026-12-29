@@ -21,8 +21,8 @@ import java.nio.charset.StandardCharsets;
  * has not registered. So the proxy pushes instead, as soon as a player connects here.
  * The key is persisted, making this a once-per-backend event.</p>
  *
- * <p>Grants are only honoured while this backend holds no key. See
- * {@link NetworkMode#acceptProvisionedKey(String)}.</p>
+ * <p>Grants are only honoured while this backend holds no confirmed key. See
+ * {@link NetworkMode#acceptProvisionedKey(String, boolean)}.</p>
  */
 public final class NetworkKeyProvisioning implements PluginMessageListener {
 
@@ -52,23 +52,30 @@ public final class NetworkKeyProvisioning implements PluginMessageListener {
     }
 
     public static void unregister() {
+        NetworkLinkCheck.stop();
         if (instance == null || ResourcePackManager.plugin == null) return;
         Bukkit.getMessenger().unregisterIncomingPluginChannel(ResourcePackManager.plugin, CHANNEL, instance);
         instance = null;
     }
 
+    /** The Minecraft port has nothing to wait for any more. */
+    public static void confirmed() {
+        NetworkLinkCheck.stop();
+    }
+
     /**
      * Handles the proxy's grant.
      *
-     * <p>The {@code player} argument is the connection the message arrived on, not its
-     * author: on a backend, plugin messages on a registered channel are delivered by the
-     * proxy.</p>
+     * <p>The {@code player} argument is the connection the message arrived on. The author is
+     * the proxy, or the player's own client when the proxy does not have this plugin: with
+     * it, the proxy drops such messages from players.</p>
      *
      * <p>When this backend is configured for Velocity modern forwarding it already holds
      * the forwarding secret, so it <em>requires</em> the grant to be signed with it. That
      * is what stops an attacker simply omitting the signature to dodge the check. Networks
      * without a secret — legacy forwarding and BungeeCord — accept an unsigned grant,
-     * because no shared secret exists there to do better with.</p>
+     * because no shared secret exists there to do better with. Such a key stays unconfirmed
+     * until the proxy has shown that it has the same, see {@link NetworkLinkCheck}.</p>
      */
     @Override
     public void onPluginMessageReceived(String channel, Player player, byte[] message) {
@@ -96,13 +103,13 @@ public final class NetworkKeyProvisioning implements PluginMessageListener {
         String grantedKey = separator < 0 ? body : body.substring(0, separator).trim();
         String presentedSignature = separator < 0 ? null : body.substring(separator + 1).trim();
 
-        if (NetworkMode.getNetworkKey() != null) {
-            NetworkMode.acceptProvisionedKey(grantedKey);
+        if (NetworkMode.getNetworkKey() != null && !NetworkMode.isKeyUnconfirmed()) {
+            NetworkMode.acceptProvisionedKey(grantedKey, false);
             return;
         }
         // Read on every grant, not once: an operator who corrects paper-global.yml after a
         // rejection must be linked by the next player connection, without a restart.
-        // Grants stop costing a read once the key is held (the early return above).
+        // Grants stop costing a read once a confirmed key is held (the early return above).
         final String secret;
         try {
             secret = readForwardingSecret();
@@ -129,7 +136,10 @@ public final class NetworkKeyProvisioning implements PluginMessageListener {
             return;
         }
 
-        if (NetworkMode.acceptProvisionedKey(grantedKey)) {
+        boolean accepted = NetworkMode.acceptProvisionedKey(grantedKey, secret != null);
+        if (accepted) NetworkLinkCheck.stop();
+        if (grantedKey.equals(NetworkMode.getNetworkKey())) NetworkLinkCheck.keyCameWith(player);
+        if (accepted) {
             Logger.info("Run '/rspm status' here and on the proxy to confirm the fingerprints match.");
             // An offer for this very player may have arrived just ahead of the key.
             com.magmaguy.resourcepackmanager.autohost.AutoHost.networkKeyArrived();

@@ -68,6 +68,8 @@ public final class BedrockPackMerger {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
     private static final String MANIFEST_NAME = "manifest.json";
     private static final String ITEM_TEXTURE_REL = "textures/item_texture.json";
+    /** Written into each server's pack by its conversion. */
+    private static final String ARTIFACT_SET_REL = "rspm_artifact_set.json";
     private static final String SOUND_DEFINITIONS_REL = "sounds/sound_definitions.json";
     private static final String DEFAULT_SOUND_FORMAT_VERSION = "1.20.20";
     private static final String BEDROCK_PACK_NAME = "ResourcePackManager_Bedrock";
@@ -105,6 +107,8 @@ public final class BedrockPackMerger {
             "sounds", "ui"
     };
 
+    /** What the servers of the merge that is running define differently. */
+    private Conflicts conflicts;
     private final MixerLogger logger;
 
     public BedrockPackMerger(MixerLogger logger) {
@@ -134,6 +138,7 @@ public final class BedrockPackMerger {
         }
 
         List<File> inputs = inputZips == null ? Collections.emptyList() : inputZips;
+        conflicts = new Conflicts(inputs);
 
         // 1. Allocate scratch directories. We unzip each input under a per-index folder
         //    next to the output zip so cleanup is straightforward and we never clobber
@@ -232,12 +237,15 @@ public final class BedrockPackMerger {
                             return FileVisitResult.CONTINUE;
 
                         File target = new File(stagingDir, rel);
+                        if (target.exists() && rel.startsWith("texts/") && rel.endsWith(".lang")) {
+                            mergeTexts(file, target.toPath());
+                            lastWriterByRelPath.put(rel, backendIndex);
+                            return FileVisitResult.CONTINUE;
+                        }
                         if (target.exists()) {
-                            Integer prev = lastWriterByRelPath.get(rel);
-                            logger.warn("[BedrockPackMerger] File collision on '" + rel
-                                    + "' between backend #" + (prev == null ? "?" : prev)
-                                    + " and backend #" + backendIndex
-                                    + "; last writer wins (backend #" + backendIndex + ").");
+                            if (Files.mismatch(file, target.toPath()) == -1L) return FileVisitResult.CONTINUE;
+                            // Every server's pack says which conversion it came from.
+                            if (!rel.equals(ARTIFACT_SET_REL)) conflicts.add(rel, lastWriterByRelPath.get(rel), backendIndex);
                         }
                         Files.createDirectories(target.getParentFile().toPath());
                         Files.copy(file, target.toPath(), StandardCopyOption.REPLACE_EXISTING);
@@ -254,6 +262,7 @@ public final class BedrockPackMerger {
             mergeSoundDefinitions(unzippedDirs, stagingDir);
             // 4c. And the backends' merged item geometry and animation files.
             mergeItemDefinitionFiles(itemDefinitions, stagingDir);
+            conflicts.report();
 
             // 5. Compact any long backend-supplied paths before the manifest digest.
             compactLongPackPaths(stagingDir);
@@ -282,6 +291,50 @@ public final class BedrockPackMerger {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    /** What two servers define differently. Servers of one network often share their content, and that is no conflict. */
+    private final class Conflicts {
+        private static final int NAMED = 3;
+        private final List<File> inputs;
+        private int count;
+
+        private Conflicts(List<File> inputs) {
+            this.inputs = inputs;
+        }
+
+        private void add(String what, Integer earlier, int later) {
+            if (++count <= NAMED) logger.warn("[BedrockPackMerger] " + server(earlier) + " and " + server(later)
+                    + " have different versions of " + what + ". The one of " + server(later) + " is used.");
+        }
+
+        private void report() {
+            if (count > NAMED) logger.warn("[BedrockPackMerger] " + count
+                    + " files and entries differ between servers in all. The ones above are the first.");
+        }
+
+        /** The proxy keeps each server's pack in a folder with the server's name. */
+        private String server(Integer index) {
+            File folder = index == null || inputs.get(index) == null ? null : inputs.get(index).getAbsoluteFile().getParentFile();
+            return folder == null ? "another server" : "server '" + folder.getName() + "'";
+        }
+    }
+
+    /** One file per language holds the texts of a whole pack: the later backend's, then what only the earlier ones have. */
+    private static void mergeTexts(Path later, Path merged) throws IOException {
+        List<String> lines = new ArrayList<>(Files.readAllLines(later, StandardCharsets.UTF_8));
+        Set<String> keys = new java.util.HashSet<>();
+        for (String line : lines) keys.add(textKey(line));
+        for (String line : Files.readAllLines(merged, StandardCharsets.UTF_8)) {
+            String key = textKey(line);
+            if (key != null && keys.add(key)) lines.add(line);
+        }
+        Files.write(merged, lines, StandardCharsets.UTF_8);
+    }
+
+    private static String textKey(String line) {
+        int equals = line.indexOf('=');
+        return equals <= 0 || line.startsWith("#") ? null : line.substring(0, equals).trim();
     }
 
     private void compactLongPackPaths(File stagingDir) throws IOException {
@@ -555,13 +608,8 @@ public final class BedrockPackMerger {
             if (!root.has("texture_data") || !root.get("texture_data").isJsonObject()) continue;
             JsonObject textureData = root.getAsJsonObject("texture_data");
             for (String key : textureData.keySet()) {
-                if (mergedTextureData.has(key)) {
-                    Integer prev = ownerByKey.get(key);
-                    logger.warn("[BedrockPackMerger] item_texture.json key collision on '" + key
-                            + "' between backend #" + (prev == null ? "?" : prev)
-                            + " and backend #" + i
-                            + "; last writer wins (backend #" + i + ").");
-                }
+                if (mergedTextureData.has(key) && !mergedTextureData.get(key).equals(textureData.get(key)))
+                    conflicts.add(key + " in " + ITEM_TEXTURE_REL, ownerByKey.get(key), i);
                 mergedTextureData.add(key, textureData.get(key));
                 ownerByKey.put(key, i);
             }
@@ -619,13 +667,8 @@ public final class BedrockPackMerger {
             }
             for (Map.Entry<String, JsonElement> entry : definitions.entrySet()) {
                 String key = entry.getKey();
-                if (merged.has(key)) {
-                    Integer prev = ownerByKey.get(key);
-                    logger.warn("[BedrockPackMerger] sound_definitions.json key collision on '" + key
-                            + "' between backend #" + (prev == null ? "?" : prev)
-                            + " and backend #" + i
-                            + "; last writer wins (backend #" + i + ").");
-                }
+                if (merged.has(key) && !merged.get(key).equals(entry.getValue()))
+                    conflicts.add(key + " in " + SOUND_DEFINITIONS_REL, ownerByKey.get(key), i);
                 merged.add(key, entry.getValue());
                 ownerByKey.put(key, i);
             }

@@ -275,6 +275,168 @@ final class FailedSourceTest {
         assertEquals("new", merged("broken.txt"));
     }
 
+    /** A failure that no pack causes, such as a full disk, used to repeat the whole merge every second for good. */
+    @Test
+    void aMergeThatKeepsFailingWaitsForAChange() throws Exception {
+        Path obstacle = Files.createDirectories(plugins.resolve("ResourcePackManager/output/ResourcePackManager_RSP.zip"));
+        Files.writeString(obstacle.resolve("in-the-way.txt"), "x");
+        good();
+        ThirdPartyResourcePack.startResourcePackChangeWatchdog();
+        assertEquals(3, mergesWithin(60), server.warnings::toString);
+        assertNotices(1, "5 minutes");
+
+        Files.delete(plugins.resolve("Good/pack.zip"));
+        zip(plugins.resolve("Good/pack.zip"), "good.txt", "changed");
+        assertEquals(3, mergesWithin(60), "a changed pack is worth new attempts");
+
+        Files.delete(obstacle.resolve("in-the-way.txt"));
+        Files.delete(obstacle);
+        assertEquals(0, mergesWithin(60));
+        Field moment = ThirdPartyResourcePack.class.getDeclaredField("lastFailedMergeNanos");
+        moment.setAccessible(true);
+        moment.setLong(null, System.nanoTime() - java.util.concurrent.TimeUnit.MINUTES.toNanos(6));
+        runUntilMerged();
+        assertEquals("changed", merged("good.txt"));
+    }
+
+    @Test
+    void aPackThatCannotBeUsedIsNamedAndLeftOut() throws Exception {
+        good();
+        Path mixer = Files.createDirectories(plugins.resolve("ResourcePackManager/mixer"));
+        zip(mixer.resolve("Outside.zip"), "assets/outside.txt", "outside");
+        zip(mixer.resolve("OwnOutput.zip"), "assets/resourcepackmanager_internal/textures/a.png", "own");
+        Files.write(mixer.resolve("Outside.zip"), zip("outside.txt", "outside",
+                "{\"pack\":{\"pack_format\":46,\"description\":\"\"},\"overlays\":{\"entries\":[{\"directory\":\"../up\",\"formats\":46}]}}"));
+        runUntilMerged();
+        assertEquals("good", merged("good.txt"));
+        assertNull(merged("outside.txt"));
+        for (String name : List.of("Outside.zip", "OwnOutput.zip"))
+            assertEquals(1, server.warnings.stream().filter(line -> line.contains(name) && line.contains("excluded from the merge")).count(),
+                    server.warnings::toString);
+    }
+
+    @Test
+    void aDownloadWithoutAnEndDoesNotHoldBackTheOtherPacks() throws Exception {
+        http.removeContext("/");
+        http.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, 0);
+                for (byte[] chunk = new byte[64 << 10]; ; ) exchange.getResponseBody().write(chunk);
+            }
+        });
+        set(ThirdPartyResourcePack.class, "maxDownloadBytes", 4L << 20);
+        try {
+            good();
+            download();
+            org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(30), this::runUntilMerged);
+            assertEquals("good", merged("good.txt"));
+            assertNotices(1, "It is missing from the merged pack");
+            assertTrue(server.warnings.stream().anyMatch(line -> line.contains("too large")), server.warnings::toString);
+        } finally {
+            set(ThirdPartyResourcePack.class, "maxDownloadBytes", 1L << 30);
+        }
+    }
+
+    @Test
+    void aReloadEndsADownloadThatIsRunning() throws Exception {
+        var started = new java.util.concurrent.CountDownLatch(1);
+        http.removeContext("/");
+        http.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, 0);
+                started.countDown();
+                for (byte[] chunk = new byte[1024]; ; Thread.sleep(20)) {
+                    exchange.getResponseBody().write(chunk);
+                    exchange.getResponseBody().flush();
+                }
+            } catch (InterruptedException ended) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        download();
+        var staging = java.util.concurrent.CompletableFuture.supplyAsync(FailedSourceTest::prepare);
+        assertTrue(started.await(10, java.util.concurrent.TimeUnit.SECONDS));
+        ThirdPartyResourcePack.shutdown();
+        assertFalse(staging.get(10, java.util.concurrent.TimeUnit.SECONDS));
+    }
+
+    /** What a server that was killed while it packed a plugin's folder leaves behind. */
+    @Test
+    void anUnfinishedCopyIsNeverMerged() throws Exception {
+        Path mixer = Files.createDirectories(plugins.resolve("ResourcePackManager/mixer"));
+        Path complete = mixer.resolve(".rspm-source-1.zip");
+        Path cutOff = mixer.resolve(".rspm-source-2.zip");
+        zip(complete, "good.txt", "outdated");
+        Files.write(cutOff, java.util.Arrays.copyOf(zip("good.txt", "outdated"), 60));
+        good();
+        runUntilMerged();
+        assertEquals("good", merged("good.txt"));
+        assertTrue(server.warnings.stream().noneMatch(line -> line.contains("excluded from the merge")), server.warnings::toString);
+
+        ThirdPartyResourcePack.removeUnfinishedCopies(mixer.toFile());
+        assertFalse(Files.exists(complete) || Files.exists(cutOff));
+        assertTrue(Files.exists(mixer.resolve("Good_resource_pack.zip")));
+    }
+
+    /** Out of memory, or a class that is gone after the jar was swapped, is no RuntimeException. */
+    @Test
+    void anErrorCountsAsAFailedMergeToo() throws Exception {
+        good();
+        zip(plugins.resolve("ResourcePackManager/mixer/Extra.zip"), "extra.txt", "extra");
+        ThirdPartyResourcePack.startResourcePackChangeWatchdog();
+        set(DefaultConfig.class, "priorityOrder", new java.util.AbstractList<String>() {
+            @Override public String get(int index) { throw new NoClassDefFoundError("test"); }
+            @Override public int size() { return 1; }
+        });
+        assertEquals(3, mergesWithin(60), server.warnings::toString);
+        assertNotices(1, "5 minutes");
+    }
+
+    /** How many merges the watchdog starts in so many seconds. */
+    private int mergesWithin(int seconds) {
+        int merges = 0;
+        for (int tick = 0; tick < seconds; tick++) {
+            server.asyncTimer.run();
+            for (; !server.asyncTasks.isEmpty(); merges++) server.asyncTasks.poll().run();
+        }
+        return merges;
+    }
+
+    /** Linux stores names of up to 255 bytes, and some protected packs have longer ones. */
+    @Test
+    void aFileNameThatIsTooLongOnlyCostsThatFile() throws Exception {
+        good();
+        Path mixer = Files.createDirectories(plugins.resolve("ResourcePackManager/mixer"));
+        try (var out = new java.util.zip.ZipOutputStream(Files.newOutputStream(mixer.resolve("LongName.zip")))) {
+            for (String name : List.of("assets/x/" + "n".repeat(300) + ".txt", "assets/x/" + "f".repeat(300) + "/a.txt", "short.txt")) {
+                out.putNextEntry(new java.util.zip.ZipEntry(name));
+                out.write("from the same pack".getBytes());
+                out.closeEntry();
+            }
+        }
+        ThirdPartyResourcePack.startResourcePackChangeWatchdog();
+        mergesWithin(10);
+        assertEquals("from the same pack", merged("short.txt"));
+        assertTrue(server.warnings.stream().anyMatch(line -> line.contains("LongName.zip has 2 file(s)")), server.warnings::toString);
+    }
+
+    /** The file list is intact, and the packed content ends too early. */
+    @Test
+    void aPackWhoseContentEndsEarlyIsLeftOutByName() throws Exception {
+        good();
+        Path mixer = Files.createDirectories(plugins.resolve("ResourcePackManager/mixer"));
+        byte[] pack = zip("cut.txt", "some text, some text, some text and more of it");
+        int content = new String(pack, java.nio.charset.StandardCharsets.ISO_8859_1).indexOf("cut.txt") + "cut.txt".length();
+        // A deflate block that announces more stored bytes than the entry holds.
+        byte[] stored = {0x01, (byte) 0xff, 0x0f, 0x00, (byte) 0xf0};
+        System.arraycopy(stored, 0, pack, content, stored.length);
+        Files.write(mixer.resolve("Cut.zip"), pack);
+        ThirdPartyResourcePack.startResourcePackChangeWatchdog();
+        mergesWithin(15);
+        assertTrue(Files.exists(plugins.resolve("ResourcePackManager/output/ResourcePackManager_RSP.zip")), server.warnings::toString);
+        assertTrue(server.warnings.stream().anyMatch(line -> line.contains("Cut.zip") && line.contains("excluded")), server.warnings::toString);
+    }
+
     private void good() {
         new ThirdPartyResourcePack("Good", "Good/pack.zip", null, true, false, null);
     }
@@ -321,10 +483,14 @@ final class FailedSourceTest {
     }
 
     private static byte[] zip(String entry, String content) throws IOException {
+        return zip(entry, content, "{\"pack\":{\"pack_format\":46,\"description\":\"test\"}}");
+    }
+
+    private static byte[] zip(String entry, String content, String metadata) throws IOException {
         var bytes = new java.io.ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
             for (String[] file : new String[][]{
-                    {"pack.mcmeta", "{\"pack\":{\"pack_format\":46,\"description\":\"test\"}}"}, {entry, content}}) {
+                    {"pack.mcmeta", metadata}, {entry, content}}) {
                 zip.putNextEntry(new ZipEntry(file[0]));
                 zip.write(file[1].getBytes());
                 zip.closeEntry();

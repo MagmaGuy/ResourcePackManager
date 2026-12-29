@@ -131,6 +131,11 @@ public final class BedrockEntityBundleImporter {
             Path temporary = destination.resolveSibling(
                     "." + destination.getFileName() + "." + UUID.randomUUID() + ".tmp");
             try {
+                if (isJsonFile(relativeName) && !isReadableJson(source)) {
+                    BedrockLog.warn("[BedrockConverter] Left out " + source + ": it is not valid JSON, so neither Geyser"
+                            + " nor a Bedrock client could read it.");
+                    continue;
+                }
                 if (!referenceRewrites.isEmpty() && isJsonFile(relativeName)) {
                     copyJsonWithReferenceRewrites(source, temporary, referenceRewrites);
                 } else {
@@ -138,8 +143,9 @@ public final class BedrockEntityBundleImporter {
                 }
                 if (Files.isRegularFile(destination)) {
                     if (Files.mismatch(temporary, destination) != -1L) {
-                        throw new IOException("Conflicting Bedrock entity bundle output "
-                                + destination + " from " + source);
+                        BedrockLog.warn("[BedrockConverter] Left out " + source + ": another plugin brings a different "
+                                + destinationName + ", and the first one is used.");
+                        continue;
                     }
                 } else {
                     try {
@@ -225,6 +231,15 @@ public final class BedrockEntityBundleImporter {
             rewrites.put(stripCompactSuffix(entry.getKey()), stripCompactSuffix(entry.getValue()));
         }
         return rewrites;
+    }
+
+    private static boolean isReadableJson(Path source) throws IOException {
+        try (Reader reader = Files.newBufferedReader(source, StandardCharsets.UTF_8)) {
+            JsonElement root = JsonParser.parseReader(reader);
+            return root.isJsonObject() || root.isJsonArray();
+        } catch (com.google.gson.JsonParseException | java.nio.charset.CharacterCodingException unreadable) {
+            return false;
+        }
     }
 
     private static void copyJsonWithReferenceRewrites(Path source, Path destination,

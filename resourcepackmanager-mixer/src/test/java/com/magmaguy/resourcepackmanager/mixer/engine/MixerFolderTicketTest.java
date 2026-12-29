@@ -16,6 +16,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Temporary regression coverage for custom mixer-folder packs (public ticket #17). */
 final class MixerFolderTicketTest {
+    /** The converter deletes its folders in the background, and JUnit then fails to delete the same ones. */
+    @org.junit.jupiter.api.AfterEach
+    void letTheStagingCleanerFinish() throws InterruptedException {
+        org.junit.jupiter.api.Assertions.assertTrue(
+                com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner.awaitIdle(10_000));
+    }
+
     @Test
     void customMixerPackIsPresentInPublishedOutput(@TempDir Path root) throws Exception {
         Path input = root.resolve("custom-pack.zip");

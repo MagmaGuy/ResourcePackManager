@@ -36,11 +36,24 @@ public final class ZipUtil {
     }
 
     public static void unzip(File zippedFile, File destinationUnzippedFile) throws IOException {
-        unzip(zippedFile, destinationUnzippedFile, () -> false);
+        unzip(zippedFile, destinationUnzippedFile, () -> false, null);
     }
 
-    public static void unzip(File zippedFile, File destinationUnzippedFile,
-                             BooleanSupplier cancellationRequested) throws IOException {
+    /** More than any pack a client accepts can hold; an archive that unpacks to more would only fill the disk. */
+    private static final long MAX_UNPACKED_BYTES = 8L << 30;
+
+    /**
+     * @param tooDeep takes the JSON files left out because of {@link JsonDepth}, or null to keep those
+     * @return the entries left out because this system cannot store a file under their name: a character
+     *         Windows refuses, a name that is too long, or a file and a folder of one name. No client asks for
+     *         such a file.
+     * @throws java.util.zip.ZipException when the archive itself is at fault. Every other error, such as a full
+     *         disk, says nothing about the pack.
+     */
+    public static List<String> unzip(File zippedFile, File destinationUnzippedFile,
+                                     BooleanSupplier cancellationRequested, List<String> tooDeep) throws IOException {
+        List<String> leftOut = new ArrayList<>();
+        long unpacked = 0L;
         byte[] buffer = new byte[8192];
         // Read through the central directory rather than streaming local headers:
         // content-deduplicated archives (VanillaTweaks downloads, some pack build
@@ -53,10 +66,25 @@ public final class ZipUtil {
             while (entries.hasMoreElements()) {
                 ZipEntry zipEntry = entries.nextElement();
                 checkCancelled(cancellationRequested);
-                File newFile = newFile(destinationUnzippedFile, zipEntry);
+                if (hasNameTooLong(zipEntry.getName())) {
+                    leftOut.add(zipEntry.getName());
+                    continue;
+                }
+                File newFile;
+                try {
+                    newFile = newFile(destinationUnzippedFile, zipEntry);
+                } catch (java.nio.file.InvalidPathException unusableName) {
+                    leftOut.add(zipEntry.getName());
+                    continue;
+                }
                 // Check if directory - isDirectory() only checks for trailing '/', but Windows zips may use '\'
                 String entryName = zipEntry.getName();
                 boolean isDirectory = zipEntry.isDirectory() || entryName.endsWith("\\") || entryName.endsWith("/");
+                if (isDirectory ? newFile.isFile() || isInsideFile(newFile, destinationUnzippedFile) : newFile.isDirectory()
+                        || isInsideFile(newFile, destinationUnzippedFile)) {
+                    leftOut.add(entryName);
+                    continue;
+                }
                 if (isDirectory) {
                     if (!newFile.isDirectory() && !newFile.mkdirs()) {
                         throw new IOException("Failed to create directory " + newFile);
@@ -69,19 +97,58 @@ public final class ZipUtil {
                     }
 
                     // Write file content
+                    JsonDepth json = tooDeep != null && JsonDepth.applies(entryName) ? new JsonDepth() : null;
                     try (java.io.InputStream inputStream = zipFile.getInputStream(zipEntry);
                          FileOutputStream fileOutputStream = new FileOutputStream(newFile)) {
                         int len;
-                        while ((len = inputStream.read(buffer)) > 0) {
+                        while ((len = readPacked(inputStream, buffer)) > 0) {
                             checkCancelled(cancellationRequested);
+                            if ((unpacked += len) > MAX_UNPACKED_BYTES)
+                                throw new java.util.zip.ZipException("it unpacks to more than "
+                                        + (MAX_UNPACKED_BYTES >> 30) + " GB");
                             fileOutputStream.write(buffer, 0, len);
+                            if (json != null) json.read(buffer, len);
                         }
+                    }
+                    if (json != null && json.isTooDeep()) {
+                        java.nio.file.Files.delete(newFile.toPath());
+                        tooDeep.add(entryName);
+                        continue;
                     }
                 }
                 long entryTime = zipEntry.getTime();
                 if (entryTime >= 0) newFile.setLastModified(entryTime);
             }
         }
+        return leftOut;
+    }
+
+    /** Content that ends before the file list says so is a fault of the archive like any other. */
+    private static int readPacked(java.io.InputStream input, byte[] buffer) throws IOException {
+        try {
+            return input.read(buffer);
+        } catch (java.io.EOFException cutOff) {
+            throw new java.util.zip.ZipException("its content is cut off (" + cutOff.getMessage() + ")");
+        }
+    }
+
+    /** Windows counts characters and other systems bytes, and both store names of up to 255. */
+    private static boolean hasNameTooLong(String entry) {
+        for (String name : entry.split("[/\\\\]")) {
+            int length = File.separatorChar == '\\' ? name.length()
+                    : name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            if (length > 255) return true;
+        }
+        return false;
+    }
+
+    /** Whether one of the folders this path goes through is a file already. */
+    private static boolean isInsideFile(File path, File root) {
+        for (File folder = path.getParentFile(); folder != null && !folder.equals(root); folder = folder.getParentFile()) {
+            if (folder.isDirectory()) return false;
+            if (folder.isFile()) return true;
+        }
+        return false;
     }
 
     public static ZipResult zipJavaResourcePackWithSha1(File directory, String targetZipPath,

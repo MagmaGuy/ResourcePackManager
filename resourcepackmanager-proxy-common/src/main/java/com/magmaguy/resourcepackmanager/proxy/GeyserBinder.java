@@ -7,6 +7,7 @@ import org.geysermc.geyser.api.event.EventRegistrar;
 import org.geysermc.geyser.api.event.bedrock.SessionLoadResourcePacksEvent;
 import org.geysermc.geyser.api.pack.PackCodec;
 import org.geysermc.geyser.api.pack.ResourcePack;
+import org.geysermc.geyser.api.pack.option.ResourcePackOption;
 
 import java.util.function.BiConsumer;
 
@@ -47,12 +48,21 @@ public final class GeyserBinder {
     private final BiConsumer<String, String> onPackUnavailableJavaBroadcast;
     private volatile MergedPack current;
     private volatile boolean registered;
+    private volatile java.util.function.BooleanSupplier noPackExpected = () -> false;
 
     public GeyserBinder(ProxyLogger logger, EventRegistrar registrar,
                         BiConsumer<String, String> onPackUnavailableJavaBroadcast) {
         this.logger = logger;
         this.registrar = registrar;
         this.onPackUnavailableJavaBroadcast = onPackUnavailableJavaBroadcast;
+    }
+
+    /**
+     * Tells the binder how to find out that no server of the network has a Bedrock pack. Then a player without
+     * one misses nothing, and is not asked to reconnect for it.
+     */
+    public void setNoPackExpected(java.util.function.BooleanSupplier known) {
+        this.noPackExpected = known == null ? () -> false : known;
     }
 
     /**
@@ -89,7 +99,9 @@ public final class GeyserBinder {
 
     /**
      * Called by {@link NetworkSync} when a new merged pack is published. Subsequent
-     * Bedrock sessions will see the new file.
+     * Bedrock sessions will see the new file. Null withdraws the pack, and nothing else does: the
+     * file is a copy of its own that stays as it is while {@link MergedOutputPublication} writes
+     * the next one, so players who join in the meantime get it.
      */
     public void onMergedPackReady(MergedPack pack) {
         this.current = pack;
@@ -118,6 +130,7 @@ public final class GeyserBinder {
     private void onSession(SessionLoadResourcePacksEvent event) {
         MergedPack pack = current;
         String playerName = safePlayerName(event);
+        if (pack == null && noPackExpected.getAsBoolean()) return;
         if (pack == null) {
             // NetworkSync hasn't completed its first merge yet (no backend has
             // produced a /bedrock.zip we could pull). Loudly notify the operator
@@ -133,10 +146,6 @@ public final class GeyserBinder {
             return;
         }
         java.io.File packFile = pack.packFile();
-        if (!MergedOutputPublication.permitsDelivery(packFile, pack.sha1Hex())) {
-            notifyPackUnavailable(event, "the proxy's merged publication is changing or has been withdrawn");
-            return;
-        }
         if (packFile == null || !packFile.isFile()) {
             logger.warn("Merged Bedrock pack file is missing on disk: "
                     + (packFile == null ? "null" : packFile.getAbsolutePath()));
@@ -147,10 +156,8 @@ public final class GeyserBinder {
         try {
             ResourcePack resourcePack = resourcePackFor(pack, packFile);
             boolean replacedSameUuid = event.unregister(resourcePack.uuid());
-            if (!event.register(resourcePack)) {
-                throw new IllegalStateException("Geyser refused pack UUID " + resourcePack.uuid()
-                        + " after same-UUID replacement");
-            }
+            // Explicit options select the overload shared by Geyser 2.11 and 2.13.
+            event.register(resourcePack, new ResourcePackOption<?>[0]);
             if (BedrockDeliveryDebugLog.isEnabled()) {
                 // One line per Bedrock session load — gives the operator the
                 // exact (player, pack-sha1, pack-bytes, on-disk path) tuple

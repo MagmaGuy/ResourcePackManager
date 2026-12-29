@@ -13,6 +13,13 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Temporary #13 reproduction with hash-verified upstream archives supplied by the diagnostic run. */
 public class EnchantmentOutlinesTicketTest {
+    /** The converter deletes its folders in the background, and JUnit then fails to delete the same ones. */
+    @org.junit.jupiter.api.AfterEach
+    void letTheStagingCleanerFinish() throws InterruptedException {
+        org.junit.jupiter.api.Assertions.assertTrue(
+                com.magmaguy.resourcepackmanager.mixer.engine.internal.AsyncDirectoryCleaner.awaitIdle(10_000));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"1.10.5", "1.10.8"})
     @EnabledIfEnvironmentVariable(named = "NIGHTBREAK_TICKET_PACKS", matches = ".+")

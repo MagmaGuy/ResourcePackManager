@@ -2,6 +2,7 @@ package com.magmaguy.resourcepackmanager.mixer.engine;
 
 import com.google.gson.*;
 import com.google.gson.stream.JsonReader;
+import com.magmaguy.resourcepackmanager.mixer.engine.internal.JsonDepth;
 
 import java.io.File;
 import java.io.FileReader;
@@ -12,12 +13,13 @@ import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 public final class MergeOperations {
     private static final int LAST_PRE_MINOR_CLIENT_PACK_FORMAT = 64;
@@ -28,6 +30,40 @@ public final class MergeOperations {
         this.logger = logger;
     }
 
+    /** Files of a pack that found no room next to those of the packs above it, by the name of the pack. */
+    private final Map<String, Set<String>> tooLarge = new LinkedHashMap<>();
+
+    /** Says once for each pack what was left out of it, whichever of its overlay folders that was in. */
+    void reportTooLarge() {
+        tooLarge.forEach((pack, files) -> logger.warn("Resource pack " + pack + " is merged without its " + firstOf(files)
+                + ": together with what the packs above it have for the same items, that would become too large. If these"
+                + " items matter more, put " + pack + " higher in priorityOrder in config.yml."));
+        tooLarge.clear();
+    }
+
+    static String firstOf(Collection<String> names) {
+        return names.stream().limit(5).collect(java.util.stream.Collectors.joining(", ")) + (names.size() > 5 ? ", ..." : "");
+    }
+
+    /** The name of the pack that a staged file came from, or null for a file from elsewhere. */
+    private static String packOf(File file) {
+        for (File folder = file; folder != null; folder = folder.getParentFile())
+            if (folder.getName().startsWith(MixEngine.STAGE_PREFIX))
+                return folder.getName().substring(MixEngine.STAGE_PREFIX.length()).replaceFirst("^\\d+_(cluster_)?", "");
+        return null;
+    }
+
+    private static String shownPath(File file) {
+        String path = pathInPack(file);
+        return path.startsWith("/assets/") ? path.substring(1) : path;
+    }
+
+    private CollisionOutcome keptTooLarge(File sourceFile) {
+        String pack = packOf(sourceFile);
+        if (pack != null) tooLarge.computeIfAbsent(pack, name -> new TreeSet<>()).add(shownPath(sourceFile));
+        return CollisionOutcome.KEPT_TOO_LARGE;
+    }
+
     /**
      * How {@link #mergeColliding(File, File)} resolved a single file collision. Callers that log
      * collisions map each outcome to their own message; callers that do not can ignore the result.
@@ -36,6 +72,8 @@ public final class MergeOperations {
         MERGED_PACK_MCMETA,
         KEPT_NON_JSON,
         KEPT_NON_MERGEABLE_JSON,
+        KEPT_NOTHING_TO_ADD,
+        KEPT_TOO_LARGE,
         BOTH_UNREADABLE,
         KEPT_SOURCE_UNREADABLE,
         REPLACED_UNREADABLE_TARGET,
@@ -74,24 +112,22 @@ public final class MergeOperations {
             return CollisionOutcome.REPLACED_UNREADABLE_TARGET;
         }
 
-        boolean legacyItemModel = this.isLegacyItemModel(targetFile);
+        JsonObject before = this.isItemsFile(targetFile) ? json2.deepCopy() : null;
         JsonObject mergedJson;
-        if (legacyItemModel) {
-            mergedJson = this.mergeLegacyItemModelOverrides(json1, json2);
-        } else if (this.isItemsFile(targetFile)) {
-            mergedJson = this.mergeItemsModels(json1, json2);
-        } else if (targetFile.getName().equals("sounds.json")) {
-            mergedJson = this.mergeSoundsJson(json1, json2);
-        } else {
-            mergedJson = this.mergeJsonObjects(json1, json2);
+        try {
+            mergedJson = this.join(json1, json2, targetFile);
+        } catch (RuntimeException malformed) {
+            // A list or number where another kind of value belongs. That must not stop the other packs.
+            String pack = packOf(sourceFile);
+            logger.warn("Could not join " + (pack == null ? sourceFile.getPath() : shownPath(sourceFile) + " of resource pack " + pack)
+                    + " with the same file of a higher priority pack, so its entries are left out. One of the two holds a value of the wrong kind: " + malformed.getMessage());
+            return CollisionOutcome.KEPT_SOURCE_UNREADABLE;
+        } catch (StackOverflowError tooDeep) {
+            return keptTooLarge(sourceFile);
         }
 
-        // Legacy item models (pre-1.21.4) sort overrides by custom_model_data so
-        // numeric ordering survives a deep merge — without this the higher CMD
-        // entries can leapfrog lower ones and the wrong model resolves at runtime.
-        if (legacyItemModel && mergedJson.has("overrides")) {
-            this.sortModelOverrides(mergedJson);
-        }
+        if (mergedJson == null || JsonDepth.isTooDeep(mergedJson)) return keptTooLarge(sourceFile);
+        if (mergedJson.equals(before)) return CollisionOutcome.KEPT_NOTHING_TO_ADD;
 
         try (Writer writer = new BufferedWriter(new FileWriter(targetFile), 1 << 16)) {
             new Gson().toJson(mergedJson, writer);
@@ -100,15 +136,49 @@ public final class MergeOperations {
         return CollisionOutcome.MERGED;
     }
 
-    private JsonObject readJsonFile(File file) {
+    private JsonObject join(JsonObject json1, JsonObject json2, File targetFile) {
+        boolean legacyItemModel = this.isLegacyItemModel(targetFile);
+        JsonObject mergedJson;
+        if (legacyItemModel) {
+            mergedJson = this.mergeLegacyItemModelOverrides(json1, json2);
+        } else if (this.isItemsFile(targetFile)) {
+            mergedJson = this.mergeItemsModels(json1, json2);
+        } else if (targetFile.getName().equals("sounds.json")) {
+            mergedJson = this.mergeSoundsJson(json1, json2);
+        } else if (pathInPack(targetFile).contains("/font/")) {
+            // The client draws a character with the first provider in the list that has it.
+            mergedJson = this.mergeJsonObjects(json1, json2);
+            if (json1.get("providers") instanceof JsonArray lower && json2.get("providers") instanceof JsonArray higher)
+                mergedJson.add("providers", this.mergeJsonArrays(higher, lower));
+        } else {
+            mergedJson = this.mergeJsonObjects(json1, json2);
+        }
+
+        // Legacy item models (pre-1.21.4) sort overrides by custom_model_data so
+        // numeric ordering survives a deep merge — without this the higher CMD
+        // entries can leapfrog lower ones and the wrong model resolves at runtime.
+        // The last matching override wins there, so those without a number come first:
+        // a vanilla "pulling" state must not replace the model of every custom bow.
+        if (legacyItemModel && mergedJson.has("overrides")) {
+            this.sortModelOverrides(mergedJson);
+        }
+        return mergedJson;
+    }
+
+    private static JsonObject shallow(JsonObject json) {
+        if (JsonDepth.isTooDeep(json)) throw new JsonParseException("too deep");
+        return json;
+    }
+
+    JsonObject readJsonFile(File file) {
         try (FileReader reader = new FileReader(file)) {
-            return JsonParser.parseReader(reader).getAsJsonObject();
+            return shallow(JsonParser.parseReader(reader).getAsJsonObject());
         } catch (Exception e) {
             logger.warn("Malformed JSON: " + file.getAbsolutePath());
             try (FileReader reader = new FileReader(file);
                  JsonReader jsonReader = new JsonReader(reader)) {
                 jsonReader.setStrictness(Strictness.LENIENT);
-                return JsonParser.parseReader(jsonReader).getAsJsonObject();
+                return shallow(JsonParser.parseReader(jsonReader).getAsJsonObject());
             } catch (Exception ex) {
                 logger.warn("Unreadable JSON: " + file.getAbsolutePath());
                 return null;
@@ -121,8 +191,14 @@ public final class MergeOperations {
      * Files like sounds.json, lang files, atlases, fonts, and vanilla item model overrides can be merged.
      * Custom model files, blockstates, equipment layers, etc. have fixed-size arrays that break when concatenated.
      */
-    private boolean isMergeableJsonFile(File file) {
+    /** Only the path inside the pack says what a file is. The server may be in a folder called "lang" itself. */
+    private static String pathInPack(File file) {
         String path = file.getPath().replace("\\", "/");
+        return path.substring(Math.max(0, path.lastIndexOf("/assets/")));
+    }
+
+    boolean isMergeableJsonFile(File file) {
+        String path = pathInPack(file);
         String fileName = file.getName();
 
         // sounds.json files should be merged
@@ -214,12 +290,10 @@ public final class MergeOperations {
         if (!packMcmeta.exists()) return;
 
         JsonObject mcmeta = readJsonFile(packMcmeta);
-        if (mcmeta == null || !mcmeta.has("overlays")) return;
+        if (mcmeta == null || !(mcmeta.get("overlays") instanceof JsonObject overlays)
+                || !(overlays.get("entries") instanceof JsonArray entries)) return;
 
-        JsonObject overlays = mcmeta.getAsJsonObject("overlays");
-        if (!overlays.has("entries")) return;
-
-        for (JsonElement entry : overlays.getAsJsonArray("entries")) {
+        for (JsonElement entry : entries) {
             if (!entry.isJsonObject()) continue;
             JsonObject overlayEntry = entry.getAsJsonObject();
             if (!overlayEntry.has("directory")) continue;
@@ -263,10 +337,8 @@ public final class MergeOperations {
         JsonObject overlayJson = readJsonFile(overlayAtlas);
 
         if (baseJson == null || overlayJson == null) return;
-        if (!baseJson.has("sources") || !overlayJson.has("sources")) return;
-
-        JsonArray baseSources = baseJson.getAsJsonArray("sources");
-        JsonArray overlaySources = overlayJson.getAsJsonArray("sources");
+        if (!(baseJson.get("sources") instanceof JsonArray baseSources)
+                || !(overlayJson.get("sources") instanceof JsonArray overlaySources)) return;
 
         Set<String> existingSignatures = new HashSet<>();
         for (JsonElement e : overlaySources) {
@@ -412,10 +484,15 @@ public final class MergeOperations {
         }
 
         // Take the highest pack_format
-        if (source.has("pack") && target.has("pack")) {
-            JsonObject sourcePack = source.getAsJsonObject("pack");
-            JsonObject targetPack = target.getAsJsonObject("pack");
-            boolean normalizedFormats = mergePackFormatDeclaration(sourcePack, targetPack);
+        if (!(target.get("pack") instanceof JsonObject)) target.remove("pack");
+        if (source.get("pack") instanceof JsonObject sourcePack && target.get("pack") instanceof JsonObject targetPack) {
+            boolean normalizedFormats = false;
+            try {
+                normalizedFormats = mergePackFormatDeclaration(sourcePack, targetPack);
+            } catch (RuntimeException malformed) {
+                logger.warn("Could not read the format numbers of " + sourceFile.getPath() + " or of a higher priority pack: "
+                        + malformed.getMessage());
+            }
             for (String key : sourcePack.keySet()) {
                 if (!targetPack.has(key) && !(normalizedFormats && isPackFormatField(key))) {
                     targetPack.add(key, sourcePack.get(key).deepCopy());
@@ -435,40 +512,23 @@ public final class MergeOperations {
         boolean sourceEntriesArray = sourceOverlays != null && sourceOverlays.has("entries")
                 && sourceOverlays.get("entries").isJsonArray();
 
-        if (targetOverlays != null) {
-            if (targetOverlays.has("entries")) {
-                JsonElement entries = targetOverlays.get("entries");
-                if (entries.isJsonArray()) mergedEntries.addAll(entries.getAsJsonArray());
+        // The client puts the last overlay of the list on top, so the higher priority pack's come last.
+        Set<String> targetDirs = new HashSet<>();
+        if (targetEntriesArray) {
+            for (JsonElement e : targetOverlays.getAsJsonArray("entries")) {
+                if (e.isJsonObject() && e.getAsJsonObject().get("directory") instanceof JsonPrimitive directory)
+                    targetDirs.add(directory.getAsString());
             }
         }
-        if (sourceOverlays != null) {
-            if (sourceOverlays.has("entries")) {
-                Set<String> existingDirs = new HashSet<>();
-                for (JsonElement e : mergedEntries) {
-                    if (e.isJsonObject() && e.getAsJsonObject().has("directory")) {
-                        existingDirs.add(e.getAsJsonObject().get("directory").getAsString());
-                    }
-                }
-                JsonElement sourceEntries = sourceOverlays.get("entries");
-                if (!sourceEntries.isJsonArray()) sourceEntries = null;
-                if (sourceEntries == null) {
-                    // Leave an author's non-array declaration untouched when it is the only
-                    // declaration. It cannot be combined into entries, so the source remains
-                    // responsible for repairing it.
-                } else for (JsonElement e : sourceEntries.getAsJsonArray()) {
-                    if (e.isJsonObject() && e.getAsJsonObject().has("directory")
-                            && e.getAsJsonObject().get("directory").isJsonPrimitive()
-                            && e.getAsJsonObject().getAsJsonPrimitive("directory").isString()) {
-                        String dir = e.getAsJsonObject().get("directory").getAsString();
-                        if (existingDirs.add(dir)) mergedEntries.add(e);
-                    } else {
-                        // Preserve malformed/extended entries so the source author can diagnose
-                        // them in the published pack instead of silently deleting metadata.
-                        mergedEntries.add(e);
-                    }
-                }
+        if (sourceEntriesArray) {
+            for (JsonElement e : sourceOverlays.getAsJsonArray("entries")) {
+                // Malformed/extended entries are preserved so the source author can diagnose
+                // them in the published pack instead of silently losing metadata.
+                if (!e.isJsonObject() || !(e.getAsJsonObject().get("directory") instanceof JsonPrimitive directory)
+                        || !targetDirs.contains(directory.getAsString())) mergedEntries.add(e);
             }
         }
+        if (targetEntriesArray) mergedEntries.addAll(targetOverlays.getAsJsonArray("entries"));
 
         int completedEntries = 0;
         if (mergedEntries.size() > 0 || targetEntriesArray || sourceEntriesArray) {
@@ -524,7 +584,7 @@ public final class MergeOperations {
      * clients as the entry's own bounds, so no overlay changes meaning; entries that already
      * declare formats, or whose bounds do not parse, stay exactly as their author wrote them.
      */
-    private int addLegacyFormatsRequiredByCombinedList(JsonArray entries) {
+    int addLegacyFormatsRequiredByCombinedList(JsonArray entries) {
         boolean required = false;
         for (JsonElement element : entries) {
             if (!element.isJsonObject()) continue;
@@ -571,6 +631,31 @@ public final class MergeOperations {
         }
         if (min != null) return formats == null ? min.major() : Math.min(min.major(), formats[0]);
         return formats == null ? null : formats[0];
+    }
+
+    /** The clients an overlay entry is for, by either of its two declarations, or null when neither can be read. */
+    PackFormatRange overlayClients(JsonObject entry) {
+        PackFormat min = readFormatBound(entry.get("min_format"), false);
+        PackFormat max = readFormatBound(entry.get("max_format"), true);
+        try {
+            int[] formats = parseSupportedFormatsRange(entry.get("formats"));
+            if (formats != null) {
+                PackFormat legacyMin = new PackFormat(formats[0], 0);
+                PackFormat legacyMax = new PackFormat(formats[1], Integer.MAX_VALUE);
+                if (min == null || legacyMin.compareTo(min) < 0) min = legacyMin;
+                if (max == null || legacyMax.compareTo(max) > 0) max = legacyMax;
+            }
+        } catch (RuntimeException malformed) {
+            return null;
+        }
+        return min == null || max == null ? null : new PackFormatRange(min, max);
+    }
+
+    /** Declares the clients of an overlay entry. {@code formats}, for clients before 1.21.9, is added where the whole list needs it. */
+    void declareClients(JsonObject entry, JsonElement min, PackFormat max) {
+        entry.add("min_format", min);
+        entry.add("max_format", max.toJson(true));
+        entry.remove("formats");
     }
 
     private boolean mergePackFormatDeclaration(JsonObject sourcePack, JsonObject targetPack) {
@@ -695,9 +780,10 @@ public final class MergeOperations {
         JsonElement minor = null;
         if (element.isJsonArray()) {
             JsonArray parts = element.getAsJsonArray();
-            if (parts.size() < 1 || parts.size() > 2) return null;
+            // The client reads up to 256 numbers here and uses the first two.
+            if (parts.isEmpty() || parts.size() > 256) return null;
             major = parts.get(0);
-            if (parts.size() == 2) minor = parts.get(1);
+            if (parts.size() > 1) minor = parts.get(1);
         }
         Integer majorNumber = readNonNegativeInteger(major);
         Integer minorNumber = minor == null ? (upper ? Integer.MAX_VALUE : 0) : readNonNegativeInteger(minor);
@@ -707,20 +793,32 @@ public final class MergeOperations {
     private Integer readNonNegativeInteger(JsonElement element) {
         if (!element.isJsonPrimitive() || !element.getAsJsonPrimitive().isNumber()) return null;
         try {
-            int number = element.getAsBigDecimal().intValueExact();
-            return number >= 0 ? number : null;
-        } catch (ArithmeticException | NumberFormatException malformed) {
+            // The client cuts off what follows the decimal point.
+            java.math.BigDecimal number = element.getAsBigDecimal();
+            return number.signum() < 0 || number.compareTo(java.math.BigDecimal.valueOf(Integer.MAX_VALUE)) > 0
+                    ? null : number.intValue();
+        } catch (NumberFormatException malformed) {
             return null;
         }
     }
 
-    private record PackFormatRange(PackFormat min, PackFormat max) { }
+    record PackFormatRange(PackFormat min, PackFormat max) { }
 
-    private record PackFormat(int major, int minor) implements Comparable<PackFormat> {
+    record PackFormat(int major, int minor) implements Comparable<PackFormat> {
         @Override
         public int compareTo(PackFormat other) {
             int majorOrder = Integer.compare(major, other.major);
             return majorOrder != 0 ? majorOrder : Integer.compare(minor, other.minor);
+        }
+
+        /** The next higher one. There is none after the very last, which stands for "no upper limit". */
+        PackFormat next() {
+            if (major == Integer.MAX_VALUE) return new PackFormat(major, Integer.MAX_VALUE);
+            return minor == Integer.MAX_VALUE ? new PackFormat(major + 1, 0) : new PackFormat(major, minor + 1);
+        }
+
+        PackFormat previous() {
+            return minor == 0 ? new PackFormat(major - 1, Integer.MAX_VALUE) : new PackFormat(major, minor - 1);
         }
 
         JsonElement toJson(boolean upper) {
@@ -790,7 +888,129 @@ public final class MergeOperations {
         }
     }
 
-    private String readOverlayDirectory(JsonObject entry) {
+    /**
+     * Minecraft refuses a whole pack over one overlay entry it cannot read, or over a feature it does not
+     * know. In the merged pack that would take the content of every plugin from every player, so a pack with
+     * such an entry goes without its overlays. Features are only switched on by data packs.
+     */
+    void leaveOutWhatTheClientRefuses(File packRoot, String packName) throws IOException {
+        File packMcmeta = new File(packRoot, "pack.mcmeta");
+        JsonObject content = packMcmeta.isFile() ? readJsonFile(packMcmeta) : null;
+        if (content == null) return;
+        boolean changed = content.remove("features") != null;
+        JsonElement unreadable = content.has("overlays") ? unreadableOverlay(content.get("overlays")) : null;
+        if (unreadable != null) {
+            logger.warn("Resource pack " + packName + " is merged without its overlays. Minecraft refuses a pack that has"
+                    + " this in the overlays of its pack.mcmeta: " + unreadable);
+            content.remove("overlays");
+            changed = true;
+        }
+        if (changed) writeJsonAtomically(packMcmeta, content);
+        settleOverlayFormats(packRoot);
+    }
+
+    private JsonElement unreadableOverlay(JsonElement section) {
+        if (!(section instanceof JsonObject overlays) || !(overlays.get("entries") instanceof JsonArray entries)) return section;
+        for (JsonElement entry : entries) if (!isReadableOverlay(entry)) return entry;
+        return null;
+    }
+
+    private boolean isReadableOverlay(JsonElement element) {
+        if (!(element instanceof JsonObject entry) || !(entry.get("directory") instanceof JsonPrimitive directory)
+                || !directory.isString() || !directory.getAsString().matches("[-_a-zA-Z0-9.]+")) return false;
+        // Without any format the client passes the entry over.
+        if (!declares(entry, "min_format") && !declares(entry, "max_format") && !declares(entry, "formats")) return true;
+        if (declares(entry, "min_format") && readFormatBound(entry.get("min_format"), false) == null
+                || declares(entry, "max_format") && readFormatBound(entry.get("max_format"), true) == null
+                || declares(entry, "formats") && readFormats(entry) == null) return false;
+        PackFormatRange range = declaredRange(entry);
+        return range != null && range.min().compareTo(range.max()) <= 0;
+    }
+
+    private static boolean declares(JsonObject entry, String field) {
+        return entry.has(field) && !entry.get(field).isJsonNull();
+    }
+
+    /** The first and last format of {@code formats} in any of its three forms, or null when it is absent or unreadable. */
+    private int[] readFormats(JsonObject entry) {
+        if (!declares(entry, "formats")) return null;
+        JsonElement first = entry.get("formats");
+        JsonElement last = first;
+        if (first instanceof JsonArray list) {
+            if (list.size() != 2) return null;
+            first = list.get(0);
+            last = list.get(1);
+        } else if (first instanceof JsonObject range) {
+            last = range.get("max_inclusive");
+            first = range.get("min_inclusive");
+        }
+        if (first == null || last == null) return null;
+        Integer from = readNonNegativeInteger(first);
+        Integer to = readNonNegativeInteger(last);
+        return from == null || to == null || from > to ? null : new int[]{from, to};
+    }
+
+    /** What the author meant: the new fields where they are given, the old one for the rest. */
+    private PackFormatRange declaredRange(JsonObject entry) {
+        PackFormat min = declares(entry, "min_format") ? readFormatBound(entry.get("min_format"), false) : null;
+        PackFormat max = declares(entry, "max_format") ? readFormatBound(entry.get("max_format"), true) : null;
+        int[] formats = readFormats(entry);
+        if (min == null && formats != null) min = new PackFormat(formats[0], 0);
+        if (max == null && formats != null) max = new PackFormat(formats[1], Integer.MAX_VALUE);
+        return min == null || max == null ? null : new PackFormatRange(min, max);
+    }
+
+    /**
+     * Minecraft judges the formats of all overlay entries together, and refuses the pack when they do not add
+     * up: an old field that ends after 64 without the new ones, two fields that disagree, or the old field
+     * where no overlay is for a client that reads it. Entries it objects to get the same range in the form it
+     * accepts. All others stay as their author wrote them.
+     */
+    void settleOverlayFormats(File packRoot) {
+        File packMcmeta = new File(packRoot, "pack.mcmeta");
+        JsonObject content = packMcmeta.isFile() ? readJsonFile(packMcmeta) : null;
+        if (content == null || !(content.get("overlays") instanceof JsonObject overlays)
+                || !(overlays.get("entries") instanceof JsonArray entries)) return;
+        boolean oldClients = false;
+        for (JsonElement element : entries) {
+            Integer first = element instanceof JsonObject entry ? effectiveOverlayMinMajor(entry) : null;
+            oldClients |= first != null && first <= LAST_PRE_MINOR_CLIENT_PACK_FORMAT;
+        }
+        boolean changed = false;
+        for (JsonElement element : entries) {
+            if (!(element instanceof JsonObject entry) || isAcceptedRange(entry, oldClients)) continue;
+            PackFormatRange range = declaredRange(entry);
+            if (range == null) continue;
+            declareClients(entry, range.min().toJson(false), range.max());
+            int first = range.min().major();
+            int last = range.max().major();
+            if (oldClients) {
+                JsonObject formats = new JsonObject();
+                formats.addProperty("min_inclusive", first);
+                formats.addProperty("max_inclusive", first <= LAST_PRE_MINOR_CLIENT_PACK_FORMAT
+                        ? Math.min(last, LAST_PRE_MINOR_CLIENT_PACK_FORMAT) : last);
+                entry.add("formats", formats);
+            }
+            changed = true;
+        }
+        if (changed) writeJsonAtomically(packMcmeta, content);
+    }
+
+    /** Minecraft's own rule. {@code oldClients} is whether any entry of the list is for format 64 or lower. */
+    private boolean isAcceptedRange(JsonObject entry, boolean oldClients) {
+        boolean min = declares(entry, "min_format");
+        int[] formats = readFormats(entry);
+        if (!min && !declares(entry, "max_format") && formats == null) return true;
+        if (min != declares(entry, "max_format") || oldClients && formats == null) return false;
+        if (!min) return formats[1] <= LAST_PRE_MINOR_CLIENT_PACK_FORMAT;
+        PackFormatRange range = declaredRange(entry);
+        if (range == null) return false;
+        if (range.min().major() > LAST_PRE_MINOR_CLIENT_PACK_FORMAT && !oldClients) return formats == null;
+        return formats != null && formats[0] == range.min().major()
+                && (formats[1] == range.max().major() || formats[1] == LAST_PRE_MINOR_CLIENT_PACK_FORMAT);
+    }
+
+    String readOverlayDirectory(JsonObject entry) {
         if (!entry.has("directory")) return null;
         JsonElement directory = entry.get("directory");
         if (!directory.isJsonPrimitive() || !directory.getAsJsonPrimitive().isString()) return null;
@@ -807,7 +1027,7 @@ public final class MergeOperations {
     }
 
     private boolean isLegacyItemModel(File file) {
-        return file.getPath().replace("\\", "/").contains("/minecraft/models/item/");
+        return pathInPack(file).contains("/minecraft/models/item/");
     }
 
     private JsonObject mergeLegacyItemModelOverrides(JsonObject source, JsonObject target) {
@@ -817,21 +1037,18 @@ public final class MergeOperations {
 
         JsonObject merged = target.deepCopy();
         JsonArray mergedOverrides = new JsonArray();
-        Set<String> existingKeys = new HashSet<>();
+        JsonArray targetOverrides = target.get("overrides") instanceof JsonArray own ? own : new JsonArray();
+        Set<String> targetKeys = new HashSet<>();
+        for (JsonElement element : targetOverrides) targetKeys.add(legacyOverrideKey(element));
 
-        if (target.has("overrides") && target.get("overrides").isJsonArray()) {
-            for (JsonElement element : target.getAsJsonArray("overrides")) {
-                mergedOverrides.add(element);
-                existingKeys.add(legacyOverrideKey(element));
-            }
-        }
-
+        // The last override that matches wins, so the higher priority pack's come after the others.
         for (JsonElement element : source.getAsJsonArray("overrides")) {
-            String key = legacyOverrideKey(element);
-            if (existingKeys.add(key)) {
+            // An item can have several overrides for one number, such as a bow's pulling states.
+            if (!targetKeys.contains(legacyOverrideKey(element))) {
                 mergedOverrides.add(element);
             }
         }
+        mergedOverrides.addAll(targetOverrides);
 
         if (mergedOverrides.size() > 0) {
             merged.add("overrides", mergedOverrides);
@@ -854,7 +1071,7 @@ public final class MergeOperations {
     }
 
     private boolean isItemsFile(File file) {
-        String path = file.getPath().replace("\\", "/");
+        String path = pathInPack(file);
         return path.contains("/items/") && !path.contains("/models/item/");
     }
 
@@ -882,142 +1099,20 @@ public final class MergeOperations {
                     .getAsJsonObject("predicate")
                     .get("custom_model_data").getAsInt();
         } catch (Exception e) {
-            return Integer.MAX_VALUE;
+            return Integer.MIN_VALUE;
         }
     }
 
+    /** The higher priority pack wins every setting that both packs have. Null when the looks of both are too many. */
     private JsonObject mergeItemsModels(JsonObject source, JsonObject target) {
-        // Items definitions (assets/<ns>/items/*.json, 1.21.4+) are only safely
-        // mergeable when both files have a `model` block of the SAME dispatch
-        // type (range_dispatch or select) with the same property. Those have a
-        // documented "entries/cases" array semantics that can combine across packs.
-        //
-        // Every other shape — plain `model`, `composite`, `bundle/selected_item`,
-        // `special`, `empty`, or two dispatch types that don't match — is NOT
-        // safely mergeable. Falling through to a generic deep-merge would:
-        //   - concatenate `transformation.translation/scale/rotation` (fixed-length
-        //     numeric arrays) into invalid 6-element arrays,
-        //   - concatenate `tints` RGB triplets into double-length nonsense,
-        //   - concatenate `composite.models` arrays, stacking layers from the
-        //     lower-priority pack on top of the higher one (wrong render order).
-        // In all those cases the higher-priority pack wins atomically — the same
-        // policy vanilla itself uses for stacked-pack collisions.
-
-        if (!source.has("model") || !target.has("model")) {
-            return target;
-        }
-
-        JsonObject sourceModel = source.getAsJsonObject("model");
-        JsonObject targetModel = target.getAsJsonObject("model");
-
-        String sourceType = sourceModel.has("type") ? sourceModel.get("type").getAsString().replace("minecraft:", "") : "";
-        String targetType = targetModel.has("type") ? targetModel.get("type").getAsString().replace("minecraft:", "") : "";
-
-        if (sourceType.equals("range_dispatch") && targetType.equals("range_dispatch")) {
-            String sourceProp = sourceModel.has("property") ? sourceModel.get("property").getAsString() : "";
-            String targetProp = targetModel.has("property") ? targetModel.get("property").getAsString() : "";
-            if (!sourceProp.equals(targetProp)) return target;
-            mergeRangeDispatchEntries(sourceModel, targetModel);
-            target.add("model", targetModel);
-            copyNonModelKeys(source, target);
-            return target;
-        }
-
-        if (sourceType.equals("select") && targetType.equals("select")) {
-            String sourceProp = sourceModel.has("property") ? sourceModel.get("property").getAsString() : "";
-            String targetProp = targetModel.has("property") ? targetModel.get("property").getAsString() : "";
-            if (sourceProp.equals(targetProp) && sameSelectDispatch(sourceModel, targetModel)) {
-                mergeSelectCases(sourceModel, targetModel);
-                target.add("model", targetModel);
-                copyNonModelKeys(source, target);
-                return target;
-            }
-        }
-
-        // Incompatible types or non-dispatch model: higher priority (target) wins atomically.
+        if (!source.has("model") || !target.has("model")) return target;
+        JsonObject before = target.deepCopy();
+        JsonObject model = ItemLooks.merge(target.getAsJsonObject("model"), source.getAsJsonObject("model"));
+        if (model == null) return null;
+        target.add("model", model);
+        if (target.equals(before)) return target;
+        for (String key : source.keySet()) if (!target.has(key)) target.add(key, source.get(key));
         return target;
-    }
-
-    /**
-     * Copies every top-level key except {@code model} from {@code source} into
-     * {@code target} when the target doesn't already define it (higher priority
-     * wins on conflicts).
-     */
-    private void copyNonModelKeys(JsonObject source, JsonObject target) {
-        for (String key : source.keySet()) {
-            if (!key.equals("model") && !target.has(key)) {
-                target.add(key, source.get(key));
-            }
-        }
-    }
-
-    private void mergeRangeDispatchEntries(JsonObject sourceModel, JsonObject targetModel) {
-        JsonArray sourceEntries = sourceModel.has("entries") ? sourceModel.getAsJsonArray("entries") : new JsonArray();
-        JsonArray targetEntries = targetModel.has("entries") ? targetModel.getAsJsonArray("entries") : new JsonArray();
-
-        // Collect all entries, target (higher priority) wins on threshold conflicts
-        Map<Double, JsonElement> entryMap = new LinkedHashMap<>();
-        for (JsonElement e : sourceEntries) {
-            double threshold = e.getAsJsonObject().has("threshold")
-                    ? e.getAsJsonObject().get("threshold").getAsDouble() : 0;
-            entryMap.put(threshold, e);
-        }
-        for (JsonElement e : targetEntries) {
-            double threshold = e.getAsJsonObject().has("threshold")
-                    ? e.getAsJsonObject().get("threshold").getAsDouble() : 0;
-            entryMap.put(threshold, e);
-        }
-
-        List<Map.Entry<Double, JsonElement>> sorted = new ArrayList<>(entryMap.entrySet());
-        sorted.sort(Comparator.comparingDouble(Map.Entry::getKey));
-
-        JsonArray merged = new JsonArray();
-        for (Map.Entry<Double, JsonElement> entry : sorted) {
-            merged.add(entry.getValue());
-        }
-
-        targetModel.add("entries", merged);
-    }
-
-    private void mergeSelectCases(JsonObject sourceModel, JsonObject targetModel) {
-        JsonArray sourceCases = sourceModel.has("cases") ? sourceModel.getAsJsonArray("cases") : new JsonArray();
-        JsonArray targetCases = targetModel.has("cases") ? targetModel.getAsJsonArray("cases") : new JsonArray();
-
-        Map<String, JsonElement> caseMap = new LinkedHashMap<>();
-        addSelectCases(caseMap, sourceCases);
-        addSelectCases(caseMap, targetCases);
-
-        JsonArray merged = new JsonArray();
-        for (JsonElement e : caseMap.values()) {
-            merged.add(e);
-        }
-
-        targetModel.add("cases", merged);
-    }
-
-    private static boolean sameSelectDispatch(JsonObject source, JsonObject target) {
-        JsonObject sourceParameters = source.deepCopy();
-        JsonObject targetParameters = target.deepCopy();
-        for (String key : List.of("type", "cases", "fallback")) {
-            sourceParameters.remove(key);
-            targetParameters.remove(key);
-        }
-        return sourceParameters.equals(targetParameters);
-    }
-
-    private static void addSelectCases(Map<String, JsonElement> cases, JsonArray input) {
-        for (JsonElement element : input) {
-            JsonObject definition = element.getAsJsonObject();
-            JsonElement when = definition.get("when");
-            if (when == null) continue;
-            Iterable<JsonElement> values = when.isJsonArray() ? when.getAsJsonArray() : List.of(when);
-            for (JsonElement value : values) {
-                if (!value.isJsonPrimitive()) continue;
-                JsonObject scalarCase = definition.deepCopy();
-                scalarCase.add("when", value);
-                cases.put(value.getAsString(), scalarCase);
-            }
-        }
     }
 
     private JsonObject mergeSoundsJson(JsonObject source, JsonObject target) {
@@ -1066,6 +1161,10 @@ public final class MergeOperations {
                             mergedEvent.add(prop, targetObj.get(prop));
                         }
                     }
+
+                    // The source replaces the vanilla event; an addition on top of it does not undo that.
+                    if (sourceObj.has("replace") && sourceObj.get("replace").getAsBoolean())
+                        mergedEvent.addProperty("replace", true);
 
                     merged.add(key, mergedEvent);
                 }

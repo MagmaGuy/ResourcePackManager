@@ -1,6 +1,7 @@
 package com.magmaguy.resourcepackmanager.proxy;
 
 import com.magmaguy.resourcepackmanager.http.NetworkKeyResolver;
+import com.magmaguy.resourcepackmanager.http.SecretFile;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -98,7 +99,11 @@ public final class NetworkKeyAuthority {
         Path keyFile = dataDir.resolve(KEY_FILENAME);
 
         KeyState existing = readKey(keyFile);
-        if (existing.key() != null) return new Resolution(existing.key(), Source.PERSISTED, true, null);
+        if (existing.key() != null) {
+            // New ones are made for the server's own account only. Earlier versions left them open.
+            if (SecretFile.isUntouched(keyFile)) SecretFile.keepToOwner(keyFile);
+            return new Resolution(existing.key(), Source.PERSISTED, true, null);
+        }
 
         String seeded = floodgateKeyPem == null
                 ? null

@@ -134,8 +134,9 @@ public final class GenericJavaScanner {
                     JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
                     out.add(new ItemsDefinition(namespace, fullRel, entry, root));
                 } catch (Exception e) {
-                    throw new IOException("Failed to parse items definition "
-                            + entry.getPath(), e);
+                    // Java players lose this one item, so Bedrock players must not lose every other one.
+                    BedrockLog.warn("[BedrockConverter] Left out " + entry.getPath()
+                            + ", which is not a readable items definition: " + e.getMessage());
                 }
             }
         }
@@ -199,8 +200,8 @@ public final class GenericJavaScanner {
                         out,
                         cancellationRequested);
             } catch (Exception e) {
-                throw new IOException("Failed to parse legacy item model overrides "
-                        + file.getPath(), e);
+                BedrockLog.warn("[BedrockConverter] Left out the custom model data overrides of " + file.getPath()
+                        + ", which is not a readable model: " + e.getMessage());
             }
         }
     }
@@ -208,6 +209,15 @@ public final class GenericJavaScanner {
     private static void scanLegacyOverridesFile(File file, String baseItem, JsonArray overrides,
                                                 List<ItemsDefinition> out,
                                                 BooleanSupplier cancellationRequested) {
+        // One number can have several states, such as a bow at rest and drawn. Geyser's legacy mapping knows only
+        // the number, so the item is shown at rest: the override without other predicates, else the first.
+        Set<Double> atRest = new HashSet<>();
+        for (JsonElement element : overrides) {
+            if (element.isJsonObject() && element.getAsJsonObject().get("predicate") instanceof JsonObject predicate
+                    && predicate.size() == 1 && isNumericPrimitive(predicate.get("custom_model_data")))
+                atRest.add(predicate.get("custom_model_data").getAsDouble());
+        }
+        Set<Double> withOtherStates = new HashSet<>();
         for (JsonElement overrideElement : overrides) {
             if (isCancelled(cancellationRequested)) return;
             if (!overrideElement.isJsonObject()) continue;
@@ -217,6 +227,8 @@ public final class GenericJavaScanner {
 
             JsonElement customModelData = override.getAsJsonObject("predicate").get("custom_model_data");
             if (!isNumericPrimitive(customModelData)) continue;
+            if (override.getAsJsonObject("predicate").size() > 1 && (atRest.contains(customModelData.getAsDouble())
+                    || !withOtherStates.add(customModelData.getAsDouble()))) continue;
 
             String modelRef = normalizeReference(override.get("model").getAsString());
             ItemsDefinition def = synthesizeLegacyDefinition(file, baseItem, modelRef, customModelData);

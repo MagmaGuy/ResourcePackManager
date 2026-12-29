@@ -66,6 +66,8 @@ public final class JavaPackDelivery {
     private static final long MAX_BACKOFF_MILLIS = 60_000L;
     private static final long PRIMARY_RECHECK_MILLIS = 15L * 60L * 1000L;
     private static final long PRIMARY_RETRY_MILLIS = 2L * 60L * 1000L;
+    /** How long a confirmed port stays offered while it cannot be checked again. */
+    private static final long PRIMARY_TRUST_MILLIS = 6L * 60L * 60L * 1000L;
     private static final long MAX_FETCH_MILLIS = 10L * 60L * 1000L;
     private static final String PACK_ROUTE = "/rspm.zip";
     static final String PROXY_PROTOCOL_DETAIL = "not checked directly: this proxy's port only accepts connections"
@@ -334,11 +336,13 @@ public final class JavaPackDelivery {
     private void clearStore() {
         File[] directories = storeDir.listFiles(File::isDirectory);
         if (directories == null) return;
-        for (File directory : directories) {
-            File[] files = directory.listFiles((dir, name) -> name.endsWith(".zip") || name.endsWith(".part"));
-            if (files == null) continue;
-            for (File file : files) deleteQuietly(file);
-        }
+        for (File directory : directories) deleteCopies(directory);
+    }
+
+    private static void deleteCopies(File directory) {
+        File[] files = directory.listFiles((dir, name) -> name.endsWith(".zip") || name.endsWith(".part"));
+        if (files == null) return;
+        for (File file : files) deleteQuietly(file);
     }
 
     /** Starts checking the address a player's client says it connected to. Never blocks. */
@@ -407,7 +411,11 @@ public final class JavaPackDelivery {
                 state.name = backend.name();
                 fetch(backend, state, key);
             }
-            backends.keySet().removeIf(name -> !live.contains(name));
+            for (String gone : List.copyOf(backends.keySet())) {
+                if (live.contains(gone)) continue;
+                backends.remove(gone);
+                deleteCopies(new File(storeDir, gone));
+            }
             republish();
             if (outsideChecks && listenerHooked && System.currentTimeMillis() >= nextPublicCheckMillis) checkPublicAddress();
         } catch (RuntimeException failure) {
@@ -663,6 +671,7 @@ public final class JavaPackDelivery {
             ip = Optional.empty();
         }
         if (ip.isEmpty()) {
+            if (stillConfirmed(publicBase)) return;
             publicBase = null;
             publicCheck = new RouteVerifier.Result(RouteVerifier.Outcome.UNKNOWN,
                     "this proxy's public IP could not be detected", System.currentTimeMillis());
@@ -678,6 +687,7 @@ public final class JavaPackDelivery {
             // The proxy reloaded while the check ran; the next poll checks again under the new settings.
             // A reload counted after this stores nothing of its own, then brings the next check forward.
             if (reloads.get() != startedIn) return;
+            if (result.outcome() == RouteVerifier.Outcome.UNKNOWN && stillConfirmed(base)) return;
             previous = publicCheck;
             publicBase = base;
             publicCheck = result;
@@ -693,6 +703,18 @@ public final class JavaPackDelivery {
                         + ". Players are still served on an address confirmed for them, or by their backend's route.");
             }
         }
+    }
+
+    /**
+     * Whether the last check that ran confirmed this address and is recent enough to go by. A check
+     * that could not run says nothing against it, and withdrawing it would cost players who have no
+     * other route their pack whenever the outside checker is away for a moment.
+     */
+    private boolean stillConfirmed(String base) {
+        RouteVerifier.Result check = publicCheck;
+        return base != null && base.equals(publicBase) && check != null
+                && check.outcome() == RouteVerifier.Outcome.VERIFIED
+                && System.currentTimeMillis() - check.atMillis() < PRIMARY_TRUST_MILLIS;
     }
 
     private List<String> confirmedAuthorities() {

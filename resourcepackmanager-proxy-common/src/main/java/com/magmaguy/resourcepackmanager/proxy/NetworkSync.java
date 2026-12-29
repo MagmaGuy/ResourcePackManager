@@ -4,10 +4,12 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.magmaguy.resourcepackmanager.bridge.UniversalPluginJarInspector;
 import com.magmaguy.resourcepackmanager.http.ExecutableUpdateProof;
+import com.magmaguy.resourcepackmanager.http.ConnectionTrouble;
 import com.magmaguy.resourcepackmanager.http.MagmaguyRspClient;
 import com.magmaguy.resourcepackmanager.http.NetworkAccessToken;
 import com.magmaguy.resourcepackmanager.http.NetworkKeyResolver;
 import com.magmaguy.resourcepackmanager.http.PackHttpServer;
+import com.magmaguy.resourcepackmanager.http.gameport.LinkCheck;
 import com.magmaguy.resourcepackmanager.mixer.bedrock.BedrockMappingsMerger;
 import com.magmaguy.resourcepackmanager.mixer.bedrock.BedrockPackMerger;
 import com.magmaguy.resourcepackmanager.mixer.engine.MixerLogger;
@@ -143,6 +145,8 @@ public final class NetworkSync {
 
     /** Per-backend HTTP timeout. Tight enough that a dead backend doesn't stall a poll. */
     private static final Duration PER_BACKEND_TIMEOUT = Duration.ofSeconds(5);
+    /** How long a server may send nothing in the middle of an answer before the request ends. */
+    private static final Duration MAX_SILENCE = Duration.ofSeconds(60);
 
     /** Far above any pack a client accepts; only keeps an endless answer from filling the disk. */
     private static final long MAX_PACK_ANSWER_BYTES = 1024L * 1024L * 1024L;
@@ -152,6 +156,7 @@ public final class NetworkSync {
      * another 30s HTTP timeout. Direct backend polling still runs every cycle; only
      * the fallback relay list call is backed off.
      */
+    private static final String DIRECT_INBOX_QUARANTINE_NAME = "direct-inbox-quarantine";
     private static final Duration RELAY_LIST_FAILURE_BACKOFF = Duration.ofMinutes(2);
 
     /** Lightweight endpoint-registry lookup backoff. Keeps hoster blips from stalling every poll. */
@@ -224,10 +229,20 @@ public final class NetworkSync {
     private volatile ProxySchedulerAdapter.Cancellable pollTask;
     private volatile MergedPack current;
     private final AtomicBoolean pollInProgress = new AtomicBoolean(false);
+    private final NetworkLinkConfirmation linkConfirmation;
+    private final ConnectionTrouble relayTrouble;
     private final AtomicLong lifecycleGeneration = new AtomicLong();
     private final Object pollCompletionMonitor = new Object();
     private volatile boolean stopped = false;
     private volatile boolean overlapWarningFired = false;
+    /** Servers whose last answer was that they have no Bedrock pack. One that is down has not changed its mind. */
+    private final Set<String> withoutBedrockPack = new HashSet<>();
+    /** Since when every server that could have a Bedrock pack has said that it has none; 0 while one has not. */
+    private volatile long noBedrockPackSinceNanos;
+    /** A server that is starting has no pack yet either. */
+    private static final long NO_PACK_IS_FINAL_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
+    /** What was already said about servers whose pack ports cannot be told apart. */
+    private final Set<String> reportedServersOnOnePort = new HashSet<>();
 
     /** Set of file SHA-1s under inbox/ at the end of the previous poll cycle. */
     private Set<String> lastInboxHashes = new TreeSet<>();
@@ -358,6 +373,9 @@ public final class NetworkSync {
 
         this.inboxRoot = new File(workingDir, "inbox");
         this.relayInboxRoot = new File(workingDir, "relay-inbox");
+        this.linkConfirmation = new NetworkLinkConfirmation(logger, networkKey, LinkCheck::ask);
+        this.relayTrouble = new ConnectionTrouble("Bedrock players keep the last packs of the servers whose pack port this"
+                + " proxy cannot open. /rspm status names those servers.", logger::warn, logger::info);
         this.mergedDir = new File(workingDir, "merged");
         this.mergedBedrockZip = new File(mergedDir, MERGED_BEDROCK_ZIP_NAME);
         this.mergedMappings = new File(mergedDir, MERGED_MAPPINGS_NAME);
@@ -421,6 +439,7 @@ public final class NetworkSync {
      */
     public void start(long initialDelayMillis, long intervalMillis) {
         if (pollTask != null) return;
+        deleteSetAsideCaches();
         stopped = false;
         participation.start();
         lifecycleGeneration.incrementAndGet();
@@ -429,6 +448,18 @@ public final class NetworkSync {
                 ? " - endpoint announcements preferred, fallback HTTP port = mcPort + offset)"
                 : " - registry off, HTTP port = mcPort + offset)"));
         pollTask = scheduler.scheduleRepeating(this::pollOnce, initialDelayMillis, intervalMillis);
+    }
+
+    /** Copies set aside when a server's identity changed. Nothing reads them, and each is a whole pack. */
+    private void deleteSetAsideCaches() {
+        Path root = workingDir.toPath().toAbsolutePath().normalize();
+        Path setAside = root.resolve(DIRECT_INBOX_QUARANTINE_NAME);
+        if (!Files.isDirectory(setAside, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        try {
+            deleteDirectoryTreeUnder(root, setAside);
+        } catch (IOException ignored) {
+            // Tried again at the next start.
+        }
     }
 
     /** Cancel the polling loop. Called on proxy shutdown. */
@@ -551,7 +582,14 @@ public final class NetworkSync {
 
             refreshAnnouncedEndpoints(pollGeneration);
             if (!isActive(pollGeneration)) return;
+            reportServersThatCannotBeToldApart(backends);
             refreshParticipation(backends);
+            Set<String> ambiguousBackendIds = ambiguousBackendIds(backends);
+            linkConfirmation.poll(backends, participation::isLookedAt, this::sawTheKeyOnItsPackPort,
+                    backend -> {
+                        String listed = resolveBackendHttpEndpoint(backend, networkHttpOffset, announcedEndpoints).backendId();
+                        return listed != null && !ambiguousBackendIds.contains(listed);
+                    }, Instant.now());
 
             // Step 1: fetch per backend. Prefer the backend's own endpoint
             // announcement (it knows the HTTP port it actually bound), then
@@ -572,7 +610,8 @@ public final class NetworkSync {
                 File backendInbox = new File(inboxRoot, sanitized);
                 //noinspection ResultOfMethodCallIgnored
                 backendInbox.mkdirs();
-                if (endpoint.backendId() != null && !endpoint.backendId().isBlank()) {
+                if (endpoint.backendId() != null && !endpoint.backendId().isBlank()
+                        && !ambiguousBackendIds.contains(endpoint.backendId())) {
                     try {
                         if (ensureDirectBackendProvenance(
                                 backendInbox, endpoint.backendId())) {
@@ -590,6 +629,7 @@ public final class NetworkSync {
                     }
                 }
                 fetchDirectArtifactSet(b, endpoint, backendInbox, pollGeneration);
+                rememberBedrockAnswer(sanitized);
                 if (onPluginUpdateCandidate != null
                         && networkKey != null && !networkKey.isBlank()
                         && shouldAttemptExecutableUpdate(sanitized, Instant.now())) {
@@ -640,13 +680,18 @@ public final class NetworkSync {
                     boolean packAuthoritativelyAbsent = z != null
                             && z.kind() == FetchOutcome.Kind.NOT_FOUND_404;
                     if (!packAuthoritativelyAbsent
-                            && endpoint.backendId() != null && !endpoint.backendId().isBlank()) {
+                            && endpoint.backendId() != null && !endpoint.backendId().isBlank()
+                            // Without knowing whose relay files these are, they only stand in when
+                            // nothing was ever copied from any server they can belong to.
+                            && (!ambiguousBackendIds.contains(endpoint.backendId())
+                            || !hasDirectCopy(endpoint.backendId(), backends))) {
                         correlatedHardFailures.put(sanitized, endpoint.backendId());
                     }
                 }
             }
 
             reportParticipantFailures(backends);
+            noteWhetherAnyServerHasABedrockPack(backends);
 
             // Step 1.5: relay fallback. If direct fetch failed hard for at
             // least one backend AND we have a network key, ask the magmaguy.com
@@ -763,6 +808,62 @@ public final class NetworkSync {
         return !stopped && lifecycleGeneration.get() == generation;
     }
 
+    /** Whether the files of any listed server that this identity fits were copied from the server itself. */
+    private boolean hasDirectCopy(String backendId, List<BackendListProvider.Backend> backends) {
+        for (BackendListProvider.Backend backend : backends) {
+            if (backendId.equals(resolveBackendHttpEndpoint(backend, networkHttpOffset, announcedEndpoints).backendId())
+                    && isCommittedArtifactSet(new File(inboxRoot, sanitizeBackendName(backend.name())))) return true;
+        }
+        return false;
+    }
+
+    private void rememberBedrockAnswer(String sanitizedBackend) {
+        FetchOutcome answer = lastFetchOutcomes.get(sanitizedBackend + ":" + PackHttpServer.BEDROCK_PACK_PATH);
+        if (answer == null) return;
+        if (answer.kind() == FetchOutcome.Kind.NOT_FOUND_404) withoutBedrockPack.add(sanitizedBackend);
+        else if (answer.kind() == FetchOutcome.Kind.OK_200 || answer.kind() == FetchOutcome.Kind.NOT_MODIFIED_304)
+            withoutBedrockPack.remove(sanitizedBackend);
+    }
+
+    private void noteWhetherAnyServerHasABedrockPack(List<BackendListProvider.Backend> backends) {
+        boolean anyAnswered = false;
+        boolean none = true;
+        for (BackendListProvider.Backend backend : backends) {
+            if (participation.isParticipant(backend.name())) {
+                anyAnswered = true;
+                none &= withoutBedrockPack.contains(sanitizeBackendName(backend.name()));
+            } else {
+                none &= participation.isLookedAt(backend.name());
+            }
+        }
+        if (!none || !anyAnswered) noBedrockPackSinceNanos = 0L;
+        else if (noBedrockPackSinceNanos == 0L) noBedrockPackSinceNanos = Math.max(1L, System.nanoTime());
+    }
+
+    /**
+     * Whether Bedrock players rightly get no pack: every server that runs the plugin has said for a minute that
+     * it has none, and every other listed server was looked at.
+     */
+    public boolean knowsThatNoServerHasABedrockPack() {
+        long since = noBedrockPackSinceNanos;
+        return since != 0L && current == null && System.nanoTime() - since >= NO_PACK_IS_FINAL_NANOS;
+    }
+
+    /**
+     * Announced identities that fit more than one listed server. Containers often all use the same
+     * Minecraft port, and while only one of them is announced its port fits every one of them. Such
+     * an identity says nothing about whose files a server's directory holds.
+     */
+    private Set<String> ambiguousBackendIds(List<BackendListProvider.Backend> backends) {
+        Set<String> seen = new HashSet<>();
+        Set<String> ambiguous = new HashSet<>();
+        for (BackendListProvider.Backend backend : backends) {
+            String backendId = resolveBackendHttpEndpoint(backend, networkHttpOffset, announcedEndpoints).backendId();
+            if (backendId != null && !seen.add(backendId)) ambiguous.add(backendId);
+        }
+        return ambiguous;
+    }
+
     private void refreshParticipation(List<BackendListProvider.Backend> backends) {
         Map<String, BackendParticipation.Endpoint> endpoints = new LinkedHashMap<>();
         Set<String> known = new HashSet<>();
@@ -782,6 +883,19 @@ public final class NetworkSync {
             }
         }
         participation.refresh(endpoints, known, Instant.now());
+    }
+
+    /** A player has just brought the unsigned key to a server; see {@link NetworkLinkConfirmation#keySent}. */
+    public void unsignedKeySent(String backendName, java.net.InetAddress from) {
+        linkConfirmation.keySent(backendName, from);
+    }
+
+    /** Whether the server accepted the token made from the key, whether or not it had a plugin file to give. */
+    private boolean sawTheKeyOnItsPackPort(String backendName) {
+        FetchOutcome answer = lastFetchOutcomes.get(
+                sanitizeBackendName(backendName) + ":" + PackHttpServer.EXECUTABLE_UPDATE_PATH);
+        return answer != null && (answer.kind() == FetchOutcome.Kind.OK_200
+                || answer.kind() == FetchOutcome.Kind.NOT_MODIFIED_304 || answer.kind() == FetchOutcome.Kind.NOT_FOUND_404);
     }
 
     private void reportParticipantFailures(List<BackendListProvider.Backend> backends) {
@@ -1077,7 +1191,8 @@ public final class NetworkSync {
                             now));
         } catch (IOException e) {
             if (!isActive(pollGeneration)) return;
-            nextEndpointListAttemptAt = now.plus(ENDPOINT_LIST_FAILURE_BACKOFF);
+            // Counted from here: a request that found no answer can have taken longer than the wait.
+            nextEndpointListAttemptAt = Instant.now().plus(ENDPOINT_LIST_FAILURE_BACKOFF);
             lastFetchOutcomes.put("endpoint-registry:list",
                     new FetchOutcome(FetchOutcome.Kind.CONNECT_FAILED, 0,
                             e.getClass().getSimpleName()
@@ -1131,6 +1246,7 @@ public final class NetworkSync {
             entries = rc.listBedrockRelay(networkKey);
             if (!isActive(pollGeneration)) return RelayFetchResult.unavailable();
             nextRelayListAttemptAt = Instant.EPOCH;
+            relayTrouble.worked();
             lastFetchOutcomes.put("relay-magmaguy.com:list",
                     new FetchOutcome(FetchOutcome.Kind.OK_200, 200,
                             "relay list returned " + entries.size() + " entr"
@@ -1138,13 +1254,13 @@ public final class NetworkSync {
                             now));
         } catch (IOException e) {
             if (!isActive(pollGeneration)) return RelayFetchResult.unavailable();
-            nextRelayListAttemptAt = now.plus(RELAY_LIST_FAILURE_BACKOFF);
+            nextRelayListAttemptAt = Instant.now().plus(RELAY_LIST_FAILURE_BACKOFF);
             lastFetchOutcomes.put("relay-magmaguy.com:list",
                     new FetchOutcome(FetchOutcome.Kind.CONNECT_FAILED, 0,
                             e.getClass().getSimpleName()
                                     + (e.getMessage() != null ? ": " + e.getMessage() : ""),
                             now));
-            logger.warn("Bedrock relay list failed after at least one direct backend fetch failed: "
+            if (!relayTrouble.failed(e)) logger.warn("Bedrock relay list failed after at least one direct backend fetch failed: "
                     + e.getMessage() + ". Direct/cached backend content may still be usable; run /rspm status on the proxy "
                     + "to see which backend HTTP URL triggered relay fallback. Retrying relay list after "
                     + RELAY_LIST_FAILURE_BACKOFF.toSeconds() + "s.");
@@ -1742,13 +1858,21 @@ public final class NetworkSync {
     /**
      * {@link HttpResponse.BodyHandlers#ofFile}, except that an answer over {@code maxBytes} fails the
      * request. Whoever answers on a backend's port decides how much is sent, before anything is checked.
+     * It also fails when nothing arrives for {@link #MAX_SILENCE}: the request's own timeout ends with
+     * the headers, and a server that crashed halfway through would otherwise hold every later poll up.
      */
     static HttpResponse.BodyHandler<Path> toFile(Path file, long maxBytes) {
+        return toFile(file, maxBytes, MAX_SILENCE);
+    }
+
+    static HttpResponse.BodyHandler<Path> toFile(Path file, long maxBytes, Duration maxSilence) {
         return response -> new HttpResponse.BodySubscriber<>() {
             private final HttpResponse.BodySubscriber<Path> target = HttpResponse.BodySubscribers.ofFile(
                     file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
             private java.util.concurrent.Flow.Subscription subscription;
             private long remaining = maxBytes;
+            private long lastDataNanos;
+            private boolean ended;
 
             @Override
             public java.util.concurrent.CompletionStage<Path> getBody() {
@@ -1756,31 +1880,56 @@ public final class NetworkSync {
             }
 
             @Override
-            public void onSubscribe(java.util.concurrent.Flow.Subscription subscription) {
+            public synchronized void onSubscribe(java.util.concurrent.Flow.Subscription subscription) {
                 this.subscription = subscription;
                 target.onSubscribe(subscription);
+                lastDataNanos = System.nanoTime();
+                watch(maxSilence.toNanos());
             }
 
             @Override
-            public void onNext(List<java.nio.ByteBuffer> buffers) {
-                if (remaining < 0) return;
+            public synchronized void onNext(List<java.nio.ByteBuffer> buffers) {
+                if (ended) return;
                 for (java.nio.ByteBuffer buffer : buffers) remaining -= buffer.remaining();
-                if (remaining >= 0) {
-                    target.onNext(buffers);
+                if (remaining < 0) {
+                    fail("the answer is larger than " + maxBytes + " bytes");
                     return;
                 }
+                target.onNext(buffers);
+                lastDataNanos = System.nanoTime();
+            }
+
+            @Override
+            public synchronized void onError(Throwable failure) {
+                if (ended) return;
+                ended = true;
+                target.onError(failure);
+            }
+
+            @Override
+            public synchronized void onComplete() {
+                if (ended) return;
+                ended = true;
+                target.onComplete();
+            }
+
+            private void fail(String reason) {
+                ended = true;
+                // The reason first: ending the connection makes the client report a cut-off answer.
+                target.onError(new IOException(reason));
                 subscription.cancel();
-                target.onError(new IOException("the answer is larger than " + maxBytes + " bytes"));
             }
 
-            @Override
-            public void onError(Throwable failure) {
-                if (remaining >= 0) target.onError(failure);
+            private void watch(long nanos) {
+                java.util.concurrent.CompletableFuture.delayedExecutor(nanos, java.util.concurrent.TimeUnit.NANOSECONDS)
+                        .execute(this::checkSilence);
             }
 
-            @Override
-            public void onComplete() {
-                if (remaining >= 0) target.onComplete();
+            private synchronized void checkSilence() {
+                if (ended) return;
+                long left = maxSilence.toNanos() - (System.nanoTime() - lastDataNanos);
+                if (left > 0) watch(left);
+                else fail("the server stopped sending in the middle of the answer");
             }
         };
     }
@@ -2389,6 +2538,9 @@ public final class NetworkSync {
      * Persists authoritative endpoint identity beside a direct cache. A changed
      * identity atomically moves the entire predecessor directory out of the
      * active inbox before any conditional request can fall back to its bytes.
+     * The first identity learned for a directory is only written down: a server is
+     * regularly copied from before its announcement arrives, and what was copied is
+     * compared with the server's current files by the next request anyway.
      */
     private boolean ensureDirectBackendProvenance(
             File backendInbox,
@@ -2405,14 +2557,10 @@ public final class NetworkSync {
         if (Files.isRegularFile(provenance)) {
             prior = normalizeBackendId(Files.readString(provenance, StandardCharsets.UTF_8));
         }
-        boolean hasCachedArtifacts = Files.isRegularFile(directory.resolve(INBOX_BEDROCK_ZIP_NAME))
-                || Files.isRegularFile(directory.resolve(INBOX_MAPPINGS_NAME));
-        boolean changed = prior != null
-                ? !prior.equals(normalizedId)
-                : hasCachedArtifacts;
+        boolean changed = prior != null && !prior.equals(normalizedId);
         if (changed) {
             Path quarantineRoot = workingDir.toPath().toAbsolutePath().normalize()
-                    .resolve("direct-inbox-quarantine");
+                    .resolve(DIRECT_INBOX_QUARANTINE_NAME);
             Files.createDirectories(quarantineRoot);
             Path quarantine = quarantineRoot.resolve(
                     directory.getFileName() + "-" + UUID.randomUUID());
@@ -2465,10 +2613,54 @@ public final class NetworkSync {
             for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) {
                 Files.deleteIfExists(path);
             }
+        } catch (java.io.UncheckedIOException unreadable) {
+            // A folder in it that cannot be opened. Callers go on without the clean-up, also during the start.
+            throw unreadable.getCause();
         }
     }
 
     record ResolvedBackendEndpoint(String host, int port, String source, String backendId) {
+    }
+
+    private static List<MagmaguyRspClient.BedrockEndpoint> announcedOnMinecraftPort(
+            BackendListProvider.Backend backend, List<MagmaguyRspClient.BedrockEndpoint> endpoints) {
+        List<MagmaguyRspClient.BedrockEndpoint> matches = new ArrayList<>();
+        for (MagmaguyRspClient.BedrockEndpoint endpoint : endpoints) {
+            if (endpoint == null || endpoint.httpPort() < 1 || endpoint.httpPort() > 65535) continue;
+            if (endpoint.mcPort() == backend.mcPort()) matches.add(endpoint);
+        }
+        return matches;
+    }
+
+    private static List<MagmaguyRspClient.BedrockEndpoint> announcedUnderHost(
+            BackendListProvider.Backend backend, List<MagmaguyRspClient.BedrockEndpoint> mcPortMatches) {
+        String backendHost = normalizeHost(backend.host());
+        return mcPortMatches.stream().filter(endpoint -> hostMatches(backendHost, endpoint.publicHost())
+                || hostMatches(backendHost, endpoint.sourceIp())).toList();
+    }
+
+    /** Names the servers whose pack ports the announcements cannot tell apart, once for each set of them. */
+    private void reportServersThatCannotBeToldApart(List<BackendListProvider.Backend> backends) {
+        Map<Integer, List<String>> servers = new java.util.TreeMap<>();
+        Map<Integer, Set<Integer>> packPorts = new HashMap<>();
+        for (BackendListProvider.Backend backend : backends) {
+            List<MagmaguyRspClient.BedrockEndpoint> matches = announcedOnMinecraftPort(backend, announcedEndpoints);
+            if (announcedUnderHost(backend, matches).size() == 1) continue;
+            Set<Integer> ports = new java.util.TreeSet<>();
+            for (MagmaguyRspClient.BedrockEndpoint match : matches) ports.add(match.httpPort());
+            if (ports.size() < 2) continue;
+            servers.computeIfAbsent(backend.mcPort(), port -> new ArrayList<>()).add(backend.name());
+            packPorts.put(backend.mcPort(), ports);
+        }
+        servers.forEach((mcPort, names) -> {
+            String warning = "Servers on Minecraft port " + mcPort + " have different pack ports ("
+                    + packPorts.get(mcPort).stream().map(String::valueOf).collect(java.util.stream.Collectors.joining(", "))
+                    + "), and this proxy cannot tell which of them belongs to " + String.join(", ", names)
+                    + ". It uses port " + (mcPort + networkHttpOffset) + " for them. If their packs do not arrive, set"
+                    + " selfHostPort: -1 on these servers and networkHttpOffset-v2 there to " + networkHttpOffset
+                    + ", like network-http-offset-v2 here, and restart them.";
+            if (reportedServersOnOnePort.add(warning)) logger.warn("NetworkSync: " + warning);
+        });
     }
 
     static ResolvedBackendEndpoint resolveBackendHttpEndpoint(
@@ -2476,22 +2668,8 @@ public final class NetworkSync {
             int networkHttpOffset,
             List<MagmaguyRspClient.BedrockEndpoint> endpoints) {
         if (endpoints != null && !endpoints.isEmpty()) {
-            List<MagmaguyRspClient.BedrockEndpoint> mcPortMatches = new ArrayList<>();
-            for (MagmaguyRspClient.BedrockEndpoint endpoint : endpoints) {
-                if (endpoint == null || endpoint.httpPort() < 1 || endpoint.httpPort() > 65535) continue;
-                if (endpoint.mcPort() == backend.mcPort()) {
-                    mcPortMatches.add(endpoint);
-                }
-            }
-
-            List<MagmaguyRspClient.BedrockEndpoint> hostMatches = new ArrayList<>();
-            String backendHost = normalizeHost(backend.host());
-            for (MagmaguyRspClient.BedrockEndpoint endpoint : mcPortMatches) {
-                if (hostMatches(backendHost, endpoint.publicHost())
-                        || hostMatches(backendHost, endpoint.sourceIp())) {
-                    hostMatches.add(endpoint);
-                }
-            }
+            List<MagmaguyRspClient.BedrockEndpoint> mcPortMatches = announcedOnMinecraftPort(backend, endpoints);
+            List<MagmaguyRspClient.BedrockEndpoint> hostMatches = announcedUnderHost(backend, mcPortMatches);
 
             if (hostMatches.size() == 1) {
                 MagmaguyRspClient.BedrockEndpoint endpoint = hostMatches.get(0);
@@ -2501,6 +2679,12 @@ public final class NetworkSync {
                 MagmaguyRspClient.BedrockEndpoint endpoint = mcPortMatches.get(0);
                 return announcedEndpoint(backend, endpoint, "announced by backend "
                         + endpoint.backendId() + " (unique MC port match)");
+            }
+            // Which of them this server is stays open, but its pack port is the same either way.
+            if (!mcPortMatches.isEmpty() && mcPortMatches.stream()
+                    .mapToInt(MagmaguyRspClient.BedrockEndpoint::httpPort).distinct().count() == 1) {
+                return new ResolvedBackendEndpoint(backend.host(), mcPortMatches.get(0).httpPort(),
+                        "announced by every backend on this MC port", null);
             }
         }
         return new ResolvedBackendEndpoint(

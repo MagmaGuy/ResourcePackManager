@@ -1,12 +1,18 @@
 package com.magmaguy.resourcepackmanager.config;
 
+import com.magmaguy.magmacore.config.ConfigurationEngine;
 import com.magmaguy.magmacore.config.ConfigurationFile;
 import com.magmaguy.magmacore.util.Logger;
+import com.magmaguy.resourcepackmanager.http.SecretFile;
 import com.magmaguy.resourcepackmanager.utils.RSPLogger;
 
+import java.security.SecureRandom;
+import java.util.HexFormat;
+import java.util.Set;
 import java.util.UUID;
 
 public class DataConfig extends ConfigurationFile {
+    private static final Set<String> SECRETS = Set.of("networkKey", "uploadSecret");
     private static DataConfig instance = null;
 
     public DataConfig() {
@@ -29,6 +35,20 @@ public class DataConfig extends ConfigurationFile {
         return (uuid == null || uuid.isEmpty()) ? "" : uuid;
     }
 
+    /**
+     * Changes one value and replaces the file in one step. The file holds the network key, so it must neither be
+     * emptied by a full disk half-way through nor lose what was edited in it since it was loaded.
+     *
+     * @return false when the value is saved already or cannot be saved, which is then in the console
+     */
+    private static boolean save(String key, Object value) {
+        Object before = instance.getFileConfiguration().get(key);
+        if (java.util.Objects.equals(before, value)) return false;
+        // Before a secret comes into the file for the first time. After that its permissions are the admin's.
+        if (before == null && SECRETS.contains(key)) SecretFile.keepToOwner(instance.file.toPath());
+        return ConfigurationEngine.writeValue(value, instance.file, instance.getFileConfiguration(), key);
+    }
+
     public static void setRspUUID(String rspUUID) {
         // Validate UUID if not null/empty
         if (rspUUID != null && !rspUUID.isEmpty() && !isValidUUID(rspUUID)) {
@@ -36,19 +56,26 @@ public class DataConfig extends ConfigurationFile {
                     ". UUID must be in format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
         }
 
-        // Store null as null, not empty string
-        instance.getFileConfiguration().set("uuid", rspUUID);
-        try {
-            instance.getFileConfiguration().save(instance.file);
-            if (rspUUID != null && !rspUUID.isEmpty()) {
-                RSPLogger.detail("Successfully saved UUID: " + rspUUID);
-            } else {
-                Logger.info("Successfully cleared UUID from config.");
-            }
-        } catch (Exception e) {
-            Logger.warn("Failed to save uuid!");
-            e.printStackTrace();
+        if (!save("uuid", rspUUID)) return;
+        if (rspUUID != null && !rspUUID.isEmpty()) {
+            RSPLogger.detail("Successfully saved UUID: " + rspUUID);
+        } else {
+            Logger.info("Successfully cleared UUID from config.");
         }
+    }
+
+    /**
+     * The secret this server sends to magmaguy.com with everything about its hosted pack, made on first use.
+     * The session's id does not show who is asking: it is in the pack link that every player gets.
+     */
+    public static synchronized String getUploadSecret() {
+        String secret = instance.getFileConfiguration().getString("uploadSecret");
+        if (secret != null && secret.matches("[0-9a-zA-Z]{32,128}")) return secret;
+        byte[] random = new byte[32];
+        new SecureRandom().nextBytes(random);
+        secret = HexFormat.of().formatHex(random);
+        save("uploadSecret", secret);
+        return secret;
     }
 
     /**
@@ -67,18 +94,25 @@ public class DataConfig extends ConfigurationFile {
      * key survives a crash before the next config save cycle. Mirrors {@link #setRspUUID(String)}.
      */
     public static void setNetworkKey(String networkKey) {
-        instance.getFileConfiguration().set("networkKey", networkKey);
-        try {
-            instance.getFileConfiguration().save(instance.file);
-            if (networkKey != null && !networkKey.isEmpty()) {
-                Logger.info("Successfully saved network key.");
-            } else {
-                Logger.info("Successfully cleared network key from config.");
-            }
-        } catch (Exception e) {
-            Logger.warn("Failed to save network key!");
-            e.printStackTrace();
+        if (!save("networkKey", networkKey)) return;
+        if (networkKey != null && !networkKey.isEmpty()) {
+            Logger.info("Successfully saved network key.");
+        } else {
+            Logger.info("Successfully cleared network key from config.");
         }
+    }
+
+    /**
+     * Whether the network key came without a signature and no proxy has used it yet. Then a player may have sent
+     * it, see {@link com.magmaguy.resourcepackmanager.network.NetworkMode#isKeyUnconfirmed()}. An admin who
+     * compared the key with the proxy's can delete the entry.
+     */
+    public static boolean isNetworkKeyUnconfirmed() {
+        return instance != null && instance.getFileConfiguration().getBoolean("networkKeyUnconfirmed", false);
+    }
+
+    public static void setNetworkKeyUnconfirmed(boolean unconfirmed) {
+        save("networkKeyUnconfirmed", unconfirmed ? true : null);
     }
 
     /**
@@ -95,26 +129,15 @@ public class DataConfig extends ConfigurationFile {
 
     public static void setBedrockSeenBehindUnlinkedProxy(boolean seen) {
         if (getBedrockSeenBehindUnlinkedProxy() == seen) return;
-        instance.getFileConfiguration().set("bedrockSeenBehindUnlinkedProxy", seen);
-        try {
-            instance.getFileConfiguration().save(instance.file);
-        } catch (Exception e) {
-            Logger.warn("Failed to save Bedrock-behind-proxy observation!");
-        }
+        save("bedrockSeenBehindUnlinkedProxy", seen);
     }
 
     /**
      * Clears invalid UUID from config file
      */
     private void clearInvalidUUID() {
-        getFileConfiguration().set("uuid", null);
-        try {
-            getFileConfiguration().save(file);
+        if (ConfigurationEngine.writeValue(null, file, getFileConfiguration(), "uuid"))
             Logger.info("Invalid UUID cleared from config file.");
-        } catch (Exception e) {
-            Logger.warn("Failed to clear invalid UUID from config!");
-            e.printStackTrace();
-        }
     }
 
     /**

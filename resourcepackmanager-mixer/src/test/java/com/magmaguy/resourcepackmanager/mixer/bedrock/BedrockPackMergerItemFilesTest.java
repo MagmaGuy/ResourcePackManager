@@ -77,6 +77,16 @@ class BedrockPackMergerItemFilesTest {
     }
 
     @Test
+    void theTextsOfEveryBackendAreKept() throws Exception {
+        File first = pack("first", Map.of("texts/en_US.lang", "## first\naction.hint.exit.first=Sneak\nshared=first\n"));
+        File second = pack("second", Map.of("texts/en_US.lang", "action.hint.exit.second=Sneak\nshared=second"));
+        Map<String, String> files = read(new BedrockPackMerger(SILENT).merge(List.of(first, second),
+                directory.resolve("merged.zip").toFile(), UUID.nameUUIDFromBytes(new byte[]{4})));
+        List<String> lines = files.get("texts/en_US.lang").lines().toList();
+        assertEquals(List.of("action.hint.exit.second=Sneak", "shared=second", "action.hint.exit.first=Sneak"), lines);
+    }
+
+    @Test
     void recognisesOnlyTheConvertersOwnMergedFiles() {
         assertEquals(true, BedrockPackMerger.isMergedItemFile("models/entity/rspm_items_0123456789abcdef.geo.json"));
         assertEquals(true, BedrockPackMerger.isMergedItemFile("animations/rspm_items_0123456789abcdef.animation.json"));

@@ -158,10 +158,7 @@ public class TextureStitcher {
                     continue;
                 }
 
-                // Handle animated textures: if height > width, take first frame from the top.
-                if (img.getHeight() > img.getWidth()) {
-                    img = img.getSubimage(0, 0, img.getWidth(), img.getWidth());
-                }
+                img = firstFrame(textureFile, img);
 
                 loadedByRef.put(textureRef, img);
                 placementOrderRefs.add(textureRef);
@@ -307,8 +304,30 @@ public class TextureStitcher {
     }
 
     /**
-     * Writes the source PNG to {@code dest}. If the source is a vertical flipbook
-     * (height &gt; width), only the top {@code width x width} frame is written.
+     * The first frame of an animated texture, or the image itself. Only a {@code .mcmeta} with an
+     * {@code animation} makes a texture animated; one that is taller than wide without it is a whole sheet.
+     */
+    static BufferedImage firstFrame(File texture, BufferedImage image) {
+        File metadata = new File(texture.getPath() + ".mcmeta");
+        if (!metadata.isFile()) return image;
+        try (var reader = Files.newBufferedReader(metadata.toPath(), java.nio.charset.StandardCharsets.UTF_8)) {
+            if (!(com.google.gson.JsonParser.parseReader(reader) instanceof JsonObject root)
+                    || !(root.get("animation") instanceof JsonObject animation)) return image;
+            // As the client: both sides as given, one given side with the whole other one, else the smaller side.
+            int side = Math.min(image.getWidth(), image.getHeight());
+            boolean sized = animation.has("width") || animation.has("height");
+            int width = animation.has("width") ? animation.get("width").getAsInt() : sized ? image.getWidth() : side;
+            int height = animation.has("height") ? animation.get("height").getAsInt() : sized ? image.getHeight() : side;
+            if (width <= 0 || height <= 0 || width > image.getWidth() || height > image.getHeight()
+                    || width == image.getWidth() && height == image.getHeight()) return image;
+            return image.getSubimage(0, 0, width, height);
+        } catch (IOException | RuntimeException unreadable) {
+            return image;
+        }
+    }
+
+    /**
+     * Writes the source PNG to {@code dest}. If the source is animated, only its first frame is written.
      * Otherwise the file is copied verbatim (faster, preserves any extra PNG
      * metadata the source carries).
      *
@@ -326,8 +345,8 @@ public class TextureStitcher {
             Files.copy(source.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
             return;
         }
-        if (img.getHeight() > img.getWidth()) {
-            BufferedImage frame = img.getSubimage(0, 0, img.getWidth(), img.getWidth());
+        BufferedImage frame = firstFrame(source, img);
+        if (frame != img) {
             ImageIO.write(frame, "PNG", dest);
         } else {
             Files.copy(source.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);

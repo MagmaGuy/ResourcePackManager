@@ -14,6 +14,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
@@ -25,9 +26,9 @@ import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -75,7 +76,8 @@ public final class PackHttpServer implements AutoCloseable {
                     .withZone(ZoneOffset.UTC);
 
     private static final int HTTP_WORKERS = 8;
-    private static final int HTTP_QUEUE_CAPACITY = 32;
+    /** Each download holds a worker until it ends, so this is how many clients can be served at once. */
+    private static final int HTTP_WORKERS_WHEN_CROWDED = 256;
     private static final int FILE_BUFFER_SIZE = 64 * 1024;
     private static final AtomicInteger HTTP_THREAD_INDEX = new AtomicInteger();
 
@@ -515,10 +517,10 @@ public final class PackHttpServer implements AutoCloseable {
     private static ExecutorService newHttpExecutor() {
         return new ThreadPoolExecutor(
                 HTTP_WORKERS,
-                HTTP_WORKERS,
-                0L,
-                TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(HTTP_QUEUE_CAPACITY),
+                HTTP_WORKERS_WHEN_CROWDED,
+                30L,
+                TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
                 runnable -> {
                     Thread thread = new Thread(
                             runnable, "RSPM-pack-http-" + HTTP_THREAD_INDEX.incrementAndGet());
@@ -530,14 +532,18 @@ public final class PackHttpServer implements AutoCloseable {
                 new ThreadPoolExecutor.AbortPolicy());
     }
 
-    private record FileIdentity(Object fileKey, long size, long lastModifiedMillis) {
+    /**
+     * What tells one published file from the next. Windows has no file key, so the times count in full
+     * there: every publication writes a new file, and one written later has another time.
+     */
+    private record FileIdentity(Object fileKey, long size, FileTime created, FileTime modified) {
         private static FileIdentity from(BasicFileAttributes attributes, long pinnedSize) {
-            return new FileIdentity(
-                    attributes.fileKey(), pinnedSize, attributes.lastModifiedTime().toMillis());
+            return new FileIdentity(attributes.fileKey(), pinnedSize, attributes.creationTime(),
+                    attributes.lastModifiedTime());
         }
 
-        private boolean cacheable() {
-            return fileKey != null;
+        private long lastModifiedMillis() {
+            return modified.toMillis();
         }
     }
 
@@ -573,8 +579,7 @@ public final class PackHttpServer implements AutoCloseable {
         private String etagFor(PinnedFile pinned, String publishedSha1) throws IOException {
             String published = etagFromSha1(publishedSha1);
             CachedEtag current = cachedEtag;
-            if (pinned.identity().cacheable()
-                    && current != null
+            if (current != null
                     && current.identity().equals(pinned.identity())) {
                 return published == null || published.equals(current.etag())
                         ? current.etag()
@@ -582,17 +587,14 @@ public final class PackHttpServer implements AutoCloseable {
             }
             synchronized (this) {
                 current = cachedEtag;
-                if (pinned.identity().cacheable()
-                        && current != null
+                if (current != null
                         && current.identity().equals(pinned.identity())) {
                     return published == null || published.equals(current.etag())
                             ? current.etag()
                             : null;
                 }
                 String calculated = sha1Etag(pinned.channel(), pinned.identity().size());
-                if (pinned.identity().cacheable()) {
-                    cachedEtag = new CachedEtag(pinned.identity(), calculated);
-                }
+                cachedEtag = new CachedEtag(pinned.identity(), calculated);
                 return published == null || published.equals(calculated)
                         ? calculated
                         : null;

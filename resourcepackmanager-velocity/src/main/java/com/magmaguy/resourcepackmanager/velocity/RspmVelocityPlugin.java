@@ -33,7 +33,7 @@ import java.nio.file.Path;
 @Plugin(
         id = "resourcepackmanager",
         name = "ResourcePackManager",
-        version = "2.4.20",
+        version = "2.5.0",
         description = "Network-side companion to ResourcePackManager. Serves each backend's Java pack on the proxy's port and delivers the merged pack to Bedrock clients via Geyser.",
         authors = {"MagmaGuy"},
         dependencies = {
@@ -229,6 +229,7 @@ public final class RspmVelocityPlugin {
             this.bridgeLifecycleRelay = new VelocityGeyserBridgeLifecycleRelay(logger);
             this.bridgeLifecycleRelay.register();
             this.bedrock = new GeyserBinder(logger, EventRegistrar.of(this), this::broadcastBedrockPackUnavailable);
+            this.bedrock.setNoPackExpected(this.sync::knowsThatNoServerHasABedrockPack);
             MergedPack preloadedPack = this.sync.current();
             if (preloadedPack != null) {
                 this.bedrock.onMergedPackReady(preloadedPack);
@@ -320,7 +321,9 @@ public final class RspmVelocityPlugin {
         if (keyGrantListener == null) return;
         event.getPlayer().getCurrentServer().ifPresent(server -> {
             // The key first: a backend keyed by this very message can then check the offer.
-            keyGrantListener.provision(server);
+            if (keyGrantListener.provision(server) && sync != null) {
+                sync.unsignedKeySent(server.getServerInfo().getName(), null);
+            }
             offerJavaRoute(event.getPlayer(), server);
         });
     }

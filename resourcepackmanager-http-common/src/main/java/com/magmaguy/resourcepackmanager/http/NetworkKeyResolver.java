@@ -77,8 +77,8 @@ public final class NetworkKeyResolver {
      * 32-character SHA-256 hex prefix of the raw network key. Used as the URL
      * path component when downloading from the Bedrock relay
      * ({@code GET /rsp/bedrock/file/<hash>/<backendId>/<kind>}) — the hoster
-     * stores files keyed by this hash and never sees / never stores the raw
-     * key on disk.
+     * stores files under this hash and never writes the raw key to disk. It does
+     * receive the key: every other relay and registry request contains it.
      *
      * <p>Returns {@code null} on null / too-short input so callers can detect
      * malformed keys before issuing a request.</p>

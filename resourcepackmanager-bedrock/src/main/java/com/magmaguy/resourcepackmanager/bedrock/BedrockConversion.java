@@ -79,11 +79,13 @@ import java.util.zip.ZipFile;
  * the {@link BedrockConverterContext}.</p>
  */
 public class BedrockConversion {
-    public static final String OUTPUT_REVISION = "fmm-dismount-hints-v1";
+    public static final String OUTPUT_REVISION = "whole-content-v1";
     /** Revision of the optimizeResourcePack passes; bump it when they can make different bytes. */
     public static final String COMPACT_REVISION = "compact-v2";
 
     public static final String BEDROCK_PACK_NAME = "ResourcePackManager_Bedrock";
+    /** Start of the name of the folder a conversion collects its result in, inside the output folder. */
+    public static final String PUBLICATION_STAGING_PREFIX = ".rspm-bedrock-publication-";
     public static final String GEYSER_MAPPINGS_NAME = "rspm_geyser_mappings.json";
     public static final String ARTIFACT_SET_MANIFEST_NAME = "rspm_artifact_set.json";
     public static final int ARTIFACT_SET_MANIFEST_VERSION = 1;
@@ -158,9 +160,8 @@ public class BedrockConversion {
         BedrockLog.set(ctx.logger());
         BedrockLog.setDebug(ctx.isBedrockConverterDebug());
         File publicationStaging = new File(outputDir,
-                ".rspm-bedrock-publication-" + UUID.randomUUID());
+                PUBLICATION_STAGING_PREFIX + UUID.randomUUID());
         File pendingMappings = new File(publicationStaging, GEYSER_MAPPINGS_NAME);
-        boolean publicationReplacementAttempted = false;
         ItemAssetSink itemSink = null;
         try {
             Files.createDirectories(publicationStaging.toPath());
@@ -353,7 +354,6 @@ public class BedrockConversion {
             if (bedrockZip == null) {
                 if (ctx.isCancellationRequested()) return false;
                 BedrockLog.warn("Failed to zip Bedrock resource pack!");
-                removePublishedOutputs(outputDir, ctx);
                 return false;
             }
 
@@ -363,7 +363,6 @@ public class BedrockConversion {
             // rollback-capable artifact set. The route/provider authority marker
             // is committed while rollback snapshots are still retained, so a
             // cancelled or failed pre-commit replacement restores last-good bytes.
-            publicationReplacementAttempted = true;
             publishArtifactSet(
                     bedrockZip.toPath(),
                     registry.totalMappings() > 0 ? pendingMappings.toPath() : null,
@@ -389,11 +388,9 @@ public class BedrockConversion {
             }
             BedrockLog.warn("Bedrock conversion failed: " + e.getMessage());
             e.printStackTrace();
-            // Once the publication transaction begins it either commits the
-            // new set or restores the old one. Do not authoritatively delete a
-            // successfully restored last-good set merely because this cycle
-            // failed; the platform caller decides whether valid authority remains.
-            if (!publicationReplacementAttempted) removePublishedOutputs(outputDir, ctx);
+            // The last good set stays, whether the failure came before the publication, which then
+            // never touched it, or during it, which restores it. Bedrock players keep what they
+            // had; the platform caller decides whether valid authority remains.
             return false;
         } finally {
             if (itemSink != null) itemSink.close();
@@ -598,6 +595,15 @@ public class BedrockConversion {
     }
 
     /**
+     * Whether nothing but the vanilla item's own state leads to this look. The vanilla fishing rod's
+     * definition asks whether it is cast.
+     */
+    private static boolean isVanillaLook(ResolvedLeaf leaf) {
+        return leaf.predicates().stream().allMatch(predicate -> predicate instanceof PredicateRecord.Condition condition
+                && condition.property().equals("fishing_rod_cast"));
+    }
+
+    /**
      * Generic pipeline entry point: scans non-FMM items definitions, walks each model tree,
      * and for every leaf either (a) copies the layer0 PNG and registers a flat-icon entry,
      * or (b) emits Bedrock geometry/attachable/animation files via the Fmm* converters and
@@ -648,7 +654,13 @@ public class BedrockConversion {
             List<List<ResolvedLeaf>> walkedLeaves = new ArrayList<>(generic.size());
             for (ItemsDefinition def : generic) {
                 if (ctx.isCancellationRequested()) return;
-                walkedLeaves.add(ItemModelTreeWalker.walk(def));
+                try {
+                    walkedLeaves.add(ItemModelTreeWalker.walk(def));
+                } catch (RuntimeException malformed) {
+                    BedrockLog.warn("[BedrockConverter] Left out " + def.itemIdentifier()
+                            + ", whose items definition holds a value of the wrong kind: " + malformed.getMessage());
+                    walkedLeaves.add(List.of());
+                }
             }
             PackCarrierIndex packCarriers = PackCarrierIndex.build(generic, walkedLeaves);
             int packCarried = 0;
@@ -664,9 +676,9 @@ public class BedrockConversion {
                 // Bedrock player ("overrides the vanilla item model without additional
                 // predicates"), untinted, while placed blocks stay vanilla. Bedrock keeps
                 // its own item instead, as for legacy overrides and plain retextures.
-                if (def.isRootVanillaItem() && leaves.stream().anyMatch(leaf -> leaf.predicates().isEmpty())) {
+                if (def.isRootVanillaItem() && leaves.stream().anyMatch(BedrockConversion::isVanillaLook)) {
                     vanillaRetextures.add(def.itemIdentifier());
-                    leaves = leaves.stream().filter(leaf -> !leaf.predicates().isEmpty()).toList();
+                    leaves = leaves.stream().filter(leaf -> !isVanillaLook(leaf)).toList();
                 }
                 if (leaves.isEmpty()) continue;
                 List<String> carriers = def.hasExplicitBaseItems() || def.isRootVanillaItem()
@@ -681,7 +693,7 @@ public class BedrockConversion {
                 if (!def.hasExplicitBaseItems() && !def.isRootVanillaItem()
                         && pluginBaseItems.containsKey(def.itemIdentifier())) pluginBased++;
 
-                for (ResolvedLeaf leaf : leaves) {
+                for (ResolvedLeaf leaf : leaves) try {
                     if (ctx.isCancellationRequested()) return;
                     Optional<ResolvedModel> modelOpt = assetResolver.resolveModel(leaf.modelRef());
                     // Unresolved models are silently skipped — aggregate count is
@@ -773,6 +785,11 @@ public class BedrockConversion {
                         }
                         threeEmitted++;
                     }
+                } catch (java.io.UncheckedIOException | CancellationException notThisModel) {
+                    throw notThisModel;
+                } catch (RuntimeException malformed) {
+                    BedrockLog.warn("[BedrockConverter] Left out " + leaf.modelRef()
+                            + ", whose model holds a value of the wrong kind: " + malformed.getMessage());
                 }
             }
 

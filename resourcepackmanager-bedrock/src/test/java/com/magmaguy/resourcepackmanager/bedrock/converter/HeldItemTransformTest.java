@@ -86,6 +86,34 @@ class HeldItemTransformTest {
         assertThirdPersonMatchesJava(model);
     }
 
+    /** Java turns an element about its origin by Rz·Ry·Rx, a Bedrock file by Rz(z)·Ry(-y)·Rx(-x) in the rendered frame. */
+    @Test
+    void turnedElementsPointTheSameWayAsInJava() throws Exception {
+        for (String rotation : List.of("\"axis\": \"x\", \"angle\": 22.5", "\"axis\": \"y\", \"angle\": 22.5",
+                "\"axis\": \"y\", \"angle\": -45", "\"axis\": \"z\", \"angle\": 45", "\"x\": 30, \"y\": 40, \"z\": -20", "\"y\": 15")) {
+            JsonObject rotated = JsonParser.parseString("{" + rotation + "}").getAsJsonObject();
+            Converted converted = convert("{\"elements\": [{\"from\": [2, 1, 3], \"to\": [9, 14, 6], \"rotation\": {\"origin\": [4, 8, 10], "
+                    + rotation + "}}]}");
+            JsonObject cube = converted.bone().getAsJsonArray("cubes").get(0).getAsJsonObject();
+            double[] file = vector(cube.get("rotation"), 0);
+            double[] pivot = javaVertex(vector(cube.get("pivot"), 0));
+            assertArrayEquals(new double[]{4, 8, 10}, pivot, 1e-9);
+            double[] angles = rotated.has("axis") ? new double[]{0, 0, 0}
+                    : new double[]{number(rotated, "x"), number(rotated, "y"), number(rotated, "z")};
+            if (rotated.has("axis")) angles["xyz".indexOf(rotated.get("axis").getAsString())] = number(rotated, "angle");
+            double[][] java = multiply(rotZ(angles[2]), multiply(rotY(angles[1]), rotX(angles[0])));
+            double[][] bedrock = multiply(rotZ(file[2]), multiply(rotY(-file[1]), rotX(-file[0])));
+            for (double[] corner : converted.geometryCorners()) {
+                double[] arm = subtract(javaVertex(corner), pivot);
+                assertArrayEquals(apply(java, arm), apply(bedrock, arm), 1e-6, rotation);
+            }
+        }
+    }
+
+    private static double number(JsonObject object, String key) {
+        return object.has(key) ? object.get(key).getAsDouble() : 0;
+    }
+
     @Test
     void nonUniformScaleKeepsEachAxis() throws Exception {
         String spear = """

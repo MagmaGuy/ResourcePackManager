@@ -89,6 +89,27 @@ class NetworkKeyAuthorityTest {
      * propagated: handing a malformed value to every backend would poison the
      * whole network with an identity nothing else can reproduce.
      */
+    /** On Linux. Earlier versions left the file readable for every account of the machine. */
+    @Test
+    void onlyTheServersAccountCanReadTheKey(@TempDir Path dataDir) throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(Files.getFileStore(dataDir).supportsFileAttributeView("posix"));
+        Path file = dataDir.resolve("network-key");
+        var others = java.nio.file.attribute.PosixFilePermission.OTHERS_READ;
+        NetworkKeyAuthority.resolve(dataDir, null);
+        assertFalse(Files.getPosixFilePermissions(file).contains(others), "a new one");
+
+        Files.delete(file);
+        Files.writeString(file, java.util.UUID.randomUUID().toString());
+        NetworkKeyAuthority.resolve(dataDir, null);
+        assertFalse(Files.getPosixFilePermissions(file).contains(others), "one of an earlier version");
+
+        // Opened by hand, long after it was written.
+        Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--"));
+        Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(1_000_000L));
+        NetworkKeyAuthority.resolve(dataDir, null);
+        assertTrue(Files.getPosixFilePermissions(file).contains(others), "opened on purpose");
+    }
+
     @Test
     void malformedPersistedKeyIsReplacedInsteadOfPropagated(@TempDir Path dataDir) throws Exception {
         Files.writeString(dataDir.resolve(NetworkKeyAuthority.KEY_FILENAME), "not-a-uuid");
@@ -110,8 +131,12 @@ class NetworkKeyAuthorityTest {
         Path fileAsDataDir = parent.resolve("actually-a-file");
         Files.writeString(fileAsDataDir, "occupies the dataDir path");
 
-        assertThrows(IllegalStateException.class,
+        // Windows calls a key below a file missing, so writing it is what fails. Linux already refuses to read it.
+        RuntimeException failure = assertThrows(RuntimeException.class,
                 () -> NetworkKeyAuthority.resolve(fileAsDataDir, parent.resolve("absent-key.pem")));
+        assertTrue(failure instanceof IllegalStateException || failure instanceof java.io.UncheckedIOException,
+                () -> "unexpected failure: " + failure);
+        assertTrue(failure.getMessage().contains("RSPM network identity"), failure.getMessage());
         assertEquals("occupies the dataDir path", Files.readString(fileAsDataDir));
     }
 

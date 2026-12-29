@@ -67,6 +67,9 @@ public class ThirdPartyResourcePack {
     /** Failed attempts in a row before the merge goes on without waiting for a source. */
     private static final int STAGING_ATTEMPTS = 3;
     private static final long RETRY_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(5);
+    /** Merges in a row that failed although every source was ready, such as on a full disk. */
+    private static volatile int failedMerges = 0;
+    private static volatile long lastFailedMergeNanos;
     private volatile int stagingFailures = 0;
     private volatile long lastAttemptNanos;
     private final Object stagingLock = new Object();
@@ -182,6 +185,7 @@ public class ThirdPartyResourcePack {
         // Two sources for one mixer file would keep overwriting each other: the latest registration counts.
         thirdPartyResourcePacks.removeIf(pack -> pack.mixerFilename.equals(mixerFilename));
         thirdPartyResourcePacks.add(this);
+        failedMerges = 0;
         done = true;
     }
 
@@ -268,6 +272,7 @@ public class ThirdPartyResourcePack {
                     String sourceFingerprint = thirdPartyResourcePack.getSourceFingerprint();
                     if (!Objects.equals(sourceFingerprint, thirdPartyResourcePack.SHA1)) {
                         thirdPartyResourcePack.ticksWithoutChange = 0;
+                        failedMerges = 0;
                         thirdPartyResourcePack.SHA1 = sourceFingerprint;
                         if (thirdPartyResourcePack.consideredStable) {
                             thirdPartyResourcePack.consideredStable = false;
@@ -288,7 +293,7 @@ public class ThirdPartyResourcePack {
                     }
                 }
 
-                if (!stableAlreadySent && readyToSend && !mixInProgress) {
+                if (!stableAlreadySent && readyToSend && !mixInProgress && !waitsAfterFailedMerges()) {
                     MixCancellation cancellation = new MixCancellation();
                     synchronized (MIX_COMPLETION_MONITOR) {
                         if (generation != watchdogGeneration || mixInProgress) return;
@@ -306,9 +311,9 @@ public class ThirdPartyResourcePack {
                             boolean mixSucceeded = false;
                             try {
                                 mixSucceeded = Mix.mixResourcePacks(cancellation);
-                            } catch (RuntimeException mixFailure) {
-                                Logger.warn("Resource pack mixing failed unexpectedly: "
-                                        + mixFailure.getMessage());
+                            } catch (RuntimeException | Error mixFailure) {
+                                Logger.warn("Resource pack mixing failed unexpectedly: " + mixFailure);
+                                countFailedMerge();
                             } finally {
                                 synchronized (MIX_COMPLETION_MONITOR) {
                                     if (activeMixCancellation == cancellation) {
@@ -316,6 +321,7 @@ public class ThirdPartyResourcePack {
                                                 && !isMixRunCancelled(cancellation, generation)) {
                                             rearmResourcePackSending();
                                         }
+                                        if (mixSucceeded) failedMerges = 0;
                                         if (!isMixRunCancelled(cancellation, generation)) {
                                             for (var entry : sourceRevisions.entrySet()) {
                                                 boolean published = mixSucceeded && entry.getKey().stagingFailures == 0;
@@ -359,6 +365,21 @@ public class ThirdPartyResourcePack {
         for (ThirdPartyResourcePack thirdPartyResourcePack : thirdPartyResourcePacks) {
             thirdPartyResourcePack.stableResourcePackSent = false;
         }
+    }
+
+    /**
+     * Counts a merge that failed although every source was ready. The same packs fail the same way again, so
+     * after {@link #STAGING_ATTEMPTS} in a row the next attempt waits instead of repeating the work every second.
+     */
+    public static void countFailedMerge() {
+        lastFailedMergeNanos = System.nanoTime();
+        if (failedMerges < STAGING_ATTEMPTS && ++failedMerges == STAGING_ATTEMPTS)
+            Logger.warn("The resource packs could not be merged " + STAGING_ATTEMPTS + " times in a row. "
+                    + "ResourcePackManager tries again every 5 minutes, and at once when a plugin's pack changes or you run /rspm reload.");
+    }
+
+    private static boolean waitsAfterFailedMerges() {
+        return failedMerges >= STAGING_ATTEMPTS && System.nanoTime() - lastFailedMergeNanos < RETRY_NANOS;
     }
 
     public static void markResourcePackStagingFailed() {
@@ -453,6 +474,7 @@ public class ThirdPartyResourcePack {
         waitForActiveMix();
         for (ThirdPartyResourcePack pack : thirdPartyResourcePacks) pack.pendingSourcePublication.set(null);
         thirdPartyResourcePacks.clear();
+        failedMerges = 0;
         pendingSources.clear();
         configurationExcludedPluginNames.clear();
         configurationExcludedMixerEntries.clear();
@@ -727,6 +749,8 @@ public class ThirdPartyResourcePack {
             mixerResourcePack = null;
             return false;
         }
+        // The first pack wins a clash. Linux lists a folder in no particular order.
+        java.util.Arrays.sort(clusterContents);
 
         File mixerDir = new File(ResourcePackManager.plugin.getDataFolder().toString() + File.separatorChar + "mixer");
         if (!mixerDir.exists()) mixerDir.mkdir();
@@ -866,6 +890,24 @@ public class ThirdPartyResourcePack {
         }
     }
 
+    /** More than any pack a client accepts, as for the packs a proxy fetches. */
+    private static long maxDownloadBytes = 1L << 30;
+    /** A server that keeps sending without an end, however slowly, must not hold up the other packs for good. */
+    private static final long MAX_DOWNLOAD_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(5);
+
+    private static void download(InputStream from, Path to, long generation) throws IOException {
+        long deadline = System.nanoTime() + MAX_DOWNLOAD_NANOS;
+        long total = 0L;
+        byte[] buffer = new byte[64 * 1024];
+        try (var out = Files.newOutputStream(to)) {
+            for (int read; (read = from.read(buffer)) >= 0; out.write(buffer, 0, read)) {
+                if ((total += read) > maxDownloadBytes) throw new IOException("the answer is too large, more than " + (maxDownloadBytes >> 20) + " MB");
+                if (System.nanoTime() > deadline) throw new IOException("the download took longer than 5 minutes");
+                if (generation != watchdogGeneration) throw new IOException("the plugin is reloading");
+            }
+        }
+    }
+
     // A server that accepts nothing or sends nothing must not hold up the merge for minutes.
     private static CloseableHttpClient downloadClient() {
         return HttpClients.custom()
@@ -887,6 +929,7 @@ public class ThirdPartyResourcePack {
         // are only sent while that copy is intact, so a 304 always reuses the exact bytes the
         // server last sent; a changed pack still comes back as a full 200 download.
         RemoteValidators validators = readRemoteValidators();
+        long generation = watchdogGeneration;
         try (CloseableHttpClient httpClient = downloadClient()) {
             HttpGet httpGet = new HttpGet(url);
             if (validators != null) {
@@ -908,7 +951,15 @@ public class ThirdPartyResourcePack {
                     if (responseEntity != null) {
                         try (InputStream inStream = responseEntity.getContent()) {
                             // The sidecar names the SHA-1 of the copy it describes, so an old one is ignored.
-                            publishToMixer(candidate -> Files.copy(inStream, candidate, StandardCopyOption.REPLACE_EXISTING));
+                            publishToMixer(candidate -> {
+                                try {
+                                    download(inStream, candidate, generation);
+                                } catch (IOException given) {
+                                    // Closing an answer reads the rest of it first, which may have no end.
+                                    httpGet.abort();
+                                    throw given;
+                                }
+                            });
                             RSPLogger.detail("Successfully downloaded the resource pack to " + getTarget());
                             writeRemoteValidators(getTarget().toFile(),
                                     response.getFirstHeader("ETag") == null ? null : response.getFirstHeader("ETag").getValue(),
@@ -1013,6 +1064,11 @@ public class ThirdPartyResourcePack {
         }
     }
 
+    /** What a staged copy was made from and how. The number goes up when several packs are joined differently. */
+    private String stagingIdentity() throws IOException {
+        return (cluster ? "stage-v3" : "stage-v2") + "|cluster=" + cluster + "|" + directoryContentFingerprint();
+    }
+
     private boolean stageSource() {
         if (!isEnabled) return true;
         if (localPath != null && !file.exists()) {
@@ -1021,7 +1077,7 @@ public class ThirdPartyResourcePack {
         }
         if (file != null && file.isDirectory()) {
             try {
-                String sourceFingerprint = "stage-v2|cluster=" + cluster + "|" + directoryContentFingerprint();
+                String sourceFingerprint = stagingIdentity();
                 if (stagedSourceFingerprint == null) readStagedSourceIdentity();
                 if (sourceFingerprint.equals(stagedSourceFingerprint) && stagedArchiveFingerprint != null
                         && stagedArchiveFingerprint.equals(getSHA1(getTarget().toFile()))) {
@@ -1030,7 +1086,7 @@ public class ThirdPartyResourcePack {
                 }
                 boolean staged = cluster ? processCluster() : process();
                 if (!staged) return false;
-                if (!sourceFingerprint.equals("stage-v2|cluster=" + cluster + "|" + directoryContentFingerprint())) {
+                if (!sourceFingerprint.equals(stagingIdentity())) {
                     throw new IOException("Resource pack source changed while staging " + file);
                 }
                 stagedSourceFingerprint = sourceFingerprint;
@@ -1157,5 +1213,18 @@ public class ThirdPartyResourcePack {
                 try { Files.deleteIfExists(candidate); } catch (IOException ignored) { }
             }
         }
+    }
+
+    /** Deletes what a server that was killed while staging a pack left in the mixer folder. Call before any staging. */
+    public static void removeUnfinishedCopies(File mixerFolder) {
+        File[] leftovers = mixerFolder.listFiles((folder, name) -> isUnfinishedCopy(name));
+        if (leftovers != null) for (File leftover : leftovers) {
+            if (leftover.isFile() && !leftover.delete()) RSPLogger.detail("Could not delete " + leftover.getPath());
+        }
+    }
+
+    /** Whether a file of the mixer folder is a copy still being written, not a pack. */
+    public static boolean isUnfinishedCopy(String fileName) {
+        return fileName.startsWith(".rspm-");
     }
 }

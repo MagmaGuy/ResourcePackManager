@@ -21,7 +21,9 @@ import java.io.File;
  *       somewhere, and if Geyser isn't on this backend, it's on the proxy.</li>
  *   <li><b>{@code spigot.yml}: {@code settings.bungeecord: true}</b> — the legacy
  *       BungeeCord IP-forwarding switch. Admin had to set it for forwarding
- *       to work at all, so seeing it true is a definitive "yes, behind a proxy."</li>
+ *       to work at all, so seeing it true is a definitive "yes, behind a proxy."
+ *       Paper 26.4 and newer keep it in {@code paper-global.yml} as
+ *       {@code proxies.bungee-cord.enabled}.</li>
  *   <li><b>{@code paper-global.yml}: {@code proxies.velocity.enabled: true}</b> —
  *       modern Velocity forwarding flag. Same logic as #2 for Velocity setups.</li>
  * </ol>
@@ -89,16 +91,23 @@ public final class NetworkMode {
         boolean floodgate = Bukkit.getPluginManager().getPlugin("floodgate") != null;
         if (noGeyser && floodgate) return true;
 
+        return isForwardingConfigured(new File("."));
+    }
+
+    /** Whether the server's own settings say that players come through a proxy. */
+    static boolean isForwardingConfigured(File serverFolder) {
         // Signal 2: spigot.yml settings.bungeecord. Legacy BungeeCord forwarding.
         // Reading the file directly (not via Bukkit.spigot()) keeps this Spigot-API-clean
         // for environments where the API surface is restricted.
-        if (readBooleanFromYaml(new File("spigot.yml"), "settings.bungeecord", false)) return true;
+        if (readBooleanFromYaml(new File(serverFolder, "spigot.yml"), "settings.bungeecord", false)) return true;
 
         // Signal 3: paper-global.yml proxies.velocity.enabled. Modern forwarding.
         // Paper stores this under config/ on newer versions, and at the root on older.
-        // Try both locations.
-        if (readBooleanFromYaml(new File("config/paper-global.yml"), "proxies.velocity.enabled", false)) return true;
-        if (readBooleanFromYaml(new File("paper-global.yml"), "proxies.velocity.enabled", false)) return true;
+        // Try both locations. Paper 26.4 has no spigot.yml: its BungeeCord switch is here too.
+        for (String file : new String[]{"config/paper-global.yml", "paper-global.yml"}) {
+            if (readBooleanFromYaml(new File(serverFolder, file), "proxies.velocity.enabled", false)) return true;
+            if (readBooleanFromYaml(new File(serverFolder, file), "proxies.bungee-cord.enabled", false)) return true;
+        }
 
         return false;
     }
@@ -158,20 +167,56 @@ public final class NetworkMode {
         return keySource;
     }
 
+    /** The least time between two replacements of an unconfirmed key, so nobody can fill the console and the disk. */
+    private static final long REPLACE_PAUSE_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+    /** When a key was last accepted, or null when that was before this start. */
+    private static Long acceptedNanos;
+
+    /**
+     * Whether the key may not be the proxy's. BungeeCord and legacy forwarding have no secret to sign it with, and
+     * a proxy without this plugin passes on what a player's client sends on the channel. Until a proxy has used the
+     * key, a later one replaces it, and nothing about this server is told to magmaguy.com or to whoever named
+     * an address, because it could be read with a key that a player chose.
+     */
+    public static boolean isKeyUnconfirmed() {
+        return cachedNetworkKey != null && DataConfig.isNetworkKeyUnconfirmed();
+    }
+
+    /** The proxy has shown that it has {@code provenKey}. Another key that came since then stays unconfirmed. */
+    public static void confirmKey(String provenKey) {
+        synchronized (NetworkMode.class) {
+            if (!isKeyUnconfirmed() || !cachedNetworkKey.equals(provenKey)) return;
+            DataConfig.setNetworkKeyUnconfirmed(false);
+        }
+        Logger.info("The proxy uses the same network key as this server, so the link is confirmed.");
+        com.magmaguy.resourcepackmanager.autohost.AutoHost.networkKeyConfirmed();
+    }
+
     /**
      * Accepts a key granted by the proxy, persisting it so provisioning happens
-     * exactly once per backend.
+     * once per backend.
      *
-     * <p>Ignored when this backend already holds a key. A grant must never be able
+     * <p>Ignored when this backend already holds a confirmed key. A grant must never be able
      * to silently re-point an established backend at a different network; changing
      * an existing key is an operator action, not something a message can do.</p>
      *
+     * @param signed whether the grant proved with the forwarding secret that it comes from the proxy
      * @return {@code true} when the key was adopted
      */
-    public static synchronized boolean acceptProvisionedKey(String grantedKey) {
+    public static synchronized boolean acceptProvisionedKey(String grantedKey, boolean signed) {
         if (grantedKey == null || grantedKey.isBlank()) return false;
         resolvedOnce = true;
-        if (cachedNetworkKey != null) {
+        boolean replaces = isKeyUnconfirmed() && !cachedNetworkKey.equals(grantedKey);
+        if (replaces) {
+            if (!signed && acceptedNanos != null && System.nanoTime() - acceptedNanos < REPLACE_PAUSE_NANOS) return false;
+            Logger.warn("This server got another network key and uses that one now. The earlier key came without a "
+                    + "signature and no proxy had used it. If this repeats, two proxies send different keys: "
+                    + "copy " + NETWORK_KEY_FILENAME + " from the primary proxy to the other.");
+        } else if (cachedNetworkKey != null) {
+            if (signed && cachedNetworkKey.equals(grantedKey) && isKeyUnconfirmed()) {
+                DataConfig.setNetworkKeyUnconfirmed(false);
+                return true;
+            }
             if (!cachedNetworkKey.equals(grantedKey)) {
                 Logger.warn("A proxy offered a network key that differs from the one this backend already uses. "
                         + "Keeping the existing key. If two proxies front this backend they must share one key; "
@@ -179,10 +224,16 @@ public final class NetworkMode {
             }
             return false;
         }
+        // First the mark, then the key: a crash in between leaves no unsigned key that looks confirmed.
+        if (!signed) DataConfig.setNetworkKeyUnconfirmed(true);
         DataConfig.setNetworkKey(grantedKey);
+        if (signed) DataConfig.setNetworkKeyUnconfirmed(false);
         cachedNetworkKey = grantedKey;
+        acceptedNanos = System.nanoTime();
         keySource = KeySource.PROVISIONED;
-        Logger.info("Network key received from the proxy; this backend is now linked.");
+        Logger.info(signed ? "Network key received from the proxy; this backend is now linked."
+                : "Network key received. It came without a signature, as BungeeCord sends it, so nothing about"
+                + " this server is registered with magmaguy.com until the proxy has used the key.");
         return true;
     }
 

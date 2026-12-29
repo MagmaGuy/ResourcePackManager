@@ -46,8 +46,8 @@ public final class GamePortPackService implements AutoCloseable {
     public static final String PACK_PREFIX = "/rspm-pack/";
     public static final String VERIFY_PREFIX = PACK_PREFIX + "verify-";
 
-    /** Concurrent HTTP connections across all clients. */
-    static final int MAX_CONNECTIONS = 64;
+    /** Concurrent HTTP connections across all clients: a whole network can be sent a new pack at once. */
+    static final int MAX_CONNECTIONS = 256;
     /** Concurrent HTTP connections from one address. */
     static final int MAX_CONNECTIONS_PER_ADDRESS = 6;
     static final int MAX_REQUEST_BYTES = 8 * 1024;

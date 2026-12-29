@@ -22,6 +22,10 @@ public record HostPort(String host, int port) {
         // Forge and FML append their own data after a NUL; proxies append forwarding data the same way.
         int nul = host.indexOf('\0');
         if (nul >= 0) host = host.substring(0, nul);
+        // A 26.4 client appends "?_o=<what the player typed>" when an SRV record or a reverse lookup led it
+        // elsewhere, and "?_id=<name>" for name@host. The host before it is the one it is connected to.
+        int query = host.indexOf('?');
+        if (query >= 0) host = host.substring(0, query);
         host = host.trim().toLowerCase(Locale.ROOT);
         if (host.startsWith("[") && host.endsWith("]") && host.length() > 2) {
             host = host.substring(1, host.length() - 1);

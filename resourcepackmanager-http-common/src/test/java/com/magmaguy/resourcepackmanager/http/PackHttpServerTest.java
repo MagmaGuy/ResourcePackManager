@@ -20,6 +20,54 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PackHttpServerTest {
 
+    /** The proxy asks every few seconds whether the pack changed. Windows has no file identity to go by. */
+    @Test
+    void aFileThatDidNotChangeIsNotReadAgainForItsTag(@TempDir Path tempDir) throws Exception {
+        Path pack = tempDir.resolve("test.zip");
+        Files.write(pack, new byte[1000]);
+        var modified = Files.getLastModifiedTime(pack);
+        try (PackHttpServer server = PackHttpServer.start(pack.toFile(), 0, "/test.zip");
+             HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()) {
+            String url = server.urlOn("127.0.0.1");
+            String first = client.send(request(url).GET().build(), HttpResponse.BodyHandlers.ofByteArray())
+                    .headers().firstValue("ETag").orElseThrow();
+            // Other bytes under the same size and times: only a second read of the file could tell.
+            try (var file = java.nio.channels.FileChannel.open(pack, java.nio.file.StandardOpenOption.WRITE)) {
+                file.write(java.nio.ByteBuffer.wrap(new byte[]{1, 2, 3}));
+            }
+            Files.setLastModifiedTime(pack, modified);
+            assertEquals(first, client.send(request(url).GET().build(), HttpResponse.BodyHandlers.ofByteArray())
+                    .headers().firstValue("ETag").orElseThrow());
+            // A new file has another time, however small the difference.
+            Files.setLastModifiedTime(pack, java.nio.file.attribute.FileTime.from(modified.toInstant().plusNanos(100_000)));
+            assertNotEquals(first, client.send(request(url).GET().build(), HttpResponse.BodyHandlers.ofByteArray())
+                    .headers().firstValue("ETag").orElseThrow());
+        }
+    }
+
+    /** Everyone downloads at once after a restart, and the slow ones must not keep the others out. */
+    @Test
+    void aHundredSlowClientsDoNotKeepTheNextOneWaiting(@TempDir Path tempDir) throws Exception {
+        Path pack = tempDir.resolve("test.zip");
+        Files.write(pack, new byte[1000]);
+        java.util.List<java.net.Socket> slow = new java.util.ArrayList<>();
+        try (PackHttpServer server = PackHttpServer.start(pack.toFile(), 0, "/test.zip");
+             HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()) {
+            for (int index = 0; index < 100; index++) {
+                // A request that has not arrived whole holds its worker, as a slow download does.
+                java.net.Socket socket = new java.net.Socket("127.0.0.1", server.port());
+                slow.add(socket);
+                socket.getOutputStream().write("GET /test.zip HTTP/1.1\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                if (index % 20 == 0) Thread.sleep(20);
+            }
+            HttpResponse<byte[]> response = client.send(request(server.urlOn("127.0.0.1")).timeout(Duration.ofSeconds(5))
+                    .GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, response.statusCode());
+        } finally {
+            for (java.net.Socket socket : slow) socket.close();
+        }
+    }
+
     @Test
     void servesPackWithCacheValidationAndRejectsInvalidRequests(@TempDir Path tempDir) throws Exception {
         Path zipPath = tempDir.resolve("test.zip");

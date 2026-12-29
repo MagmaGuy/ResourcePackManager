@@ -1,13 +1,18 @@
 package com.magmaguy.resourcepackmanager.bungee;
 
 import com.magmaguy.resourcepackmanager.http.delivery.BackendAddressMessage;
+import net.md_5.bungee.api.config.ListenerInfo;
 import net.md_5.bungee.api.config.ServerInfo;
+import net.md_5.bungee.api.connection.ProxiedPlayer;
 import net.md_5.bungee.api.connection.Server;
+import net.md_5.bungee.api.event.PluginMessageEvent;
 import net.md_5.bungee.api.event.ServerConnectedEvent;
 import net.md_5.bungee.api.plugin.Listener;
 import net.md_5.bungee.api.plugin.Plugin;
 import net.md_5.bungee.event.EventHandler;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.logging.Logger;
 
@@ -42,8 +47,13 @@ public final class BungeeNetworkKeyGrantListener implements Listener {
     /** What the check of the proxy's own port found, told to each backend with its address. */
     private final java.util.function.Supplier<BackendAddressMessage.ProxyPort> proxyPortState;
 
+    /** Told the server a key went to, and the address the player's connection to it was made from. */
+    private final java.util.function.BiConsumer<String, InetAddress> sent;
+
     public BungeeNetworkKeyGrantListener(Plugin plugin, Logger logger, String networkKey,
-                                         java.util.function.Supplier<BackendAddressMessage.ProxyPort> proxyPortState) {
+                                         java.util.function.Supplier<BackendAddressMessage.ProxyPort> proxyPortState,
+                                         java.util.function.BiConsumer<String, InetAddress> sent) {
+        this.sent = sent;
         this.plugin = plugin;
         this.logger = logger;
         this.networkKey = networkKey;
@@ -67,6 +77,7 @@ public final class BungeeNetworkKeyGrantListener implements Listener {
         // Sent on every connect rather than once per backend: a keyed backend discards it,
         // and a grant that was rejected earlier gets retried once the operator fixes the cause.
         backend.sendData(CHANNEL, (GRANT + ":" + networkKey).getBytes(StandardCharsets.UTF_8));
+        if (info != null) sent.accept(name, connectedFrom(event.getPlayer()));
         // Then the address this proxy reaches the backend on, from config.yml. The backend may try it as
         // its own public address; signed with the key it now holds, and after it on the wire.
         if (info != null && info.getSocketAddress() instanceof java.net.InetSocketAddress address
@@ -80,5 +91,27 @@ public final class BungeeNetworkKeyGrantListener implements Listener {
         if (announced.add(name)) {
             logger.info("[RSPM] Offered the network key to backend '" + name + "' (unsigned).");
         }
+    }
+
+    /**
+     * Keeps a player's client from writing to the proxy-to-backend channel. Everything on it is
+     * authored by this proxy; a message a client sends on it is dropped here, whether or not this
+     * proxy offers Java packs. A player could send a server a key of their own otherwise.
+     */
+    @EventHandler
+    public void onPluginMessage(PluginMessageEvent event) {
+        if (CHANNEL.equals(event.getTag())
+                && event.getSender() instanceof ProxiedPlayer) {
+            event.setCancelled(true);
+        }
+    }
+
+    /** With bind_local_address BungeeCord connects players from the address of the listener they came to. */
+    private static InetAddress connectedFrom(ProxiedPlayer player) {
+        ListenerInfo listener = player == null || player.getPendingConnection() == null ? null
+                : player.getPendingConnection().getListener();
+        if (listener == null || !listener.isSetLocalAddress()
+                || !(listener.getSocketAddress() instanceof InetSocketAddress bound)) return null;
+        return bound.getAddress() == null || bound.getAddress().isAnyLocalAddress() ? null : bound.getAddress();
     }
 }

@@ -114,6 +114,12 @@ final class BackendParticipation {
         return entry != null && entry.confirmed;
     }
 
+    /** Whether it is known by now if this server runs the plugin: it does, or it was asked and did not say so. */
+    synchronized boolean isLookedAt(String name) {
+        Entry entry = entries.get(name);
+        return entry != null && (entry.confirmed || !entry.nextProbe.equals(Instant.EPOCH));
+    }
+
     record Snapshot(Set<String> participants, Map<String, String> discovery) {}
 
     synchronized Snapshot snapshot() {
