@@ -13,8 +13,11 @@
   </a>
 </p>
 
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=5qHSecOv5Tg"><img src="https://nightbreak.io/readme-art/resourcepackmanager/video-devlog@2x.webp" alt="Watch the EliteMobs dev log" width="800"></a>
+</p>
+
 <div align="center">
-  <iframe width="560" height="315" src="https://www.youtube.com/embed/5qHSecOv5Tg" title="YouTube video player" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
   <p><strong>This dev log is the only video I have right now, a dedicated one will (hopefully) come soon!</strong></p>
 </div>
 
